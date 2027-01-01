@@ -20,20 +20,21 @@ export function BotMind({ bot, gateway, online, close }: {
   const [confirm, setConfirm] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const version = useRef(0);
-  const disabled = !online || busy;
+  const disabled = !online || loading || busy;
 
   async function refresh(done = "") {
     const current = ++version.current;
-    setBusy(true);
+    setLoading(true);
     setError("");
     setNotice(done);
     const [files, revisions] = await Promise.allSettled([
       client.botMindGet({ bot_id }), client.botMindHistory({ bot_id }),
     ]);
     if (current !== version.current) return;
-    setBusy(false);
+    setLoading(false);
     if (files.status === "fulfilled") setDocs(files.value);
     else setDocs(undefined);
     if (revisions.status === "fulfilled") setHistory(revisions.value);
@@ -87,7 +88,8 @@ export function BotMind({ bot, gateway, online, close }: {
       <Tabs.List aria-label="SOUL 与记忆">
         {Object.entries(tabs).map(([key, name]) => <Tabs.Trigger key={key} value={key}>{name}</Tabs.Trigger>)}
       </Tabs.List>
-      {!online && <p role="alert">宿主设备离线，暂时无法读写。</p>}
+      {!online && <p role="alert">宿主设备离线或状态未确认，暂时无法读写。<Button onClick={() => gateway.refreshBots(true)}>刷新设备</Button></p>}
+      {online && loading && <p role="status">读取中…</p>}
       {notice && <p role="status">{notice}</p>}
       {error && <p role="alert">{error} <Button disabled={disabled} onClick={() => refresh()}>刷新</Button></p>}
       {confirm === "discard" && <div className="row flex-wrap">放弃未保存的修改？

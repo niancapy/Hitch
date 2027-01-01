@@ -127,6 +127,14 @@
   accent-color: var(--accent);
 }
 
+.hitch-context-menu[aria-label^="Bot · "] { box-shadow: none; }
+.hitch-context-menu[aria-label^="Bot · "] :disabled {
+  opacity: 1;
+  color: var(--text-secondary);
+  background: var(--bg-rail);
+}
+.bot-chat .message.user.optimistic { opacity: 1; }
+
 .bot-list {
   padding-bottom: 6px;
   border-bottom: 1px solid var(--border-subtle);

@@ -3610,3 +3610,74 @@ it("Bots keeps consultation draft separate and retains the request ID on uncerta
   await click("私聊");
   expect(screen.getByLabelText<HTMLTextAreaElement>("消息").value).toBe("私聊草稿");
 });
+
+it("Bots keeps an unsaved mind open when an apparently online host times out in the aggregate catalog", async () => {
+  const { replies, calls } = await mountBots({ "bot.mind_get": mind });
+  await botMenu("SOUL 与记忆");
+  typeIn("SOUL.md 正文", "不要丢失");
+  replies["bot.list"] = ({ target_node_id }: { target_node_id?: string }) =>
+    target_node_id ? new Error("Host timeout") : [];
+  await act(async () => fireEvent.focus(window));
+  expect(screen.getByLabelText<HTMLTextAreaElement>("SOUL.md 正文").value).toBe("不要丢失");
+  expect(calls).toContainEqual({ method: "bot.list", params: { target_node_id: "remote" } });
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "保存" }).disabled).toBe(true);
+  await click("关闭");
+  await click("放弃修改");
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("Bots closes the mind drawer after tab navigation", async () => {
+  await mountBots({ "bot.mind_get": mind });
+  await click("打开对话 Scribe");
+  await click("SOUL 与记忆");
+  await mindTab("修订历史");
+  await click("关闭");
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("Bots leaves the existing engine untouched when editing a legacy Bot", async () => {
+  const legacy = { ...bot, default_adapter: null, default_model: null, default_effort: null, slug: null };
+  const { calls } = await mountBots({ "bot.list": [legacy], "bot.update": { ...legacy, description: "仅改简介" } });
+  await botMenu("编辑设置");
+  typeIn("专长简介", "仅改简介");
+  await click("保存设置");
+  expect(calls).toContainEqual({ method: "bot.update", params: { bot: "bot-1", description: "仅改简介" } });
+});
+
+it("Bots discloses explicit visibility beyond the proposed bindings before approval", async () => {
+  await mountBots({ "inbox.list_proposals": [{ ...offer, draft: { ...offer.draft, visible_nodes: ["local", "Lab"] } }] });
+  await click("审批");
+  expect(screen.getByText(/可见设备.*local.*Lab/)).toBeTruthy();
+});
+
+it("Bots resumes the latest consultation per Bot after leaving the conversation", async () => {
+  const { calls, replies } = await mountBots({ "bot.send": { bot_id: bot.bot_id, host_node_id: "remote",
+    accepted: true, turn_id: "t", thread_id: "consult-3" } });
+  await click("打开对话 Scribe");
+  await click("只读咨询");
+  typeIn("消息", "独立咨询");
+  await click("发送");
+  await click("审批");
+  await click("工作区");
+  await click("打开对话 Scribe");
+  replies["thread.subscribe"] = [{ thread_id: "consult-3", turn_id: "t", seq: 1, item_id: null,
+    event_kind: "turn_completed", payload: { final_text: "后台咨询结果" }, created_at_ms: 1 }];
+  await click("只读咨询");
+  expect(screen.getByText("后台咨询结果")).toBeTruthy();
+  expect(screen.getByText("独立咨询")).toBeTruthy();
+  expect(calls).toContainEqual({ method: "thread.unsubscribe", params: { thread_id: "consult-3" } });
+});
+
+it("Bots retries the same unconfirmed send after navigating away without losing the draft", async () => {
+  const { calls } = await mountBots({ "bot.send": new Error("bot.send timeout") });
+  await click("打开对话 Scribe");
+  typeIn("消息", "保留请求");
+  await click("发送");
+  await click("工作区");
+  await click("打开对话 Scribe");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("消息").value).toBe("保留请求");
+  await click("发送");
+  const sends = calls.filter(c => c.method === "bot.send");
+  expect(sends[0]?.params).toMatchObject({ text: "保留请求", request_id: expect.any(String) });
+  expect(sends[1]?.params).toEqual(sends[0]?.params);
+});

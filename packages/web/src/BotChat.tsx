@@ -5,6 +5,14 @@ import type { Gateway } from "./Bots";
 
 type Mode = "send" | "consult";
 type Receipt = { thread: string; message: OptimisticTimelineMessage };
+export type BotConversation = {
+  send?: Receipt;
+  consult?: Receipt;
+  drafts?: Record<Mode, string>;
+  attempts?: Partial<Record<Mode, { id: string; text: string }>>;
+  sending?: boolean;
+  error?: string;
+};
 
 function requestId() {
   // LAN HTTP may lack randomUUID. The host accepts UUID strings only.
@@ -14,21 +22,18 @@ function requestId() {
   return Array.from(bytes, (b, i) => ([4, 6, 8, 10].includes(i) ? "-" : "") + b.toString(16).padStart(2, "0")).join("");
 }
 
-export function BotChat({ bot, gateway, hostLabel, online, onToggle, onMind }: {
+export function BotChat({ bot, gateway, hostLabel, online, onToggle, onMind, conversation, update }: {
+  conversation?: BotConversation; update: (patch: BotConversation) => void;
   bot: BotDetails; gateway: Gateway; hostLabel: string; online: boolean; onToggle: () => void; onMind: () => void;
 }) {
   const { client } = gateway;
   const [mode, setMode] = useState<Mode>("send");
-  const [drafts, setDrafts] = useState({ send: "", consult: "" });
-  const [receipts, setReceipts] = useState<Partial<Record<Mode, Receipt>>>({});
-  const attempts = useRef<Partial<Record<Mode, { id: string; text: string }>>>({});
-  const [sending, setSending] = useState(false);
-  const [error, setError] = useState("");
+  const { drafts = { send: "", consult: "" }, attempts = {}, sending, error } = conversation ?? {};
   const [replayError, setReplayError] = useState("");
   const [retry, setRetry] = useState(0);
   const history = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
-  const receipt = receipts[mode];
+  const receipt = conversation?.[mode];
   const thread = receipt?.thread ?? (mode === "send" ? bot.home_thread_id : null);
   const events = thread ? gateway.getThreadEventsSnapshot(thread) : [];
   const sleeping = bot.sleep_status === "sleeping";
@@ -53,27 +58,22 @@ export function BotChat({ bot, gateway, hostLabel, online, onToggle, onMind }: {
 
   async function send(text: string) {
     if (disabled) return;
-    setError("");
-    setSending(true);
+    const attempt = attempts[mode];
+    const id = attempt?.text === text ? attempt.id : requestId();
+    update({ sending: true, error: "", attempts: { ...attempts, [mode]: { id, text } } });
     try {
       await gateway.requireHost(bot.host_node_id);
-      const attempt = attempts.current[mode];
-      const id = attempt?.text === text ? attempt.id : requestId();
-      attempts.current[mode] = { id, text };
       const result = await client.botSend({ bot: bot.bot_id, text, mode, request_id: id });
       if (!result.accepted || result.bot_id !== bot.bot_id || result.host_node_id !== bot.host_node_id || !result.thread_id)
         throw new Error("宿主未确认本次发送，请重试。");
-      delete attempts.current[mode];
       pinned.current = true;
-      setReceipts(current => ({ ...current, [mode]: {
-        thread: result.thread_id, message: { id, turnId: result.turn_id, text, createdAtMs: Date.now() },
-      } }));
-      setDrafts(current => ({ ...current, [mode]: "" }));
+      update({
+        [mode]: { thread: result.thread_id, message: { id, turnId: result.turn_id, text, createdAtMs: Date.now() } },
+        drafts: { ...drafts, [mode]: "" }, attempts: { ...attempts, [mode]: undefined }, sending: false,
+      });
       if (replayError) setRetry(n => n + 1);
     } catch (cause) {
-      setError(String(cause));
-    } finally {
-      setSending(false);
+      update({ error: String(cause), sending: false });
     }
   }
 
@@ -85,7 +85,7 @@ export function BotChat({ bot, gateway, hostLabel, online, onToggle, onMind }: {
       </div>
       <div className="row" role="group" aria-label="对话模式">
         {(["send", "consult"] as const).map(value => <Button key={value} aria-pressed={mode === value}
-          disabled={sending} onClick={() => { setMode(value); setError(""); pinned.current = true; }}>
+          disabled={sending} onClick={() => { setMode(value); update({ error: "" }); pinned.current = true; }}>
           {value === "send" ? "私聊" : "只读咨询"}
         </Button>)}
       </div>
@@ -98,15 +98,15 @@ export function BotChat({ bot, gateway, hostLabel, online, onToggle, onMind }: {
       pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 56;
     }}>
       {!receipt && !events.length && bot.description && <p className="bot-notice">{bot.description}</p>}
-      <Timeline key={thread} events={events} busy={sending} turnWaitState={thread ? gateway.getTurnClockSnapshot(thread) : undefined}
+      <Timeline key={thread} events={events} busy={!!sending} turnWaitState={thread ? gateway.getTurnClockSnapshot(thread) : undefined}
         optimisticMessages={receipt ? [receipt.message] : undefined} />
     </div>
     {replayError && <p role="alert">对话加载失败 · {replayError} <Button onClick={() => setRetry(n => n + 1)}>重试加载</Button></p>}
-    {!online ? <p role="alert">宿主设备离线，请在设备上线后重试。<Button onClick={() => gateway.refreshBots(true)}>刷新</Button></p>
+    {!online ? <p role="alert">宿主设备离线或状态未确认，请刷新后重试。<Button onClick={() => gateway.refreshBots(true)}>刷新</Button></p>
       : !bot.home_thread_id ? <p role="alert">此 Bot 尚未绑定主线程。</p>
       : sleeping && <p className="bot-notice">Bot 已休眠，唤醒后可继续发送。</p>}
     {error && <p role="alert">{error}</p>}
-    <Composer text={drafts[mode]} onTextChange={text => setDrafts(old => ({ ...old, [mode]: text }))}
+    <Composer text={drafts[mode]} onTextChange={text => update({ drafts: { ...drafts, [mode]: text } })}
       onSendText={send} disabled={disabled} />
   </section>;
 }

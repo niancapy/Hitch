@@ -5,7 +5,7 @@ import {
   IconRefresh, Input, ModelEffortFields, Textarea,
 } from "@hitch/ui-core";
 import type { useGateway } from "./useGateway";
-import { BotChat } from "./BotChat";
+import { BotChat, type BotConversation } from "./BotChat";
 import { BotMind } from "./BotMind";
 
 export type Gateway = ReturnType<typeof useGateway>;
@@ -15,13 +15,15 @@ type BotDialog = { kind: "create" } | { kind: "edit" | "delete" | "mind"; id: st
 function identity(gateway: Gateway, bot: BotDetails) {
   const host = gateway.nodes.find(node => node.id === bot.host_node_id);
   const local = bot.host_node_id === gateway.local?.node_id;
-  const online = gateway.botsReady && !!host?.online;
+  const reachable = gateway.botsReady && !!host?.online;
+  const online = reachable && !gateway.unconfirmed.has(bot.host_node_id);
   const label = local ? "本机" : "远端 " + (host?.name || bot.host_node_id);
-  return { online, hostLabel: label + (online ? " · 在线" : " · 离线") };
+  return { online, hostLabel: label + (online ? " · 在线" : reachable ? " · 未确认" : " · 离线") };
 }
 
 export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: boolean) => void,
   openMenu: (e: MenuEvent, items: ContextMenuEntry[], label: string) => void) {
+  const [conversations, setConversations] = useState(new Map<string, BotConversation>());
   const [selected, setSelected] = useState("");
   const [dialog, setDialog] = useState<BotDialog>();
   const { bots, botsEnabled, botsReady, client, busy, applyBot, requireHost } = gateway;
@@ -36,6 +38,15 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
     if (active && (!botsEnabled || !current)) navigate(false);
     if (!botsEnabled || (dialog && "id" in dialog && !target)) close();
   }, [active, botsEnabled, current, target, dialog]);
+
+  useEffect(() => {
+    setConversations(previous => {
+      if (!previous.size) return previous;
+      const live = new Set(bots.map(row => row.bot_id));
+      if (botsEnabled && Array.from(previous.keys()).every(id => live.has(id))) return previous;
+      return new Map(Array.from(previous).filter(([id]) => botsEnabled && live.has(id)));
+    });
+  }, [bots, botsEnabled]);
 
   function toggle(bot: BotDetails) {
     void gateway.run(async () => {
@@ -55,7 +66,7 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
       { type: "item", id: "mind", label: "SOUL 与记忆", onSelect: () => setDialog({ kind: "mind", id }) },
       { type: "separator" },
       { type: "item", id: "delete", label: "删除 Bot", disabled, danger: true, onSelect: () => setDialog({ kind: "delete", id }) },
-    ], bot.name + " 菜单");
+    ], "Bot · " + bot.name + " 菜单");
   }
 
   if (!botsEnabled) return {};
@@ -95,7 +106,9 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
       ? <DeleteBot bot={target} gateway={gateway} online={!!online} close={close} />
       : (dialog?.kind === "create" || (dialog?.kind === "edit" && target)) &&
         <BotForm key={target?.bot_id} bot={target} gateway={gateway} close={close} open={open} />;
-  const chat = active && current && <BotChat key={current.bot_id} bot={current} gateway={gateway}
+  const chat = active && current && <BotChat key={"chat/" + current.bot_id} bot={current} gateway={gateway}
+    conversation={conversations.get(selected)} update={patch => setConversations(previous =>
+      new Map(previous).set(selected, { ...previous.get(selected), ...patch }))}
     {...identity(gateway, current)} onToggle={() => toggle(current)}
     onMind={() => setDialog({ kind: "mind", id: current.bot_id })} />;
   return { sidebar, modal, chat };
@@ -129,41 +142,50 @@ function DeleteBot({ bot, gateway, online, close }: {
   </Dialog>;
 }
 
-function BotForm({ bot, gateway, close, open }: {
+function BotForm({ bot: initial, gateway, close, open }: {
   bot?: BotDetails; gateway: Gateway; close: () => void; open: (id: string) => void;
 }) {
+  const [bot] = useState(initial);
   const [host, setHost] = useState(bot?.host_node_id ?? gateway.local!.node_id);
   const [name, setName] = useState(bot?.name ?? "");
   const [slug, setSlug] = useState(bot ? bot.slug ?? bot.bot_id : undefined);
   const [fallback] = useState(() => "bot-" + crypto.getRandomValues(new Uint32Array(1))[0]!.toString(36));
   const handle = slug ?? (name.toLowerCase().match(/[a-z0-9]+/g)?.join("-").slice(0, 64) || (name.trim() ? fallback : ""));
-  const [slot, setSlot] = useState(bot?.default_adapter ? adapterKey(bot.default_adapter) : "");
+  const originalSlot = bot?.default_adapter ? adapterKey(bot.default_adapter) : "";
+  const [slot, setSlot] = useState(originalSlot);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const online = gateway.botsReady && gateway.nodes.some(n => n.id === host && n.online);
+  const online = gateway.botsReady && !gateway.unconfirmed.has(host) && gateway.nodes.some(n => n.id === host && n.online);
   const snapshot = Object.hasOwn(gateway.snapshotsByNode, host) ? gateway.snapshotsByNode[host] : undefined;
   useEffect(() => { if (online) void gateway.loadProfileNode(host); }, [host, online]);
   const engines = snapshot?.agent_configs.filter(row => row.enabled) ?? [];
-  const engine = slot ? engines.find(row => adapterKey(row.adapter) === slot) : engines[0];
+  const engine = bot || slot ? engines.find(row => adapterKey(row.adapter) === slot) : engines[0];
   const key = engine ? adapterKey(engine.adapter) : "";
   const validSlug = /^[a-z0-9][a-z0-9_-]{0,63}$/.test(handle);
-  const disabled = saving || !online || !name.trim() || !engine || (!bot && !validSlug);
+  const disabled = saving || !online || !name.trim() || (!bot && (!engine || !validSlug));
 
   async function save(form: HTMLFormElement) {
-    if (disabled || !engine) return;
+    if (disabled) return;
     const data = new FormData(form);
     const description = String(data.get("description") ?? "").trim();
     const model = String(data.get("model") ?? "").trim();
     const effort = String(data.get("effort") ?? "").trim();
     const soul = String(data.get("soul") ?? "");
-    const fields = { name: name.trim(), description, adapter: engine.adapter };
+    const adapter = engine?.adapter;
     setError("");
     setSaving(true);
     try {
       await gateway.requireHost(host);
       const result = bot
-        ? await gateway.client.botUpdate({ bot: bot.bot_id, ...fields, model, effort })
-        : await gateway.client.botCreate({ ...fields, target_node_id: host, slug: handle,
+        ? await gateway.client.botUpdate({
+          bot: bot.bot_id,
+          name: name.trim() === bot.name ? undefined : name.trim(),
+          description: description === bot.description ? undefined : description,
+          adapter: key === originalSlot ? undefined : adapter,
+          model: engine && model !== (bot.default_model ?? "") ? model : undefined,
+          effort: engine && effort !== (bot.default_effort ?? "") ? effort : undefined,
+        })
+        : await gateway.client.botCreate({ name: name.trim(), description, adapter, target_node_id: host, slug: handle,
           model: model || undefined, effort: effort || undefined, soul: soul.trim() ? soul : undefined });
       if ("proposal_id" in result) throw new Error("创建已转为提案，请在审批中处理。");
       gateway.applyBot(result);
@@ -184,26 +206,27 @@ function BotForm({ bot, gateway, close, open }: {
         {!bot && handle && !validSlug && <p role="alert">请以小写字母或数字开头，仅可再使用短横线和下划线。</p>}
         <label className="col-span-full">专长简介<Input name="description" defaultValue={bot?.description} /></label>
         <label>宿主设备<select value={host} disabled={!!bot} onChange={e => { setHost(e.target.value); setSlot(""); }}>
-          {gateway.nodes.map(n => <option key={n.id} value={n.id} disabled={!n.online}>
-            {n.id === gateway.local?.node_id ? "本机" : "远端"} · {n.name}{!n.online && "（离线）"}
+          {gateway.nodes.map(n => <option key={n.id} value={n.id} disabled={!n.online || gateway.unconfirmed.has(n.id)}>
+            {n.id === gateway.local?.node_id ? "本机" : "远端"} · {n.name}{(!n.online || gateway.unconfirmed.has(n.id)) && "（离线）"}
           </option>)}
           {!gateway.nodes.some(n => n.id === host) && <option disabled value={host}>{host}（离线）</option>}
         </select></label>
         <label>引擎<select value={key} disabled={!online || !engines.length} onChange={e => setSlot(e.target.value)}>
-          {!engine && <option value="">{snapshot ? "请选择已启用引擎" : "等待设备配置"}</option>}
+          {bot && !originalSlot ? <option value="">沿用现有引擎</option> :
+            !engine && <option value="">{snapshot ? "请选择已启用引擎" : "等待设备配置"}</option>}
           {engines.map(row => <option key={adapterKey(row.adapter)} value={adapterKey(row.adapter)}>
             {row.label || adapterDisplayName(row.adapter)}
           </option>)}
         </select></label>
         {engine && <ModelEffortFields key={host + "/" + key} nodeId={host} slotKey={key} snapshot={snapshot}
-          initial={bot && (!bot.default_adapter || adapterKey(bot.default_adapter) === key)
+          initial={bot && originalSlot === key
             ? { model: bot.default_model, effort: bot.default_effort } : undefined}
           online={online} capabilitiesByNode={gateway.capabilitiesByNode}
           degradedCapabilitiesByNode={gateway.degradedCapabilitiesByNode} loadingCapabilities={gateway.loadingCapabilities}
           onLoadCapabilities={gateway.loadNodeCapabilities} onRefreshCapabilities={id => gateway.loadNodeCapabilities(id, true)} />}
         {!bot && <label className="col-span-full">初始 SOUL.md<Textarea name="soul" rows={4} placeholder="可选，描述角色和工作习惯" /></label>}
       </fieldset>
-      {!online ? <p role="alert">宿主设备离线，暂时无法提交。</p> : !snapshot
+      {!online ? <p role="alert">宿主设备离线或状态未确认，暂时无法提交。<Button onClick={() => gateway.refreshBots(true)}>刷新设备</Button></p> : !snapshot
         ? <Button onClick={() => gateway.loadProfileNode(host)}>重新加载引擎</Button>
         : !engines.length && <p role="alert">请先在宿主设备启用引擎。</p>}
       {error && <p role="alert">{error}</p>}
