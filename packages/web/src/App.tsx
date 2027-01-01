@@ -794,9 +794,17 @@ export function App({ socketFactory, onBackgroundPermission }: {
       threadWorkspaceById.set(t.thread_id, resolveWorkspaceForThread(t, activeMounts));
       threadNodeIdById.set(t.thread_id, t.origin_node_id);
     }
+    const tabOwners = new Map<string, string>();
+    for (const ws of Object.values(workspaceTabsByIdRef.current)) {
+      for (const tab of ws.tabs) {
+        if (tab.kind === "terminal" && tab.nodeId) tabOwners.set(tab.ptyId, tab.nodeId);
+      }
+    }
     const ptyWorkspaceById = new Map<string, string>();
     const ptyNodeIdById = new Map<string, string>();
     for (const p of terminals) {
+      const owner = tabOwners.get(p.pty_id);
+      if (owner && owner !== p.origin_node_id) continue;
       ptyWorkspaceById.set(p.pty_id, resolveWorkspaceForTerminal(p, activeMounts));
       ptyNodeIdById.set(p.pty_id, p.origin_node_id);
     }
@@ -868,10 +876,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
           });
         }
       } else if (nextActiveTab?.kind === "terminal") {
-        const pty = terminals.find(t => t.pty_id === nextActiveTab.ptyId);
+        const pty = terminals.find(t => t.pty_id === nextActiveTab.ptyId &&
+          (!nextActiveTab.nodeId || nextActiveTab.nodeId === t.origin_node_id));
         if (pty && idRef.current !== terminalKey(pty)) {
           bumpChatNavEpoch();
-          activate(terminalKey(pty));
+          activate(pty);
         }
       } else if (idRef.current) {
         bumpChatNavEpoch();
@@ -923,9 +932,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
       return;
     }
     if (activeTab.kind === "terminal") {
-      if (terminals.some(t => t.pty_id === activeTab.ptyId)) {
+      const pty = terminals.find(t => t.pty_id === activeTab.ptyId && (!activeTab.nodeId || t.origin_node_id === activeTab.nodeId));
+      if (pty) {
         hydratedInitialTabRef.current = true;
-        activate(activeTab.id);
+        activate(pty);
       }
     }
   }, [state, gateway.threadsHydrated, gateway.mountsHydrated, gateway.terminalsHydrated, threads, terminals]);
@@ -1370,7 +1380,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }, [thread?.thread_id, chatNavEpoch]);
   const handoff = ownGet(handoffs, id);
   const quota = gateway.quotaByNode.get(settingsId);
-  const terminal = terminals.find(t => terminalKey(t) === id);
+  const terminal = terminals.find(t => terminalKey(t) === id &&
+    (activeWsTab?.kind !== "terminal" || !activeWsTab.nodeId || t.origin_node_id === activeWsTab.nodeId));
   const terminalIssue = terminal?.session_kind.kind === "agent_tui_worker" &&
     (!terminal.running ? "终端已退出" : state !== "connected" ? "连接已断开" : "");
   const workspace = terminal?.cwd ?? thread?.workspace_path;
@@ -1988,11 +1999,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   function activate(
-    key: string,
+    session: string | PtySessionSummary,
     subHandle?: ActiveSubHandle,
     activeController?: AbortController,
     threadSummary?: ThreadSummary,
   ) {
+    const key = typeof session === "string" ? session : terminalKey(session);
+    const pty = typeof session !== "string" ? session
+      : key.startsWith("pty/") ? terminalsRef.current.find(t => terminalKey(t) === key) : undefined;
     if (idRef.current) gateway.flushPendingThreadEvents(idRef.current);
     const previous = activeSubRef.current;
     if (previous && previous.token !== subHandle?.token) {
@@ -2019,14 +2033,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
       key && !key.startsWith("pty/")
         ? (threadSummary ?? threadsRef.current.find(t => t.thread_id === key))
         : undefined;
-    if (key) {
-      if (key.startsWith("pty/")) {
-        const pty = terminalsRef.current.find(t => terminalKey(t) === key);
-        if (pty) gateway.setDesiredNode(pty.origin_node_id);
-      } else if (resolvedActiveThread) {
-        gateway.setDesiredNode(resolvedActiveThread.origin_node_id);
-      }
-    }
+    if (pty) gateway.setDesiredNode(pty.origin_node_id);
+    else if (resolvedActiveThread) gateway.setDesiredNode(resolvedActiveThread.origin_node_id);
     pinned.current = true;
     setAtBottom(true);
     if (key) {
@@ -2034,15 +2042,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
         openIdsRef.current = [...openIdsRef.current, key];
       }
       setOpenIds(ids => ids.includes(key) ? ids : [...ids, key]);
-      if (key.startsWith("pty/")) {
-        const pty = terminalsRef.current.find(t => terminalKey(t) === key);
-        if (pty) {
-          const wsId = resolveWorkspaceForTerminal(pty, activeMountsRef.current);
-          setActiveWorkspaceId(wsId);
-          updateWorkspaceTabs(cur =>
-            openTerminalTab(cur, wsId, pty.pty_id, pty.title, undefined, { nodeId: pty.origin_node_id }),
-          );
-        }
+      if (pty) {
+        const wsId = resolveWorkspaceForTerminal(pty, activeMountsRef.current);
+        setActiveWorkspaceId(wsId);
+        updateWorkspaceTabs(cur =>
+          openTerminalTab(cur, wsId, pty.pty_id, pty.title, undefined, { nodeId: pty.origin_node_id }),
+        );
       } else if (resolvedActiveThread) {
         const wsId = resolveWorkspaceForThread(resolvedActiveThread, activeMountsRef.current);
         setActiveWorkspaceId(wsId);
@@ -2075,7 +2080,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       if (saved) {
         const previous = terminals.find(t => t.running && JSON.stringify([t.origin_node_id, t.pty_id]) === saved);
         if (!previous) return;
-        if (page === "studio") activate(terminalKey(previous));
+        if (page === "studio") activate(previous);
         restored.current = true;
         return;
       }
@@ -2563,11 +2568,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
       : (await client.ptyList({ target_node_id: origin_node_id })).find(t => matches(t, peer));
     if (!current()) return;
     if (!online()) throw new Error("设备离线，请重新连接后打开。");
-    if (!next || ("thread_id" in next
-      ? !isWorkspaceThread(next) || gateway.isThreadDeleted(next.thread_id, origin_node_id)
-      : gateway.isPtyRemoved(next))) {
-      const name = peer.kind === "chat" ? "对话" : "终端";
-      throw Object.assign(new Error(name + "已删除、无权访问或尚未同步。"), { code: 404 });
+    const name = peer.kind === "chat" ? "对话" : "终端";
+    if (peer.kind === "chat" ? gateway.isThreadDeleted(peer.thread_id, origin_node_id) : gateway.isPtyRemoved(peer)) {
+      throw new Error(name + "已删除。");
+    }
+    // A mesh timeout can omit a peer from a successful list response.
+    if (!next || ("thread_id" in next && !isWorkspaceThread(next))) {
+      throw new Error("暂时无法确认" + name + "，请检查设备连接和权限后重试。");
     }
     if ("thread_id" in next) {
       if (transfer) {
@@ -2585,7 +2592,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           return terminalsRef.current;
         });
       }
-      activate(terminalKey(next));
+      activate(next);
     }
     if (transfer) setTransfer(undefined);
   }
@@ -2593,6 +2600,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   function followHandoff(peer: Endpoint) {
     bumpChatNavEpoch();
     const epoch = chatNavEpochRef.current;
+    setError("");
     void openEndpoint(peer, epoch).catch(cause => {
       if (epoch !== chatNavEpochRef.current) return;
       const { code, message } = cause as Error & { code?: number };
@@ -2776,10 +2784,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (nextTab.kind === "terminal") {
       setActiveWorkspaceId(safeWsId);
       updateWorkspaceTabs(cur => activateWorkspaceTab(cur, safeWsId, nextTab.id));
-      const pty = terminalsRef.current.find(t => t.pty_id === nextTab.ptyId);
+      const pty = terminalsRef.current.find(t => t.pty_id === nextTab.ptyId &&
+        (!nextTab.nodeId || nextTab.nodeId === t.origin_node_id));
       if (pty) {
         bumpChatNavEpoch();
-        activate(terminalKey(pty));
+        activate(pty);
       } else {
         bumpChatNavEpoch();
         activate("");
@@ -2887,7 +2896,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (!targetTab) return;
 
     if (!viewOnly && targetTab.kind === "terminal") {
-      const pty = terminalsRef.current.find(t => t.pty_id === targetTab.ptyId);
+      const pty = terminalsRef.current.find(t => t.pty_id === targetTab.ptyId &&
+        (!targetTab.nodeId || targetTab.nodeId === t.origin_node_id));
       if (pty) {
         closeTerminal(pty);
         return;
@@ -3021,7 +3031,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }));
     }
     const key = sessionKey(session);
-    setTransfer(cur => cur && sessionKey(cur.session) === key ? undefined : cur);
+    setTransfer(cur => cur && sessionKey(cur.session) === key &&
+      (!("pty_id" in session) || cur.session.origin_node_id === session.origin_node_id) ? undefined : cur);
     setReviews(rows => ownDelete(rows, key));
     setSent(current => current === key ? "" : current);
     setRemoval(cur => cur && sessionKey(cur.session) === key ? null : cur);
@@ -3318,7 +3329,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     );
     if (stillOnOrigin) {
       setActiveWorkspaceId(targetWsId);
-      activate(terminalKey(created));
+      activate(created);
     }
   }
 
@@ -4528,6 +4539,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
     return { thread: t, title: title(t), status: threadStatus };
   }), [threads, gateway.events, pendingThreadIds]);
 
+  const sourceThreadId = transfer && "thread_id" in transfer.session ? transfer.session.thread_id : undefined;
+  const sourceStatus = sidebarThreadItems.find(item => item.thread.thread_id === sourceThreadId)?.status;
+
   const cmdKShortcut = formatShortcut("K", desktop.platform);
   const cmdBShortcut = formatShortcut("B", desktop.platform);
   const cmdCommaShortcut = formatShortcut(",", desktop.platform);
@@ -4668,14 +4682,22 @@ export function App({ socketFactory, onBackgroundPermission }: {
     });
   }
 
-  function selectSession(wsId: string, tabId: string) {
+  function selectSession(wsId: string, tabId: string, nodeId?: string) {
     closeContextMenu();
     const tab = getWorkspaceTabState(workspaceTabsByIdRef.current, wsId).tabs.find(t => t.id === tabId);
     if (sidebarPrefs.unreadThreadIds?.includes(tabId)) {
       updateSidebarPrefs(cur => ({ ...cur, unreadThreadIds: cur.unreadThreadIds?.filter(id => id !== tabId) }));
     }
-    if (tab) activateWorkspaceTabItem(wsId, tab);
-    else select(tabId);
+    if (tab && (!nodeId || tab.nodeId === nodeId)) return activateWorkspaceTabItem(wsId, tab);
+    if (nodeId && tabId.startsWith("pty/")) {
+      const pty = terminalsRef.current.find(t => terminalKey(t) === tabId && t.origin_node_id === nodeId);
+      if (!pty) return;
+      const conflict = Object.values(workspaceTabsByIdRef.current).some(ws =>
+        ws.tabs.some(t => t.id === tabId && t.nodeId && t.nodeId !== nodeId));
+      if (conflict) return setError("已有同 ID 的其他设备终端，请先关闭其标签。");
+      bumpChatNavEpoch();
+      activate(pty);
+    } else select(tabId);
   }
 
   function viewThreadDiff(t: ThreadSummary, wsId: string) {
@@ -4712,8 +4734,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
     });
   }
 
-  function requestPtyRemoval(ptyId: string) {
-    const pty = terminalsRef.current.find(t => t.pty_id === ptyId);
+  function requestPtyRemoval(ptyId: string, nodeId?: string) {
+    const rows = terminalsRef.current.filter(t => t.pty_id === ptyId && (!nodeId || t.origin_node_id === nodeId));
+    if (rows.length > 1) return setError("多个设备有同 ID 的终端，请使用会话右键菜单。");
+    const pty = rows[0];
     if (!pty) return;
     const session = { origin_node_id: pty.origin_node_id, pty_id: ptyId };
     if (pty.running) {
@@ -4793,7 +4817,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const { id, label } = item;
     if (!isTab || item.isDraft) entries.push({
       type: "item", id: "open", label: "打开", icon: item.kind === "chat" ? <IconChat /> : <IconTerminal />,
-      onSelect: () => selectSession(wsId, id),
+      onSelect: () => selectSession(wsId, id, item.nodeId),
     });
     const closeView = () => closeTabInActiveWorkspace(id, wsId, true);
     if (item.isDraft) {
@@ -4805,7 +4829,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const terminal = item.kind === "terminal";
     if (terminal) {
       const ptyId = id.slice("pty/".length);
-      const pty = terminals.find(t => t.pty_id === ptyId);
+      const pty = terminals.find(t => t.pty_id === ptyId && t.origin_node_id === item.nodeId);
       entries.push(
         { type: "item", id: "rename", label: "更改终端标题…", icon: <IconPencil />,
           onSelect: () => setRenamingTerminal({ ptyId, value: label }) },
@@ -4815,9 +4839,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
           onSelect: () => copyTextToClipboard(ptyId, setError) },
       );
       if (pty?.running) stop = () => void run(() => stopTerminal(pty));
-      if (pty) remove = () => requestPtyRemoval(ptyId);
+      if (pty) remove = () => requestPtyRemoval(ptyId, pty.origin_node_id);
     } else {
-      const entry = sidebarThreadItems.find(row => row.thread.thread_id === id);
+      const entry = sidebarThreadItems.find(row => row.thread.thread_id === id && row.thread.origin_node_id === item.nodeId);
       const t = entry?.thread;
       const pinned = sidebarPrefs.pinnedThreadIds?.includes(id);
       const unread = sidebarPrefs.unreadThreadIds?.includes(id);
@@ -5451,9 +5475,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const defaultAdapter = snapshot?.agent_configs.find(s => s.enabled)?.adapter;
     function projectTab(tab: WorkspaceTab): { tab: WorkspaceTab; item: WorkspaceTabItem; pty?: PtySessionSummary; chat?: ThreadSummary } {
       if (tab.kind === "terminal") {
-        const pty = ptyById.get(tab.ptyId);
+        const candidate = ptyById.get(tab.ptyId);
+        const pty = !tab.nodeId || candidate?.origin_node_id === tab.nodeId ? candidate
+          : terminals.find(t => t.pty_id === tab.ptyId && t.origin_node_id === tab.nodeId);
         return { tab, pty, item: {
-          id: tab.id, kind: "terminal",
+          id: tab.id, kind: "terminal", nodeId: tab.nodeId ?? pty?.origin_node_id,
           label: sidebarPrefs.terminalCustomTitles?.[tab.ptyId]?.trim() || tab.title?.trim() || pty?.title || tab.ptyId,
           status: !pty ? undefined : pty.running ? "running" : "exited",
           color: sidebarPrefs.terminalColors?.[tab.ptyId] ?? null,
@@ -5469,7 +5495,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       // Remote tabs can outlive the last confirmed node snapshot.
       const entry = chatById.get(tab.threadId);
       return { tab, chat: entry?.thread, item: {
-        id: tab.id, kind: "chat",
+        id: tab.id, kind: "chat", nodeId: entry?.thread.origin_node_id ?? tab.nodeId,
         label: tab.title?.trim() || entry?.title || "对话 · " + tab.threadId.slice(0, 8),
         adapterSlot: entry && adapterKey(entry.thread.adapter),
         status: entry?.status ?? "idle",
@@ -5496,7 +5522,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       const reason = state !== "connected" || !onlineNodeIdsRef.current.has(node) ? "设备离线"
         : !row || deniedPeer === peer ? "已删除或无权访问" : undefined;
       const ws = row && ("thread_id" in row ? resolveWorkspaceForThread(row, activeMounts) : resolveWorkspaceForTerminal(row, activeMounts));
-      const tab = ws && sessions.get(ws)?.find(item => item.id === sessionKey(peer));
+      const tab = ws && sessions.get(ws)?.find(item => item.id === sessionKey(peer) && item.nodeId === node);
       const label = tab ? tab.label : row && "thread_id" in row ? title(row)
         : row ? sidebarPrefs.terminalCustomTitles?.[row.pty_id]?.trim() || row.title : sessionKey(peer);
       return <div className="handoff-banner" key={JSON.stringify([to.origin_node_id, sessionKey(to)])}>
@@ -5677,7 +5703,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         onRestart={() => run(() => spawn(t.origin_node_id, t.session_kind, t, false, key === drawer, key))}
         onOpenFilePath={path => {
           if (pageRef.current !== "studio") navigatePage("studio");
-          if (idRef.current !== key) activate(key);
+          if (idRef.current !== key) activate(t);
           const relativePath = toWorkspaceRelativePath(path, t.cwd);
           setFile(previous => ({ path: relativePath, request: (previous?.request ?? 0) + 1 }));
           setReviews(current => ({ ...current, [key]: { ...(current[key] ?? { annotations: [], summary: "" }), editing: undefined } }));
@@ -6257,6 +6283,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     {transfer && <HandoffDialog key={JSON.stringify([transfer.session.origin_node_id, sessionKey(transfer.session)])}
       {...modelSources} connected={state === "connected" && gateway.getLocalNodeId() === transfer.controller}
       onLoadCapabilities={gateway.loadNodeCapabilities}
+      sourceActive={sourceStatus === "running" || sourceStatus === "awaiting_permission"}
       source={handoffSource(transfer.session)} origin={transfer.session.origin_node_id} title={transfer.title}
       nodes={nodes} targetId={transfer.targetId} preview={transferNode} sourceMount={transfer.session.mount_id}
       mounts={activeMounts.filter(m => !transfer.session.project_id || m.project_id === transfer.session.project_id)}
@@ -6269,6 +6296,20 @@ export function App({ socketFactory, onBackgroundPermission }: {
       })}
       onTransfer={async params => {
         const epoch = chatNavEpochRef.current;
+        // Chat → Chat releases the observed source turn. Unopened rows may not have a live subscription.
+        if (params.source.kind === "chat" && params.target_kind === "chat") {
+          const { thread_id } = params.source;
+          const latest = (await client.threadList()).find(t => t.thread_id === thread_id &&
+            t.origin_node_id === transfer.session.origin_node_id);
+          if (!latest || gateway.isThreadDeleted(thread_id) || transferRef.current !== transfer) {
+            throw new Error("无法核对来源对话，请重新确认。");
+          }
+          const last = gateway.getThreadEventsSnapshot(thread_id).at(-1);
+          if (latest.status === "running" || latest.status === "awaiting_permission" ||
+            (last && last.seq >= latest.last_seq && turnActive(last))) {
+            throw new Error("来源对话有活跃任务，请先停止任务再交接。");
+          }
+        }
         const result = await client.workspaceHandoff(params);
         const link = handoffLink(result, transfer.session, transfer.controller);
         if (result.to_node_id !== transfer.targetId || result.target_kind !== params.target_kind ||

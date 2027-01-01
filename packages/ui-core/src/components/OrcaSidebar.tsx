@@ -167,7 +167,7 @@ export type OrcaSidebarProps = {
   sessions?: ReadonlyMap<string, WorkspaceTabItem[]>;
   selectedTabId?: string | null;
   onToggleWorkspace?: (id: string) => void;
-  onSelectSession?: (workspaceId: string, tabId: string) => void;
+  onSelectSession?: (workspaceId: string, tabId: string, nodeId?: string) => void;
   onCloseSession?: (workspaceId: string, tabId: string) => void;
   onSessionContextMenu?: (workspaceId: string, item: WorkspaceTabItem, isTab: boolean, event: MouseEvent | React.KeyboardEvent) => void;
   onRemoveTerminal?: (ptyId: string) => void;
@@ -237,9 +237,10 @@ export function OrcaSidebar({
     const activeMounts = mounts.filter(m => !m.deleted);
 
     const available = new Map<string, WorkspaceTabItem[]>();
-    const openIds = new Set(Array.from(sessions?.values() ?? []).flatMap(items => items.map(item => item.id)));
+    const sessionKey = (item: WorkspaceTabItem) => JSON.stringify([item.kind, item.id, item.nodeId]);
+    const openIds = new Set(Array.from(sessions?.values() ?? []).flatMap(items => items.map(sessionKey)));
     function addAvailable(wsId: string, item: WorkspaceTabItem) {
-      if (openIds.has(item.id)) return;
+      if (openIds.has(sessionKey(item)) || openIds.has(sessionKey({ ...item, nodeId: undefined }))) return;
       const rows = available.get(wsId) ?? [];
       rows.push(item);
       available.set(wsId, rows);
@@ -250,7 +251,7 @@ export function OrcaSidebar({
 
     for (const item of threads) {
       const wsId = resolveWorkspaceForThread(item.thread, activeMounts);
-      addAvailable(wsId, { kind: "chat", id: item.thread.thread_id, label: item.title, status: item.status });
+      addAvailable(wsId, { kind: "chat", id: item.thread.thread_id, nodeId: item.thread.origin_node_id, label: item.title, status: item.status });
       if (item.status === "running") {
         runningAgentsByWs.set(wsId, (runningAgentsByWs.get(wsId) ?? 0) + 1);
       } else if (item.status === "awaiting_permission") {
@@ -260,7 +261,7 @@ export function OrcaSidebar({
 
     for (const pty of terminals) {
       const wsId = resolveWorkspaceForTerminal(pty, activeMounts);
-      addAvailable(wsId, { kind: "terminal", id: "pty/" + pty.pty_id,
+      addAvailable(wsId, { kind: "terminal", id: "pty/" + pty.pty_id, nodeId: pty.origin_node_id,
         label: safePrefs.terminalCustomTitles?.[pty.pty_id] || pty.title, status: pty.running ? "running" : "exited" });
       if (!pty.running) continue;
       runningTerminalsByWs.set(wsId, (runningTerminalsByWs.get(wsId) ?? 0) + 1);
@@ -371,7 +372,7 @@ export function OrcaSidebar({
     function session(item: WorkspaceTabItem, isTab: boolean) {
       const exited = item.kind === "terminal" && item.status === "exited";
       const unread = item.kind === "chat" && safePrefs.unreadThreadIds?.includes(item.id);
-      return <div key={item.id} className="orca-session" data-exited={exited}
+      return <div key={JSON.stringify([item.nodeId, item.id])} className="orca-session" data-exited={exited}
         onContextMenu={e => onSessionContextMenu?.(id, item, isTab, e)}>
         <button type="button" className="orca-session-link" data-close-sidebar
           aria-haspopup={onSessionContextMenu && "menu"}
@@ -382,7 +383,7 @@ export function OrcaSidebar({
           }}
           aria-label={(isTab ? "切换到 " : "打开会话 ") + item.label}
           aria-pressed={isTab && selected && selectedTabId === item.id}
-          title={item.label} onClick={() => onSelectSession?.(id, item.id)}>
+          title={item.label} onClick={() => onSelectSession?.(id, item.id, item.nodeId)}>
           {item.kind === "terminal" ? <IconTerminal size={14} />
             : item.status === "awaiting_permission" ? <span className="status-dot warn" />
             : item.status === "running" ? <span className="status-dot running" />

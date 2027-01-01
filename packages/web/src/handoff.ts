@@ -60,7 +60,12 @@ export function useHandoffLinks(controller?: string) {
   const [cache, setCache] = useState(() => ({ key, links: controller ? readLinks(key) : [] }));
   if (cache.key !== key) setCache({ key, links: controller ? readLinks(key) : [] });
   function remember(link: Link) {
-    const links = [link, ...cache.links];
+    const byTarget = new Map<string, Link>();
+    for (const entry of [link, ...cache.links, ...readLinks(key)]) {
+      const id = JSON.stringify(entry.to);
+      if (!byTarget.has(id)) byTarget.set(id, entry);
+    }
+    const links = Array.from(byTarget.values());
     setCache({ key, links });
     try {
       localStorage.setItem(key, JSON.stringify(links.map(({ from, to }) => ({ from, to }))));

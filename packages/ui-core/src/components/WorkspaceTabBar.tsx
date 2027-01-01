@@ -18,6 +18,7 @@ import { ContextMenu, type ContextMenuEntry, type ContextMenuItemEntry, resolveT
 export type WorkspaceTabItem = {
   id: string;
   kind: "chat" | "terminal";
+  nodeId?: string;
   label: string;
   adapterSlot?: string;
   status?: "idle" | "running" | "awaiting_permission" | "failed" | "exited";

@@ -27,6 +27,7 @@ type EngineHandoffProps = ModelSources & {
 
 type WorkspaceHandoffProps = ModelSources & {
   source: HandoffSource;
+  sourceActive: boolean;
   origin: string;
   title: string;
   nodes: Device[];
@@ -131,7 +132,7 @@ function handoffError(error: unknown) {
   return message || "交接失败，请检查目标引擎和设备状态。";
 }
 
-function WorkspaceHandoff({ source, origin, title, nodes, mounts, sourceMount, targetId, preview,
+function WorkspaceHandoff({ source, sourceActive, origin, title, nodes, mounts, sourceMount, targetId, preview,
   onTarget, onExcerpt, onTransfer, onResume, onClose, ...models }: WorkspaceHandoffProps) {
   const [kind, setKind] = useState<HandoffTargetKind>("chat");
   const [mountId, setMountId] = useState<string>();
@@ -155,9 +156,9 @@ function WorkspaceHandoff({ source, origin, title, nodes, mounts, sourceMount, t
   if (preview.node && previous !== preview.node) setPrevious(preview.node);
   const target = preview.node ?? (previous?.node_id === targetId ? previous : undefined);
   const enabled = target?.agent_configs.filter(s => s.enabled && (kind === "chat" || supportsTui(s))) ?? [];
-  const engine = enabled.find(s => adapterKey(s.adapter) === selected) ?? enabled[0];
+  const engine = selected ? enabled.find(s => adapterKey(s.adapter) === selected) : enabled[0];
   const slotKey = engine && adapterKey(engine.adapter);
-  const blocked = !online || !preview.node || !mount || !engine || reading || (terminal && !brief.trim());
+  const blocked = sourceActive || !online || !preview.node || !mount || !engine || reading || (terminal && !brief.trim());
 
   function changed() {
     attempt.current = null;
@@ -170,7 +171,11 @@ function WorkspaceHandoff({ source, origin, title, nodes, mounts, sourceMount, t
     setNotice("");
     try {
       const result = await onExcerpt({ target_node_id: origin, pty_id: source.pty_id });
-      if (result.origin_node_id !== origin || result.pty_id !== source.pty_id || !result.excerpt) throw new Error();
+      if (result.origin_node_id !== origin || result.pty_id !== source.pty_id) throw new Error();
+      if (!result.excerpt) {
+        setNotice((result.truncated ? "输出已截断，" : "") + "没有可用片段，请手动填写简报。");
+        return;
+      }
       changed();
       setBrief(current => current ? current + "\n" + result.excerpt : result.excerpt);
       setNotice(result.truncated ? "已截断，仅含近期片段" : "已插入脱敏片段，请核对后再交接。");
@@ -200,7 +205,13 @@ function WorkspaceHandoff({ source, origin, title, nodes, mounts, sourceMount, t
           extra_instruction: field(data, "instruction") || undefined,
         };
         const serialized = JSON.stringify(params);
-        if (attempt.current?.params !== serialized) {
+        if (attempt.current && attempt.current.params !== serialized) {
+          throw new Error("设备能力已变更，请核对上次交接结果并重新选择参数。");
+        }
+        if (!attempt.current) {
+          // A reconnect must never turn a lost acknowledgement into a new launch on different defaults.
+          setSelected(adapterKey(engine.adapter));
+          setMountId(mount.mount_id);
           const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
           attempt.current = { params: serialized, id };
         }
@@ -234,21 +245,26 @@ function WorkspaceHandoff({ source, origin, title, nodes, mounts, sourceMount, t
         <div role="group" aria-label="目标形态" className="surface-choice">
           {(["chat", "tui"] as const).map(mode =>
             <Button key={mode} aria-pressed={mode === kind} onClick={() => {
-              if (kind !== mode) { changed(); setKind(mode); }
+              if (kind !== mode) {
+                changed();
+                if (mode === "tui" && engine && !supportsTui(engine)) setSelected("");
+                setKind(mode);
+              }
             }}>{mode === "chat" ? "对话（Chat / ACP）" : "终端（TUI）"}</Button>)}
         </div>
         {!online ? <p role="status">来源或目标设备离线，请检查连接。</p>
           : !preview.node ? <div role="status">{preview.error ?? "正在加载目标引擎…"}
             {preview.retry && <Button onClick={preview.retry}>重试加载引擎</Button>}</div>
-          : !slotKey ? <p role="status">{kind === "tui" ? "没有已启用且支持 TUI 的引擎" : "没有已启用的引擎"}</p>
+          : !enabled.length ? <p role="status">{kind === "tui" ? "没有已启用且支持 TUI 的引擎" : "没有已启用的引擎"}</p>
           : null}
-        {slotKey && <div className="fields" hidden={!online || !preview.node}>
-          <label className="col-span-full">目标引擎<select value={slotKey} onChange={e => setSelected(e.target.value)}>
+        {!!enabled.length && <div className="fields" hidden={!online || !preview.node}>
+          <label className="col-span-full">目标引擎<select value={slotKey ?? ""} onChange={e => setSelected(e.target.value)}>
+            {!slotKey && <option disabled value="">原引擎不可用，请重新选择</option>}
             {enabled.map(({ adapter, label }) => <option key={adapterKey(adapter)} value={adapterKey(adapter)}>
               {adapterDisplayName(adapter, { fallbackLabel: label })}</option>)}
           </select></label>
-          <ModelEffortFields {...models} key={JSON.stringify([targetId, slotKey])}
-            online={!!online && !!preview.node} nodeId={targetId} snapshot={target} slotKey={slotKey} />
+          {slotKey && <ModelEffortFields {...models} key={JSON.stringify([targetId, slotKey])}
+            online={!!online && !!preview.node} nodeId={targetId} snapshot={target} slotKey={slotKey} />}
         </div>}
         <label>交接简报<Textarea rows={4} value={brief} onChange={e => setBrief(e.target.value)}
           placeholder={terminal ? "填写要交接的内容，确认后发送" : "可选，补充到对话摘要之前"} /></label>
@@ -260,6 +276,7 @@ function WorkspaceHandoff({ source, origin, title, nodes, mounts, sourceMount, t
         </div>}
         <label>交接补充指令<Textarea rows={2} name="instruction" placeholder="下一步（可选）" /></label>
       </fieldset>
+      {sourceActive && !onResume && <p role="status">来源对话有活跃任务或待审批项，请先停止任务再交接。</p>}
       {error && <p role="alert">{error}</p>}
       <div className="row justify-end">
         <Button disabled={submitting} onClick={onClose}>取消</Button>

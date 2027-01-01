@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentCapabilitiesRefreshResult,
@@ -14,7 +14,7 @@ import type {
 } from "@hitch/protocol";
 import { HitchRpcClient } from "@hitch/protocol";
 import { App } from "../src/App";
-import { HOME_WORKSPACE_ID, WORKSPACE_TABS_STORAGE_KEY } from "../src/workspaceTabs";
+import { ACTIVE_WORKSPACE_STORAGE_KEY, HOME_WORKSPACE_ID, WORKSPACE_TABS_STORAGE_KEY } from "../src/workspaceTabs";
 import { openThreadInWorkspace } from "./testHelpers";
 
 afterEach(() => {
@@ -1429,6 +1429,19 @@ describe("sidebar session lifecycle", () => {
       expect(calls.some(c => c.method === "pty.kill" || JSON.stringify(c.params).includes("private tail"))).toBe(false);
     });
 
+    it("explains a truncated empty export without overwriting the manual draft", async () => {
+      await mountApp({ ...setup, replies: { ...setup.replies, "pty.export_excerpt": {
+        origin_node_id: "local", pty_id: "p", excerpt: "", truncated: true, touched_files: [],
+      } } });
+      menu("打开会话 shell");
+      await choose("交接…");
+      await change("交接简报", "keep me");
+      await click(excerpt);
+      expect(dialog().getByText(/已截断.*手动填写/)).toBeTruthy();
+      expect(dialog().getByDisplayValue("keep me")).toBeTruthy();
+      expect(submit().disabled).toBe(false);
+    });
+
     it.each([403, 408])("falls back to a manual brief after excerpt error %s", async code => {
       const { calls } = await mountApp({ ...setup, replies: { ...setup.replies,
         "pty.export_excerpt": Object.assign(new Error("unavailable"), { code }),
@@ -1496,6 +1509,41 @@ describe("sidebar session lifecycle", () => {
       expect(dialog().getByRole("alert").textContent).toContain("活跃任务");
     });
 
+    it("does not silently retarget an unacknowledged request when defaults change on reconnect", async () => {
+      const { socket, replies, calls } = await mountApp({ ...setup, replies: { ...setup.replies,
+        "workspace.handoff": new Promise(() => {}),
+      } });
+      menu("打开会话 shell");
+      await choose("交接…");
+      await change("交接简报", "one only");
+      await click("确认交接");
+      replies["node.settings_get"] = makeSettings({ agent_configs: [
+        { ...baseSlot, adapter: { slot: "claude" }, label: "Claude" },
+      ] });
+      replies["mount.list"] = [{ ...mount, mount_id: "replacement", local_path: "/replacement" }];
+      vi.useFakeTimers();
+      try {
+        await act(async () => socket.onclose!());
+        await act(async () => vi.advanceTimersByTimeAsync(500));
+        await act(async () => socket.onopen!());
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(submit().disabled).toBe(true);
+      expect(dialog().getByLabelText<HTMLSelectElement>("目标挂载目录").value).toBe("");
+      expect(dialog().getByLabelText<HTMLSelectElement>("目标引擎").value).toBe("");
+      await change("目标挂载目录", "replacement");
+      expect(submit().disabled).toBe(true);
+      await change("目标引擎", "claude");
+      expect(submit().disabled).toBe(false);
+      replies["workspace.handoff"] = new Error("timeout");
+      await click("确认交接");
+      const sent = calls.filter(c => c.method === "workspace.handoff").map(c => c.params as { handoff_id: string });
+      expect(sent[0]).toMatchObject({ target_mount_id: "here", target_adapter: { slot: "codex" } });
+      expect(sent[1]).toMatchObject({ target_mount_id: "replacement", target_adapter: { slot: "claude" } });
+      expect(sent[0]?.handoff_id).not.toBe(sent[1]?.handoff_id);
+    });
+
     it("reopens the existing target without resubmitting and disables a revoked source after reload", async () => {
       const target = { ...chat, thread_id: "new", mount_id: "here", project_id: "repo" };
       const { calls, replies, storage } = await mountApp({ ...setup, replies: { ...setup.replies,
@@ -1505,7 +1553,11 @@ describe("sidebar session lifecycle", () => {
       menu("打开会话 shell");
       await choose("交接…");
       await change("交接简报", "keep this");
+      const anotherTab = { from: { kind: "chat", origin_node_id: "local", thread_id: "other" },
+        to: { kind: "terminal", origin_node_id: "remote", pty_id: "other" } };
+      storage.set("hitch.handoff.v1.local", JSON.stringify([anotherTab]));
       await click("确认交接");
+      expect(JSON.parse(storage.get("hitch.handoff.v1.local")!)).toContainEqual(anotherTab);
       expect(dialog().getByDisplayValue("keep this")).toBeTruthy();
       replies["thread.list"] = [target, chat];
       await click("打开已创建的会话");
@@ -1582,6 +1634,110 @@ describe("sidebar session lifecycle", () => {
       expect(button("Codex · new").getAttribute("aria-pressed")).toBe("true");
       await click("交接自 Lab · Codex · old");
       expect(button("Codex · old").getAttribute("aria-pressed")).toBe("true");
+    });
+
+    it("requires the user to stop a source turn even if it starts after the dialog opens", async () => {
+      const { push, calls } = await mountApp(setup);
+      await click("打开会话 Codex · chat");
+      await click("交接");
+      await change("交接简报", "stay here");
+      const event = { thread_id: "chat", turn_id: "turn", seq: 1, item_id: null, event_kind: "turn_started",
+        payload: {}, created_at_ms: 1 };
+      await act(async () => push("event.thread_event", { event }));
+      expect(submit().disabled).toBe(true);
+      expect(dialog().getByText(/请先停止/)).toBeTruthy();
+      await act(async () => push("event.thread_event", { event: { ...event, seq: 2, event_kind: "turn_completed" } }));
+      expect(submit().disabled).toBe(false);
+      expect(dialog().getByDisplayValue("stay here")).toBeTruthy();
+      expect(calls.some(c => ["thread.cancel", "workspace.handoff"].includes(c.method))).toBe(false);
+    });
+
+    it("rechecks an unopened source before Chat handoff could cancel another client's turn", async () => {
+      const { replies, calls } = await mountApp(setup);
+      menu("打开会话 Codex · chat");
+      await choose("交接…");
+      replies["thread.list"] = [{ ...chat, status: "awaiting_permission" }];
+      await click("确认交接");
+      expect(dialog().getByRole("alert").textContent).toMatch(/请先停止/);
+      expect(calls.some(c => ["thread.cancel", "workspace.handoff"].includes(c.method))).toBe(false);
+    });
+
+    it("binds sidebar exports to the selected node even when two mounts share a PTY ID", async () => {
+      const { calls } = await mountApp({ ...setup, replies: { ...setup.replies,
+        "pty.list": ({ target_node_id }: { target_node_id: string }) => [{
+          ...shell, origin_node_id: target_node_id, project_id: "repo", title: target_node_id + " shell",
+          mount_id: target_node_id === "local" ? "here" : "there",
+        }],
+        "pty.export_excerpt": ({ target_node_id }: { target_node_id: string }) => ({
+          origin_node_id: target_node_id, pty_id: "p", excerpt: target_node_id + " tail", truncated: false,
+        }),
+      } });
+      for (const node of ["local", "remote"]) {
+        menu("打开会话 " + node + " shell");
+        await choose("交接…");
+        await click(excerpt);
+        expect(calls.at(-1)).toEqual({ method: "pty.export_excerpt", params: { target_node_id: node, pty_id: "p" } });
+        expect(dialog().getByDisplayValue(node + " tail")).toBeTruthy();
+        await click("取消");
+      }
+    });
+
+    it("retains the selected device when an available terminal becomes the active tab", async () => {
+      const { calls } = await mountApp({ ...setup, replies: { ...setup.replies,
+        "pty.list": ({ target_node_id }: { target_node_id: string }) => [{
+          ...shell, origin_node_id: target_node_id, project_id: "repo", title: target_node_id + " shell",
+          mount_id: target_node_id === "local" ? "here" : "there",
+        }],
+        "pty.export_excerpt": { origin_node_id: "remote", pty_id: "p", excerpt: "valid", truncated: false },
+      } });
+      await click("打开会话 remote shell");
+      await click("交接");
+      await click(excerpt);
+      expect(calls.filter(c => c.method === "pty.export_excerpt").map(c => c.params)).toEqual([
+        { target_node_id: "remote", pty_id: "p" },
+      ]);
+    });
+
+    it.each(["local", "remote"])("keeps the restored %s terminal tab bound across a same-ID listing", async node => {
+      const ws = node === "local" ? "here" : "there";
+      const { calls } = await mountApp({ ...setup, initialStorage: {
+        [ACTIVE_WORKSPACE_STORAGE_KEY]: ws,
+        [WORKSPACE_TABS_STORAGE_KEY]: JSON.stringify({ [ws]: {
+          tabs: [{ kind: "terminal", id: "pty/p", ptyId: "p", nodeId: node, title: node + " shell" }],
+          activeTabId: "pty/p",
+        } }),
+      }, replies: { ...setup.replies,
+        "pty.list": ({ target_node_id }: { target_node_id: string }) => [{
+          ...shell, origin_node_id: target_node_id, project_id: "repo", title: target_node_id + " shell",
+          mount_id: target_node_id === "local" ? "here" : "there",
+        }],
+        "pty.export_excerpt": { origin_node_id: node, pty_id: "p", excerpt: "valid", truncated: false },
+      } });
+      await click("交接");
+      await click(excerpt);
+      expect(calls.filter(c => c.method === "pty.export_excerpt")).toEqual([
+        { method: "pty.export_excerpt", params: { target_node_id: node, pty_id: "p" } },
+      ]);
+      await waitFor(() => expect(calls.filter(c => c.method === "pty.attach").map(c => c.params)).toEqual([
+        { target_node_id: node, pty_id: "p", last_byte_offset: 0 },
+      ]));
+    });
+
+    it("allows reverification after a remote thread is omitted by a temporary list timeout", async () => {
+      const remoteChat = { ...chat, thread_id: "chat_local_remote_t", origin_node_id: "remote", mount_id: "there" };
+      const { replies, calls } = await mountApp({ ...setup, threads: [remoteChat], initialStorage: {
+        "hitch.handoff.v1.local": JSON.stringify([{ from: { kind: "chat", thread_id: remoteChat.thread_id, origin_node_id: "remote" },
+          to: { kind: "terminal", origin_node_id: "local", pty_id: "p" } }]),
+      } });
+      await click("打开会话 shell");
+      const back = "交接自 Lab · Codex · chat_loc";
+      replies["thread.list"] = [];
+      await click(back);
+      expect(calls.some(c => c.method === "thread.subscribe")).toBe(false);
+      expect((button(back) as HTMLButtonElement).disabled).toBe(false);
+      replies["thread.list"] = [remoteChat];
+      await click(back);
+      expect(button("Codex · chat_loc").getAttribute("aria-pressed")).toBe("true");
     });
 
     it("blocks absent and read-only mounts, and retries a mismatched target snapshot", async () => {
