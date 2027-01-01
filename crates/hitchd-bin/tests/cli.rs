@@ -111,7 +111,7 @@ async fn version_and_self_test_are_isolated() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(
         run(dir.path(), &["--version"]).await.trim(),
-        "hitchd 2.0.0-alpha.1"
+        concat!("hitchd ", env!("CARGO_PKG_VERSION"))
     );
     let output = run(dir.path(), &["self-test"]).await;
     assert_eq!(
