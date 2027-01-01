@@ -6,11 +6,11 @@ import type {
 import {
   adapterDisplayName, adapterKey, adapterSlotDisplayName, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, Button, CommandPalette, type CommandItem,
   Composer, type ComposerDirectoryOption, ContextMenu, type ContextMenuEntry, type ContextMenuState, CreateWorkspaceDialog, eventText, formatControlShortcut, formatMenuShortcut, formatShortcut, IconChevronLeft, IconAlertTriangle, IconArrowDown, IconBell, IconChat, IconChevronDown, IconChevronRight, IconClipboard, IconClose, IconCopy, IconDiff, IconEraser, IconEyeOff, IconFolderGit,
-  IconAdapterMark, IconHandoff, IconInbox, IconLayoutSingle, IconMessagePlus, IconMessages, IconMoon, IconPencil, IconPin, IconPlus, IconSearch, IconServer, IconSettings,
+  IconAdapterMark, IconHandoff, IconInbox, IconLayoutSingle, IconMessages, IconMoon, IconPencil, IconPin, IconPlus, IconSearch, IconServer, IconSettings,
   IconSidebarToggle, IconStop, IconSun, IconTerminal, IconTrash, SidebarApprovalPanel, type ApprovalReceipt, ProjectWorkspaceManagerModal, Input, isTerminalTurnEvent, type Message, OrcaSidebar, type OrcaSidebarPreferences, type ReviewDraft,
   HandoffDialog, HandoffSummary, QuotaPanel, sanitizeOrcaSidebarPreferences, shouldIgnoreContextMenuEvent,
   type SettingsSection, type SidebarProjectGroup, type SidebarThreadItem, type SidebarWorkspaceItem, TAB_COLOR_SWATCHES, ThreadApprovalBar, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
-  type WorkspaceDirectoryCandidate, WorkspaceEmptyState, type WorkspaceEngineOption, type WorkspaceRecentThreadOption, WorkspaceTabBar, type WorkspaceTabItem,
+  supportsTui, isWorkspaceModeShortcut, workspaceCreateMenu, type WorkspaceDirectoryCandidate, WorkspaceEmptyState, type WorkspaceRecentThreadOption, WorkspaceTabBar, type WorkspaceTabItem,
   Dialog, type Layout, NodeSwitcherBar, RemoteHosts, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
   type WorkerDirectory, type WorkerLaunch,
 } from "@hitch/ui-core";
@@ -114,6 +114,31 @@ const TerminalSession = lazy(() => import("./TerminalSession"));
 const shell: PtySessionKind = { kind: "plain_shell", shell_override: null };
 
 function terminalKey(session: Pick<PtySessionSummary, "pty_id">) { return "pty/" + session.pty_id; }
+
+// Previewing a different mount must never commit a chat node or advance its navigation epoch.
+function useCreationNode(client: HitchRpcClient, target: string | undefined, snapshot?: NodeSettingsSnapshot, previewNeeded = true) {
+  const [preview, setPreview] = useState<{ id: string; node?: NodeSettingsSnapshot; error?: string }>();
+  const [retryKey, setRetryKey] = useState(0);
+  const retry = useCallback(() => setRetryKey(key => key + 1), []);
+  const missing = previewNeeded && snapshot?.node_id !== target ? target : undefined;
+  useEffect(() => {
+    setPreview(undefined);
+    if (!missing) return;
+    let current = true;
+    void client.nodeSettingsGet({ target_node_id: missing }).then(node => {
+      if (!current) return;
+      if (node.node_id !== missing) throw new Error("设备快照与请求目标不匹配");
+      setPreview({ id: missing, node });
+    }).catch(() => {
+      if (current) setPreview({ id: missing, error: "无法加载目标设备引擎" });
+    });
+    return () => { current = false; };
+  }, [client, missing, retryKey]);
+  if (!target) return { error: "目标设备离线或不可用" };
+  if (snapshot?.node_id === target) return { node: snapshot };
+  if (preview?.id !== target) return {};
+  return preview.error ? { error: preview.error, retry } : { node: preview.node };
+}
 
 function normalizeCanonicalPath(raw: string): string {
   const slashed = raw.replaceAll("\\", "/");
@@ -968,7 +993,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [handoffs, setHandoffs] = useState<Record<string, ThreadHandoffResult>>({});
   const [pendingHandoff, setPendingHandoff] = useState<ThreadHandoffResult>();
   const [shellMenu, setShellMenu] = useState<boolean | "drawer">(false);
-  const [tuiTarget, setTuiTarget] = useState<{ wsId: string; node: NodeSettingsSnapshot; error?: string }>();
+  const [tuiTarget, setTuiTarget] = useState<{ wsId: string; nodeId: string; includeShell: boolean; error?: string }>();
   const setTuiError = (error: string) => setTuiTarget(cur => cur && { ...cur, error });
   const [savedProvider, setSavedProvider] = useState("");
   const [drawerByWorkspace, setDrawerByWorkspace] = useState<Record<string, string>>(() => Object.create(null));
@@ -1035,7 +1060,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
     },
     [],
   );
-  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [contextMenu, setContextMenu] = useState<(ContextMenuState & { createIn?: string }) | null>(null);
+  const [tabMenuOpen, setTabMenuOpen] = useState(false);
   const closeContextMenu = useCallback(() => setContextMenu(null), []);
   const [renamingTerminal, setRenamingTerminal] = useState<{ ptyId: string; value: string } | null>(null);
   const [refreshingCapabilities, setRefreshingCapabilities] = useState(false);
@@ -1043,6 +1069,38 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [cmdkOpen, setCmdkOpen] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const activeTerminalPane = useRef<HTMLElement>(null);
+  const modeHistory = useRef(new Map<string, Partial<Record<WorkspaceTab["kind"], string>>>());
+  const modeFocus = useRef<{ kind: WorkspaceTab["kind"]; epoch: number }>(undefined);
+  useLayoutEffect(() => {
+    const history = modeHistory.current;
+    for (const [wsId, last] of history) {
+      const tabs = workspaceTabsById[wsId]?.tabs;
+      if (!tabs?.length) history.delete(wsId);
+      else {
+        if (!tabs.some(t => t.id === last.chat)) delete last.chat;
+        if (!tabs.some(t => t.id === last.terminal)) delete last.terminal;
+      }
+    }
+    if (activeWsTab) {
+      history.set(activeWorkspaceId, { ...history.get(activeWorkspaceId), [activeWsTab.kind]: activeWsTab.id });
+    }
+  }, [workspaceTabsById, activeWorkspaceId, activeWsTab]);
+
+  function focusMode(kind: WorkspaceTab["kind"]) {
+    // Showing the existing pane also triggers HitchTerminalPane's ResizeObserver.
+    const input = kind === "chat" ? composerRef.current
+      : activeTerminalPane.current?.querySelector<HTMLElement>(".xterm-helper-textarea");
+    input?.focus({ preventScroll: true });
+  }
+
+  useEffect(() => {
+    const request = modeFocus.current;
+    if (!request || request.epoch !== chatNavEpoch || request.kind !== activeWsTab?.kind) return;
+    if (request.kind === "chat" && composerRef.current?.disabled) return;
+    modeFocus.current = undefined;
+    focusMode(request.kind);
+  });
   const [file, setFile] = useState<{ path: string; request: number }>();
   const idRef = useRef(id);
   idRef.current = id;
@@ -2042,7 +2100,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const newDraftKey = allocateDraftKey(targetWorkspaceId);
 
     const currentNodeId = snapshotRef.current?.node_id ?? local?.node_id ?? "";
-    const targetNodeId = mount?.node_id ?? currentNodeId;
+    const targetNodeId = mount?.node_id ?? homeCreationNodeId();
 
     if (!targetNodeId || targetNodeId === currentNodeId) {
       setActiveWorkspaceId(targetWorkspaceId);
@@ -3166,15 +3224,47 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
   }
 
-  function chooseTui(wsId: string) {
-    const target = wsId === HOME_WORKSPACE_ID ? nodeId : activeMounts.find(m => m.mount_id === wsId)?.node_id;
-    if (!target || busy) return;
-    const epoch = chatNavEpochRef.current;
-    void run(async () => {
-      const node = snapshot?.node_id === target ? snapshot : await client.nodeSettingsGet({ target_node_id: target });
-      if (node.node_id !== target) throw new Error("设备快照与请求目标不匹配");
-      if (epoch === chatNavEpochRef.current) setTuiTarget({ wsId, node });
-    });
+  function homeCreationNodeId() {
+    const selected = snapshotRef.current?.node_id;
+    return selected && onlineNodeIdsRef.current.has(selected) ? selected : local?.node_id;
+  }
+
+  function creationNodeId(wsId: string) {
+    const target = wsId === HOME_WORKSPACE_ID
+      ? homeCreationNodeId()
+      : activeMounts.find(m => m.mount_id === wsId)?.node_id;
+    return state === "connected" && target && onlineNodeIdsRef.current.has(target) ? target : undefined;
+  }
+
+  function chooseTui(wsId: string, includeShell = false) {
+    const target = creationNodeId(wsId);
+    if (!target) {
+      setError("目标设备离线或不可用");
+      return;
+    }
+    retryCreationPreview(target);
+    setTuiTarget({ wsId, nodeId: target, includeShell });
+  }
+
+  function switchWorkspaceMode(kind: WorkspaceTab["kind"]) {
+    if (activeWsTab?.kind === kind) {
+      if (pendingSwitchRef.current || coldSwitchControllerRef.current) bumpChatNavEpoch();
+      focusMode(kind);
+      return;
+    }
+    const last = modeHistory.current.get(activeWorkspaceId)?.[kind];
+    const tab = activeWsState.tabs.find(t => t.kind === kind && t.id === last)
+      ?? activeWsState.tabs.findLast(t => t.kind === kind);
+    if (tab) selectTabInActiveWorkspace(tab.id);
+    else if (!creationNodeId(activeWorkspaceId)) {
+      setError("目标设备离线或不可用");
+      return;
+    } else if (kind === "chat") openDraftTabInWorkspace(activeWorkspaceId);
+    else {
+      chooseTui(activeWorkspaceId, true);
+      return;
+    }
+    modeFocus.current = { kind, epoch: chatNavEpochRef.current };
   }
 
   function openTerminalInWorkspace(targetWorkspaceId: string, overrideNodeId?: string, slot?: WorkerLaunch["slot"]) {
@@ -3186,7 +3276,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (targetWorkspaceId !== HOME_WORKSPACE_ID && !mount) return;
     if (mount && overrideNodeId && mount.node_id !== overrideNodeId) return;
     const targetNode = overrideNodeId ?? mount?.node_id ?? nodeId;
-    if (!targetNode) return;
+    if (!targetNode || !onlineNodeIdsRef.current.has(targetNode) || (slot && (!slot.enabled || !supportsTui(slot)))) return;
     const directory: WorkerDirectory = mount
       ? { cwd: mount.local_path, project_id: mount.project_id, mount_id: mount.mount_id }
       : { cwd: "", project_id: null, mount_id: null };
@@ -3194,10 +3284,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
       await spawn(targetNode, slot ? {
         kind: "agent_tui_worker", adapter: slot.adapter,
         model: slot.default_model, effort: slot.default_effort, extra_args: [],
-      } : shell, directory, false, false, undefined, targetWorkspaceId);
+      } : shell, directory, false, false, undefined, mount?.mount_id);
       setTuiTarget(undefined);
       setShellMenu(false);
-    }, false, slot ? setTuiError : undefined);
+    }, false, tuiTarget ? setTuiError : undefined);
   }
 
   function openShell(target = nodeId, inDrawer = false) {
@@ -3211,7 +3301,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           ? { cwd: workspace ?? "", project_id: project, mount_id: terminal?.mount_id ?? null }
           : { cwd: "", project_id: null, mount_id: null };
     void run(async () => {
-      await spawn(target, shell, directory, false, inDrawer, undefined, originWsId);
+      await spawn(target, shell, directory, false, inDrawer, undefined, inDrawer ? originWsId : mount?.mount_id);
       setShellMenu(false);
     });
   }
@@ -3219,6 +3309,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
       if (e.isComposing) return;
+      if (isWorkspaceModeShortcut(e, desktop.platform)) {
+        if (pageRef.current !== "studio" || cmdkOpen || document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) {
+          setContextMenu(null);
+          switchWorkspaceMode(activeWsTab?.kind === "terminal" ? "chat" : "terminal");
+        }
+        return;
+      }
       const inTerminal = Boolean((e.target as Element | null)?.closest?.(".xterm"));
       const key = e.key.toLowerCase();
       if (key === "escape" && (pageRef.current !== "studio" || zen) && !e.defaultPrevented &&
@@ -3293,7 +3393,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
         doesTerminalBelongToWorkspace(t, activeWorkspaceId, activeMount, activeMounts),
     );
     if (!existing) openShell(nodeId, true);
-    else if (terminalKey(existing) !== id) showShell(terminalKey(existing), activeWorkspaceId);
+    else if (terminalKey(existing) !== id && !activeWsState.tabs.some(t => t.id === terminalKey(existing))) {
+      showShell(terminalKey(existing), activeWorkspaceId);
+    }
   }, [
     busy,
     page,
@@ -3638,6 +3740,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
           );
           if (nextPreview !== workspaceTabsByIdRef.current) {
             workspaceTabsByIdRef.current = nextPreview;
+            const last = modeHistory.current.get(capturedWorkspaceId);
+            if (capturedWorkspaceId === resolvedCreatedWsId && last?.chat === sourceDraftKey) {
+              last.chat = created.thread_id;
+            }
           }
           updateWorkspaceTabs(cur => {
             if (!hasOriginDraftTab(cur, capturedWorkspaceId, sourceDraftKey, originDraftInstanceKey)) {
@@ -4451,7 +4557,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const closeShortcut = formatMenuShortcut("W", menuPlatform);
   const renameShortcut = formatMenuShortcut("R", menuPlatform);
 
-  function openMenuAt(event: MouseEvent, items: ContextMenuEntry[], ariaLabel: string) {
+  function openMenuAt(event: MouseEvent, items: ContextMenuEntry[], ariaLabel: string, createIn?: string) {
     if (shouldIgnoreContextMenuEvent(event.target)) return;
     event.preventDefault();
     event.stopPropagation();
@@ -4460,11 +4566,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const rect = !hasCoords && event.currentTarget instanceof Element
       ? event.currentTarget.getBoundingClientRect()
       : null;
+    if (createIn) retryCreationPreview(creationNodeId(createIn));
     setContextMenu({
       x: rect ? rect.left : event.clientX,
       y: rect ? rect.bottom + 4 : event.clientY,
       items,
       ariaLabel,
+      createIn,
     });
   }
 
@@ -4651,22 +4759,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   function handleWorkspaceContextMenu(ws: SidebarWorkspaceItem, event: MouseEvent) {
     openMenuAt(event, [
-      {
-        type: "item",
-        id: "ws-new-chat",
-        label: "新建 Agent 对话",
-        icon: <IconMessagePlus size={15} />,
-        disabled: busy,
-        onSelect: () => openDraftTabInWorkspace(ws.id),
-      },
-      {
-        type: "item",
-        id: "ws-new-term",
-        label: "新建终端",
-        icon: <IconTerminal size={15} />,
-        disabled: busy,
-        onSelect: () => openTerminalInWorkspace(ws.id),
-      },
       { type: "separator" },
       {
         type: "item",
@@ -4700,7 +4792,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         disabled: busy,
         onSelect: () => void removeWorkspace(ws.id),
       },
-    ], `工作区 ${ws.name} 菜单`);
+    ], `工作区 ${ws.name} 菜单`, ws.id);
   }
 
   function handleTerminalContextMenu(pty: PtySessionSummary, event: MouseEvent, scope: "sidebar" | "tab" = "sidebar") {
@@ -5239,14 +5331,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const workspaceTabItems = sessions.get(activeWorkspaceId) ?? [];
 
   function quickCreate(wsId: string, event: MouseEvent) {
-    openMenuAt(event, [
-      { type: "item", id: "chat", label: "新建 Agent 对话", icon: <IconChat size={15} />,
-        onSelect: () => openDraftTabInWorkspace(wsId) },
-      { type: "item", id: "shell", label: "新建 Shell", icon: <IconTerminal size={15} />,
-        onSelect: () => openTerminalInWorkspace(wsId) },
-      { type: "item", id: "tui", label: "新建 TUI Worker", icon: <IconTerminal size={15} />,
-        onSelect: () => chooseTui(wsId) },
-    ], "快速新建");
+    openMenuAt(event, [], "快速新建", wsId);
   }
 
   const sidebar = approvalsOpen ? (
@@ -5305,15 +5390,60 @@ export function App({ socketFactory, onBackgroundPermission }: {
     />
   );
 
-  const workspaceEngineOptions: WorkspaceEngineOption[] = useMemo(() => {
-    if (!snapshot) return [];
-    return snapshot.agent_configs
-      .filter(s => s.enabled === true)
-      .map(s => ({
-        slotKey: adapterKey(s.adapter),
-        label: adapterDisplayName(s.adapter, { compact: true }),
-      }));
-  }, [snapshot]);
+  const activeTarget = creationNodeId(activeWorkspaceId);
+  const menuWorkspace = tuiTarget?.wsId ?? contextMenu?.createIn;
+  const menuTarget = menuWorkspace && creationNodeId(menuWorkspace);
+  function creationSnapshot(target?: string) {
+    if (!target) return;
+    return ownGet(gateway.snapshotsByNode, target) ?? (snapshot?.node_id === target ? snapshot : undefined);
+  }
+  const activeNode = useCreationNode(client, activeTarget, creationSnapshot(activeTarget),
+    page === "studio" && (tabMenuOpen || menuTarget === activeTarget || activeWsTab?.kind === "terminal" ||
+      (!activeWsTab && !pendingSwitch?.lockComposer)));
+  const otherNode = useCreationNode(client, menuTarget === activeTarget ? undefined : menuTarget, creationSnapshot(menuTarget));
+  const menuNode = menuTarget === activeTarget ? activeNode : otherNode;
+  const tuiNode = tuiTarget?.nodeId === menuTarget ? menuNode.node : undefined;
+  const tuiSlots = tuiNode?.agent_configs.filter(slot => slot.enabled && supportsTui(slot)) ?? [];
+
+  function retryCreationPreview(target?: string) {
+    if (target === activeTarget) activeNode.retry?.();
+    else if (target === menuTarget) otherNode.retry?.();
+  }
+
+  function openRecentThread(threadId: string) {
+    const target = threads.find(t => t.thread_id === threadId);
+    if (target) activateChatTab(target, { workspaceId: activeWorkspaceId, mode: "switch" });
+  }
+
+  // A menu can stay open while streaming updates replace the navigation callbacks.
+  const creationActions = useRef({ openDraftTabInWorkspace, openTerminalInWorkspace, chooseTui, openRecentThread });
+  useLayoutEffect(() => {
+    creationActions.current = { openDraftTabInWorkspace, openTerminalInWorkspace, chooseTui, openRecentThread };
+  });
+
+  function creationProps(wsId: string, target: string | undefined, preview: ReturnType<typeof useCreationNode>) {
+    const enabled = preview.node?.agent_configs.filter(slot => slot.enabled) ?? [];
+    return {
+      busy: busy || !target,
+      offline: !target,
+      onRetryEngines: preview.retry,
+      engineHint: preview.error ?? (!preview.node ? "正在加载引擎…" : undefined),
+      engines: enabled.map(slot => ({
+        slotKey: adapterKey(slot.adapter),
+        label: adapterDisplayName(slot.adapter, { compact: true, fallbackLabel: slot.label }),
+        launchTui: supportsTui(slot) ? () => creationActions.current.openTerminalInWorkspace(wsId, target, slot) : undefined,
+      })),
+      onNewChat: (adapterSlot?: string) => creationActions.current.openDraftTabInWorkspace(wsId, adapterSlot),
+      onNewTerminal: () => creationActions.current.openTerminalInWorkspace(wsId, target),
+      onNewTui: () => creationActions.current.chooseTui(wsId),
+      onOpenRecentThread: (threadId: string) => creationActions.current.openRecentThread(threadId),
+    };
+  }
+  const activeCreation = useMemo(() => creationProps(activeWorkspaceId, activeTarget, activeNode),
+    [activeWorkspaceId, activeTarget, activeNode.node, activeNode.error, activeNode.retry, busy]);
+  const contextItems = useMemo(() => contextMenu?.createIn
+    ? [...workspaceCreateMenu(creationProps(contextMenu.createIn, menuTarget, menuNode)), ...contextMenu.items]
+    : contextMenu?.items ?? [], [contextMenu, menuTarget, menuNode.node, menuNode.error, menuNode.retry, busy]);
 
   const workspaceRecentThreads: WorkspaceRecentThreadOption[] = useMemo(() => {
     const openThreadIds = new Set(
@@ -5352,7 +5482,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     return out;
   }, [activeMounts, gateway.projects, threads, terminals]);
 
-  const bottom = drawer
+  const bottom = drawer && !activeWsState.tabs.some(t => t.id === drawer)
     ? terminals.find(t => terminalKey(t) === drawer && doesTerminalBelongToWorkspace(t, activeWorkspaceId, activeMount, activeMounts))
     : undefined;
 
@@ -5589,7 +5719,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           {
             id: "open-terminal",
             title: "打开工程终端",
-            description: "启动本机或远端交互式 Shell 终端抽屉",
+            description: "在主区新标签页打开本机或远端交互式 Shell",
             icon: "terminal",
             onClick: () => {
               if (!nodeId || !prefs) return;
@@ -5759,7 +5889,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           }) : undefined}
         onRemoveQueueItem={thread ? queue_id =>
           gateway.removeThreadQueueItem({ thread_id: thread.thread_id, queue_id }) : undefined}
-        onOpenTerminal={nodeId && prefs ? () => (online.length > 1 || !activeDevice?.online ? setShellMenu(true) : openShell()) : undefined}
+        onOpenTerminal={nodeId && prefs ? () => switchWorkspaceMode("terminal") : undefined}
         onNodeChange={node => run(async () => {
           const sourceDraftKey = draftKeyRef.current;
           gateway.setDesiredNode(node);
@@ -5851,23 +5981,15 @@ export function App({ socketFactory, onBackgroundPermission }: {
         workspaceName={activeWorkspaceName}
         tabs={workspaceTabItems}
         activeTabId={activeWsState.activeTabId}
-        engines={workspaceEngineOptions}
+        {...activeCreation}
+        onSwitchMode={switchWorkspaceMode}
         recentThreads={workspaceRecentThreads}
         layout={layout}
-        busy={busy}
         onLayout={setLayout}
         onSelectTab={selectTabInActiveWorkspace}
         onCloseTab={closeTabInActiveWorkspace}
         onTabContextMenu={handleWorkspaceTabContextMenu}
-        onNewChat={adapterSlot => openDraftTabInWorkspace(activeWorkspaceId, adapterSlot)}
-        onNewTui={() => chooseTui(activeWorkspaceId)}
-        onNewTerminal={() => openTerminalInWorkspace(activeWorkspaceId)}
-        onOpenRecentThread={threadId => {
-          const target = threads.find(t => t.thread_id === threadId);
-          if (target) {
-            activateChatTab(target, { workspaceId: activeWorkspaceId, mode: "switch" });
-          }
-        }}
+        onCreateMenuOpenChange={setTabMenuOpen}
       />
     )}
     drawer={isWorkspaceView && !zen && bottom && <section className="terminal-drawer" aria-label="终端抽屉" data-collapsed={collapsed}>
@@ -5903,7 +6025,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       open={Boolean(contextMenu)}
       x={contextMenu?.x ?? 0}
       y={contextMenu?.y ?? 0}
-      items={contextMenu?.items ?? []}
+      items={contextItems}
       ariaLabel={contextMenu?.ariaLabel}
       onClose={closeContextMenu}
     />
@@ -5979,14 +6101,21 @@ export function App({ socketFactory, onBackgroundPermission }: {
           await openHandoff(result);
         });
       }} />}
-    <Dialog title="新建 TUI Worker" open={!!tuiTarget} onOpenChange={() => setTuiTarget(undefined)}>
+    <Dialog title={tuiTarget?.includeShell ? "选择终端或 TUI Agent" : "新建 TUI Worker"} open={!!tuiTarget} onOpenChange={() => setTuiTarget(undefined)}>
       {tuiTarget && <>
-        <p className="meta">{tuiTarget.node.display_name} · 选择终端引擎</p>
+        <p className="meta">{deviceName(tuiTarget.nodeId)} · 选择终端引擎</p>
         <div className="tui-engines">
-          {!tuiTarget.node.agent_configs.some(s => s.enabled) && <p>请在设备设置启用引擎</p>}
-          {tuiTarget.node.agent_configs.filter(s => s.enabled).map(slot =>
+          {tuiTarget.includeShell && <Button disabled={busy || menuTarget !== tuiTarget.nodeId}
+            onClick={() => openTerminalInWorkspace(tuiTarget.wsId, tuiTarget.nodeId)}>
+            <IconTerminal size={18} />普通终端 (Shell)
+          </Button>}
+          {!tuiNode && <p role="status">{menuNode.error ?? (menuTarget === tuiTarget.nodeId ? "正在加载引擎…" : "工作区目标设备已变更")}</p>}
+          {menuTarget === tuiTarget.nodeId && menuNode.retry &&
+            <Button onClick={menuNode.retry}>重试加载引擎</Button>}
+          {tuiNode && !tuiSlots.length && <p>请在设备设置启用支持 TUI 的引擎</p>}
+          {tuiSlots.map(slot =>
             <Button key={adapterKey(slot.adapter)} disabled={busy}
-              onClick={() => openTerminalInWorkspace(tuiTarget.wsId, tuiTarget.node.node_id, slot)}>
+              onClick={() => openTerminalInWorkspace(tuiTarget.wsId, tuiTarget.nodeId, slot)}>
               <IconAdapterMark slot={slot.adapter.slot} size={18} />
               <span className="truncate">{adapterDisplayName(slot.adapter, { compact: true, fallbackLabel: slot.label })}</span>
               <span className="meta truncate" aria-hidden="true">{slot.default_model}</span>
@@ -6285,19 +6414,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
           <WorkspaceEmptyState
           workspaceName={activeWorkspaceName}
           isHome={!activeMount}
-          deviceName={activeMount ? deviceName(activeMount.node_id) : snapshot?.display_name}
+          deviceName={activeTarget ? deviceName(activeTarget) : activeMount && deviceName(activeMount.node_id)}
           workspacePath={activeMount?.local_path}
           recentThreads={workspaceRecentThreads}
           onboarding={welcomeOnboarding}
-          busy={busy}
-          onNewChat={() => openDraftTabInWorkspace(activeWorkspaceId)}
-          onNewTerminal={() => openTerminalInWorkspace(activeWorkspaceId)}
-          onOpenRecentThread={threadId => {
-            const target = threads.find(t => t.thread_id === threadId);
-            if (target) {
-              activateChatTab(target, { workspaceId: activeWorkspaceId, mode: "switch" });
-            }
-          }}
+          {...activeCreation}
         />
         </>
       ) : (
@@ -6309,6 +6430,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
             return (
               <section
                 key={wsTab.id}
+                ref={selected && wsTab.kind === "terminal" ? activeTerminalPane : undefined}
                 aria-label={item.label}
                 className="studio session-pane"
                 hidden={hidden}

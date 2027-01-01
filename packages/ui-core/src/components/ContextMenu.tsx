@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import type { DesktopPlatform } from "../desktopWindow";
+import { isWorkspaceModeShortcut, type DesktopPlatform } from "../desktopWindow";
 import { IconCheck, IconChevronRight } from "../icons";
 
 export type ContextMenuSwatch = {
@@ -39,6 +39,7 @@ export type ContextMenuItemEntry = {
 export type ContextMenuEntry =
   | ContextMenuItemEntry
   | { type: "separator"; id?: string }
+  | { type: "heading"; label: string }
   | {
       type: "swatches";
       id: string;
@@ -112,6 +113,16 @@ function navigableIndices(items: ContextMenuEntry[]): number[] {
   return out;
 }
 
+// Remote engine rows can arrive between an arrow key and Enter.
+function menuIndex(items: ContextMenuEntry[], id?: string) {
+  return id === undefined ? -1 : items.findIndex(item => item.type === "item" && item.id === id && !item.disabled);
+}
+
+function menuId(items: ContextMenuEntry[], index: number) {
+  const entry = items[index];
+  return entry?.type === "item" ? entry.id : undefined;
+}
+
 type SubmenuProps = {
   items: ContextMenuEntry[];
   anchorRect: DOMRect;
@@ -124,7 +135,9 @@ type SubmenuProps = {
 function ContextSubmenu({ items, anchorRect, focusOnOpen, focusNonce, onCloseAll, onCloseSubmenu }: SubmenuProps) {
   const subRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState(() => clampSubmenuPosition(anchorRect, 196, 140));
-  const [activeIndex, setActiveIndex] = useState<number>(() => navigableIndices(items)[0] ?? -1);
+  const first = navigableIndices(items)[0] ?? -1;
+  const [activeId, setActiveId] = useState(menuId(items, first));
+  const activeIndex = menuIndex(items, activeId);
 
   useLayoutEffect(() => {
     const el = subRef.current;
@@ -135,17 +148,15 @@ function ContextSubmenu({ items, anchorRect, focusOnOpen, focusNonce, onCloseAll
 
   useEffect(() => {
     if (!focusOnOpen) return;
-    const indices = navigableIndices(items);
-    const first = indices[0] ?? -1;
-    setActiveIndex(first);
+    setActiveId(menuId(items, first));
     const firstBtn = first >= 0
       ? (subRef.current?.querySelector(`[data-submenu-idx="${first}"]`) as HTMLElement | null)
       : null;
     (firstBtn ?? subRef.current)?.focus({ preventScroll: true });
-  }, [focusOnOpen, focusNonce, items]);
+  }, [focusOnOpen, focusNonce, first]);
 
   function moveFocusTo(index: number) {
-    setActiveIndex(index);
+    setActiveId(menuId(items, index));
     const btn = subRef.current?.querySelector(`[data-submenu-idx="${index}"]`) as HTMLElement | null;
     btn?.focus({ preventScroll: true });
   }
@@ -200,7 +211,7 @@ function ContextSubmenu({ items, anchorRect, focusOnOpen, focusNonce, onCloseAll
         if (entry.type === "separator") {
           return <div key={entry.id ?? `sep-${idx}`} role="separator" className="hitch-context-menu-separator" />;
         }
-        if (entry.type === "swatches") return null;
+        if (entry.type === "swatches" || entry.type === "heading") return null;
         const className = [
           "hitch-context-menu-item",
           entry.danger ? "is-danger" : "",
@@ -216,7 +227,7 @@ function ContextSubmenu({ items, anchorRect, focusOnOpen, focusNonce, onCloseAll
             className={className}
             disabled={entry.disabled}
             aria-disabled={entry.disabled ? "true" : undefined}
-            onMouseEnter={() => { if (!entry.disabled) setActiveIndex(idx); }}
+            onMouseEnter={() => { if (!entry.disabled) setActiveId(entry.id); }}
             onClick={e => {
               e.stopPropagation();
               if (entry.disabled) return;
@@ -242,6 +253,7 @@ export type ContextMenuProps = {
   items: ContextMenuEntry[];
   ariaLabel?: string;
   portalContainer?: HTMLElement | null;
+  trigger?: HTMLElement;
   onClose: () => void;
 };
 
@@ -259,23 +271,31 @@ export function ContextMenu({
   items,
   ariaLabel = "上下文菜单",
   portalContainer,
+  trigger,
   onClose,
 }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState(() => clampMenuPosition(x, y, 224, 240));
-  const [activeIndex, setActiveIndex] = useState<number>(-1);
+  const [activeId, setActiveId] = useState<string>();
+  const activeIndex = menuIndex(items, activeId);
   const [submenuState, setSubmenuState] = useState<{
-    index: number;
+    id: string;
     rect: DOMRect;
     focusOnOpen?: boolean;
     focusNonce: number;
   } | null>(null);
   const submenuNonceRef = useRef(0);
+  const submenuIndex = menuIndex(items, submenuState?.id);
 
   useLayoutEffect(() => {
     if (!open) return;
-    setActiveIndex(-1);
+    setActiveId(undefined);
     setSubmenuState(null);
+    menuRef.current?.focus({ preventScroll: true });
+  }, [open, x, y]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
     const el = menuRef.current;
     if (!el) {
       setPos(clampMenuPosition(x, y, 224, 240));
@@ -287,7 +307,6 @@ export function ContextMenu({
 
   useEffect(() => {
     if (!open) return;
-    menuRef.current?.focus({ preventScroll: true });
     const isInsideMenu = (target: EventTarget | null) => {
       if (!(target instanceof Node)) return false;
       return Boolean(
@@ -296,7 +315,7 @@ export function ContextMenu({
       );
     };
     const handlePointerDown = (e: MouseEvent | PointerEvent) => {
-      if (isInsideMenu(e.target)) return;
+      if (isInsideMenu(e.target) || (e.target instanceof Node && trigger?.contains(e.target))) return;
       onClose();
     };
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -308,7 +327,7 @@ export function ContextMenu({
       }
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         const lower = e.key.toLowerCase();
-        if (e.key === "," || lower === "k" || lower === "b") {
+        if (e.key === "," || lower === "k" || lower === "b" || (!e.repeat && isWorkspaceModeShortcut(e))) {
           onClose();
         }
       }
@@ -344,7 +363,7 @@ export function ContextMenu({
       window.removeEventListener("contextmenu", handleOtherContextMenu, true);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [open, onClose]);
+  }, [open, onClose, trigger]);
 
   if (!open || items.length === 0) return null;
 
@@ -355,7 +374,7 @@ export function ContextMenu({
       return;
     }
     setSubmenuState({
-      index: idx,
+      id: entry.id,
       rect: target.getBoundingClientRect(),
       focusOnOpen,
       focusNonce: ++submenuNonceRef.current,
@@ -369,13 +388,15 @@ export function ContextMenu({
       e.preventDefault();
       const posIdx = indices.indexOf(activeIndex);
       const next = posIdx < 0 ? indices[0]! : indices[(posIdx + 1) % indices.length]!;
-      setActiveIndex(next);
+      menuRef.current?.querySelector(`[data-menu-idx="${next}"]`)?.scrollIntoView?.({ block: "nearest" });
+      setActiveId(menuId(items, next));
       setSubmenuState(null);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       const posIdx = indices.indexOf(activeIndex);
       const prev = posIdx < 0 ? indices[indices.length - 1]! : indices[(posIdx - 1 + indices.length) % indices.length]!;
-      setActiveIndex(prev);
+      menuRef.current?.querySelector(`[data-menu-idx="${prev}"]`)?.scrollIntoView?.({ block: "nearest" });
+      setActiveId(menuId(items, prev));
       setSubmenuState(null);
     } else if (e.key === "ArrowRight") {
       const entry = items[activeIndex];
@@ -387,7 +408,7 @@ export function ContextMenu({
     } else if (e.key === "ArrowLeft") {
       if (submenuState) {
         e.preventDefault();
-        const prevIdx = submenuState.index;
+        const prevIdx = submenuIndex;
         setSubmenuState(null);
         const parentBtn = menuRef.current?.querySelector(`[data-menu-idx="${prevIdx}"]`) as HTMLElement | null;
         (parentBtn ?? menuRef.current)?.focus({ preventScroll: true });
@@ -406,7 +427,7 @@ export function ContextMenu({
     }
   }
 
-  const activeSubmenuEntry = submenuState ? items[submenuState.index] : undefined;
+  const activeSubmenuEntry = submenuState ? items[submenuIndex] : undefined;
 
   const content = (
     <>
@@ -423,6 +444,9 @@ export function ContextMenu({
         {items.map((entry, idx) => {
           if (entry.type === "separator") {
             return <div key={entry.id ?? `sep-${idx}`} role="separator" className="hitch-context-menu-separator" />;
+          }
+          if (entry.type === "heading") {
+            return <div key={entry.label} className="hitch-context-menu-heading">{entry.label}</div>;
           }
           if (entry.type === "swatches") {
             return (
@@ -465,7 +489,7 @@ export function ContextMenu({
             "hitch-context-menu-item",
             entry.danger ? "is-danger" : "",
             entry.disabled ? "is-disabled" : "",
-            activeIndex === idx || submenuState?.index === idx ? "is-active" : "",
+            activeIndex === idx || submenuIndex === idx ? "is-active" : "",
           ].filter(Boolean).join(" ");
 
           return (
@@ -478,13 +502,13 @@ export function ContextMenu({
               disabled={entry.disabled}
               aria-disabled={entry.disabled ? "true" : undefined}
               aria-haspopup={hasSubmenu ? "menu" : undefined}
-              aria-expanded={hasSubmenu ? submenuState?.index === idx : undefined}
+              aria-expanded={hasSubmenu ? submenuIndex === idx : undefined}
               onMouseEnter={e => {
                 if (entry.disabled) {
                   setSubmenuState(null);
                   return;
                 }
-                setActiveIndex(idx);
+                setActiveId(entry.id);
                 if (hasSubmenu) openSubmenuFor(idx, e.currentTarget);
                 else setSubmenuState(null);
               }}
@@ -517,7 +541,7 @@ export function ContextMenu({
           focusNonce={submenuState.focusNonce}
           onCloseAll={onClose}
           onCloseSubmenu={() => {
-            const prevIdx = submenuState.index;
+            const prevIdx = submenuIndex;
             setSubmenuState(null);
             const parentBtn = menuRef.current?.querySelector(`[data-menu-idx="${prevIdx}"]`) as HTMLElement | null;
             (parentBtn ?? menuRef.current)?.focus({ preventScroll: true });

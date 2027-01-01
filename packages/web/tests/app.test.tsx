@@ -3029,3 +3029,57 @@ it("Orca surfaces approval errors in zen mode after hiding Diff", async () => {
   await click("允许一次");
   expect(screen.getByRole("alert").textContent).toContain("审批失败");
 });
+
+it.each([["MacIntel", "新建标签页"], ["Win32", "更多操作"]])(
+  "dismisses the open menu on %s before restoring xterm focus from %s", async (platform, trigger) => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    await Promise.all([mount(false, undefined, [], {
+      "pty.spawn": tui, "pty.attach": { ...tui, snapshot_base64: "" },
+    }), import("../src/TerminalSession")]);
+    await click("Pi TUI");
+    await waitFor(() => expect(document.querySelector(".session-pane .xterm-helper-textarea")).toBeTruthy());
+    const input = document.querySelector(".session-pane .xterm-helper-textarea")!;
+    await click("切换到对话视图");
+    await click("Split Right");
+    await click(trigger);
+    const menu = screen.getByRole("menu");
+    const keys = { code: "Backslash", key: "|", shiftKey: true, metaKey: platform === "MacIntel", ctrlKey: platform !== "MacIntel" };
+    fireEvent.keyDown(menu, { ...keys, altKey: true });
+    expect(screen.getByRole("menu")).toBe(menu);
+    fireEvent.keyDown(menu, keys);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(input);
+  },
+);
+
+it("switches back to the same xterm and draft through the segments and Composer in split view", async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  const [{ calls }] = await Promise.all([mount(false, undefined, [], {
+    "pty.spawn": tui, "pty.attach": { ...tui, snapshot_base64: "" },
+  }), import("../src/TerminalSession")]);
+  await click("Pi TUI");
+  await waitFor(() => expect(calls).toContainEqual({ method: "pty.attach",
+    params: { pty_id: "p", target_node_id: "local", last_byte_offset: 0 } }));
+  const input = document.querySelector(".session-pane .xterm-helper-textarea")!;
+  expect(input).toBeTruthy();
+  await click("切换到对话视图");
+  expect(input.closest(".session-pane")?.hasAttribute("hidden")).toBe(true);
+  expect(calls.some(c => c.method === "thread.create")).toBe(false);
+  typeIn("消息", "保留草稿");
+  await click("打开终端模式");
+  expect(document.activeElement).toBe(input);
+  expect(input.closest(".session-pane")?.hasAttribute("hidden")).toBe(false);
+  (input as HTMLElement).blur();
+  await click("切换到终端视图");
+  expect(document.activeElement).toBe(input);
+  await click("Split Right");
+  await click("切换到对话视图");
+  expect(screen.getByDisplayValue("保留草稿")).toBe(document.activeElement);
+  await click("更多操作");
+  await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: /切换到终端模式/ })); });
+  expect(screen.getByLabelText("Split Right").getAttribute("aria-pressed")).toBe("true");
+  expect(document.activeElement).toBe(input);
+  expect(calls.filter(c => ["pty.spawn", "pty.attach", "pty.detach"].includes(c.method)).map(c => c.method))
+    .toEqual(["pty.spawn", "pty.attach"]);
+});

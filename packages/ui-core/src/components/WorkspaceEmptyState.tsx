@@ -2,25 +2,20 @@ import type { WelcomeOnboarding } from "../Composer";
 import {
   HitchLogo,
   IconAdapterMark,
-  IconChat,
   IconCheck,
   IconSettings,
   IconSparkles,
-  IconTerminal,
 } from "../icons";
 import { Button } from "../primitives";
-import type { WorkspaceRecentThreadOption } from "./WorkspaceTabBar";
+import { workspaceCreateGroups, type WorkspaceCreateProps, type WorkspaceRecentThreadOption } from "./WorkspaceTabBar";
 
-export type WorkspaceEmptyStateProps = {
+export type WorkspaceEmptyStateProps = WorkspaceCreateProps & {
   workspaceName: string;
   isHome?: boolean;
   deviceName?: string;
   workspacePath?: string;
   recentThreads?: readonly WorkspaceRecentThreadOption[];
   onboarding?: WelcomeOnboarding;
-  busy?: boolean;
-  onNewChat: () => void;
-  onNewTerminal: () => void;
   onOpenRecentThread?: (threadId: string) => void;
 };
 
@@ -31,10 +26,8 @@ export function WorkspaceEmptyState({
   workspacePath,
   recentThreads = [],
   onboarding,
-  busy = false,
-  onNewChat,
-  onNewTerminal,
   onOpenRecentThread,
+  ...createProps
 }: WorkspaceEmptyStateProps) {
   return (
     <section className="ws-empty-state" aria-label={`工作区 ${workspaceName} 空态`}>
@@ -122,15 +115,20 @@ export function WorkspaceEmptyState({
       )}
 
       <div className="ws-empty-actions">
-        <Button className="subtle-outline" disabled={busy} onClick={onNewChat}>
-          <IconChat size={15} />
-          <span>新建 Agent 对话</span>
-        </Button>
-        <Button disabled={busy} onClick={onNewTerminal}>
-          <IconTerminal size={15} />
-          <span>新建终端</span>
-        </Button>
+        {workspaceCreateGroups(createProps).map(({ label, items }) => (
+          <div role="group" aria-label={label} key={label}>
+            <div className="ws-empty-recent-title">{label}</div>
+            {items.map(item => (
+              <Button key={item.id} disabled={item.disabled} onClick={item.onSelect}>
+                {item.icon}<span className="truncate">{item.label}</span>
+              </Button>
+            ))}
+          </div>
+        ))}
       </div>
+
+      {createProps.engineHint && <p role="status">{createProps.engineHint}</p>}
+      {createProps.onRetryEngines && <Button onClick={createProps.onRetryEngines}>重试加载引擎</Button>}
 
       {recentThreads.length > 0 && onOpenRecentThread && (
         <div className="ws-empty-recent" role="group" aria-label="最近对话">
@@ -140,7 +138,7 @@ export function WorkspaceEmptyState({
               key={item.threadId}
               type="button"
               className="ws-empty-recent-item"
-              disabled={busy}
+              disabled={createProps.busy}
               onClick={() => onOpenRecentThread(item.threadId)}
             >
               <IconAdapterMark slot={item.adapterSlot} size={14} />

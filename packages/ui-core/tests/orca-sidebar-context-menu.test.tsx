@@ -97,6 +97,65 @@ const runningPty: PtySessionSummary = {
 };
 
 describe("Orca ContextMenu component", () => {
+  it("keeps keyboard selection through fresh items and resets it at a new anchor", () => {
+    const action = vi.fn();
+    const menu = (version: number, x = 10) => (
+      <ContextMenu open x={x} y={20} onClose={vi.fn()} items={[
+        { type: "heading", label: "对话型（ACP）" },
+        { type: "item", id: "chat", label: "新建对话" },
+        { type: "item", id: "shell", label: "新建终端", onSelect: () => action(version) },
+      ]} />
+    );
+    const view = render(menu(1));
+    const root = screen.getByRole("menu");
+    fireEvent.keyDown(root, { key: "ArrowDown" });
+    view.rerender(menu(2));
+    fireEvent.keyDown(root, { key: "ArrowDown" });
+    view.rerender(menu(3));
+    fireEvent.keyDown(root, { key: "Enter" });
+    expect(action).toHaveBeenCalledWith(3);
+    view.rerender(menu(4, 80));
+    expect(root.querySelector(".is-active")).toBeNull();
+  });
+
+  it("keeps submenu keyboard focus and the latest action across streamed rerenders", () => {
+    const action = vi.fn();
+    const menu = (version: number) => <ContextMenu open x={10} y={20} onClose={vi.fn()} items={[
+      ...(version > 2 ? [{ type: "heading" as const, label: "操作" }] : []),
+      { type: "item", id: "copy", label: "复制", submenu: [
+        ...(version > 2 ? [{ type: "item" as const, id: "link", label: "复制链接" }] : []),
+        { type: "item", id: "id", label: "复制 ID" },
+        { type: "item", id: "title", label: "复制标题", onSelect: () => action(version) },
+      ] },
+    ]} />;
+    const view = render(menu(1));
+    const root = screen.getByRole("menu");
+    fireEvent.keyDown(root, { key: "ArrowDown" });
+    fireEvent.keyDown(root, { key: "ArrowRight" });
+    fireEvent.keyDown(screen.getByRole("menu", { name: "子菜单" }), { key: "ArrowDown" });
+    const item = screen.getByRole("menuitem", { name: "复制标题" });
+    expect(document.activeElement).toBe(item);
+    view.rerender(menu(2));
+    expect(document.activeElement).toBe(item);
+    view.rerender(menu(3));
+    expect(document.activeElement).toBe(item);
+    fireEvent.keyDown(item, { key: "Enter" });
+    expect(action).toHaveBeenCalledWith(3);
+  });
+
+  it("does not run a replacement command when the selected item disappears", () => {
+    const action = vi.fn();
+    const menu = (id: string) => <ContextMenu open x={0} y={0} onClose={vi.fn()}
+      items={[{ type: "item", id, label: id, onSelect: action }]} />;
+    const view = render(menu("Codex TUI"));
+    const root = screen.getByRole("menu");
+    fireEvent.keyDown(root, { key: "ArrowDown" });
+    view.rerender(menu("Claude TUI"));
+    fireEvent.keyDown(root, { key: "Enter" });
+    expect(action).not.toHaveBeenCalled();
+    expect(root.querySelector(".is-active")).toBeNull();
+  });
+
   it("renders items, disabled/danger states, cascading submenu, color swatches, keyboard nav, and Escape close", () => {
     const onClose = vi.fn();
     const onCopyId = vi.fn();

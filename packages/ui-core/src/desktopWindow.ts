@@ -140,6 +140,15 @@ export function detectDesktopPlatform(env?: DesktopPlatformEnv): DesktopPlatform
   return capability ? capability.platform : "web";
 }
 
+export function usesMacShortcuts(platform: DesktopPlatform) {
+  return platform === "macos" || (platform === "web" && /^Mac/.test(globalThis.navigator?.platform ?? ""));
+}
+
+export function isWorkspaceModeShortcut(event: KeyboardEvent, platform = detectDesktopPlatform()) {
+  return !event.isComposing && event.code === "Backslash" && event.shiftKey && !event.altKey &&
+    (usesMacShortcuts(platform) ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey);
+}
+
 export function formatShortcut(key: string, platform: DesktopPlatform): string {
   return platform === "macos" ? `⌘${key}` : `Ctrl ${key}`;
 }

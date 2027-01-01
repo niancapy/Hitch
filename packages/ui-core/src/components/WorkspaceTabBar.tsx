@@ -1,9 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
-import { createPortal } from "react-dom";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import {
   IconAdapterMark,
   IconChat,
-  IconClock,
   IconClose,
   IconLayoutSingle,
   IconLayoutSplitDown,
@@ -14,7 +12,7 @@ import {
 } from "../icons";
 import { Button } from "../primitives";
 import type { Layout } from "../Workbench";
-import { resolveTabColorHex } from "./ContextMenu";
+import { ContextMenu, type ContextMenuEntry, type ContextMenuItemEntry, resolveTabColorHex } from "./ContextMenu";
 
 export type WorkspaceTabItem = {
   id: string;
@@ -30,6 +28,7 @@ export type WorkspaceTabItem = {
 export type WorkspaceEngineOption = {
   slotKey: string;
   label: string;
+  launchTui?: () => void;
 };
 
 export type WorkspaceRecentThreadOption = {
@@ -39,46 +38,99 @@ export type WorkspaceRecentThreadOption = {
   updatedAtMs: number;
 };
 
-export type WorkspaceTabBarProps = {
+export type WorkspaceCreateProps = {
+  engines?: WorkspaceEngineOption[];
+  engineHint?: string;
+  onRetryEngines?: () => void;
+  offline?: boolean;
+  busy?: boolean;
+  onNewChat: (adapterSlot?: string) => void;
+  onNewTerminal: () => void;
+  onNewTui?: () => void;
+};
+
+export function workspaceCreateGroups({ engines = [], busy, offline, onNewChat, onNewTerminal, onNewTui }: WorkspaceCreateProps) {
+  const chat: ContextMenuItemEntry[] = [
+    { type: "item", id: "chat", label: "新建 Agent 对话", icon: <IconChat size={15} />, disabled: offline, onSelect: () => onNewChat() },
+  ];
+  const terminal: ContextMenuItemEntry[] = [
+    { type: "item", id: "shell", label: "新建终端", icon: <IconTerminal size={15} />, disabled: busy, onSelect: onNewTerminal },
+  ];
+  for (const { slotKey, label, launchTui } of engines) {
+    const icon = <IconAdapterMark slot={slotKey} size={15} />;
+    chat.push({ type: "item", id: "chat/" + slotKey, label: label + " 对话", icon, disabled: busy, onSelect: () => onNewChat(slotKey) });
+    if (launchTui) {
+      terminal.push({ type: "item", id: "tui/" + slotKey, label: label + " TUI", icon, disabled: busy, onSelect: launchTui });
+    }
+  }
+  if (onNewTui) {
+    terminal.push({ type: "item", id: "tui", label: "新建 TUI Worker", icon: <IconTerminal size={15} />, disabled: busy, onSelect: onNewTui });
+  }
+  return [{ label: "对话型（ACP）", items: chat }, { label: "终端型（PTY）", items: terminal }];
+}
+
+export function workspaceCreateMenu(props: WorkspaceCreateProps): ContextMenuEntry[] {
+  const entries: ContextMenuEntry[] = workspaceCreateGroups(props).flatMap(({ label, items }) => [
+    { type: "heading" as const, label }, ...items,
+  ]);
+  if (props.engineHint) entries.push({ type: "item", id: "hint", label: props.engineHint, disabled: true });
+  return entries;
+}
+
+export type WorkspaceTabBarProps = WorkspaceCreateProps & {
   workspaceName: string;
   tabs: WorkspaceTabItem[];
   activeTabId: string | null;
   engines: WorkspaceEngineOption[];
   recentThreads: WorkspaceRecentThreadOption[];
   layout?: Layout;
-  busy?: boolean;
   onLayout?: (layout: Layout) => void;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onTabContextMenu?: (tab: WorkspaceTabItem, event: MouseEvent) => void;
-  onNewChat: (adapterSlot?: string) => void;
-  onNewTerminal: () => void;
-  onNewTui?: () => void;
+  onSwitchMode?: (mode: WorkspaceTabItem["kind"]) => void;
   onOpenRecentThread: (threadId: string) => void;
+  onCreateMenuOpenChange?: (open: boolean) => void;
 };
 
 export function WorkspaceTabBar({
   workspaceName,
   tabs,
   activeTabId,
-  engines,
   recentThreads,
   layout = "single",
-  busy = false,
   onLayout,
+  onSwitchMode,
   onSelectTab,
   onCloseTab,
   onTabContextMenu,
-  onNewChat,
-  onNewTerminal,
-  onNewTui,
   onOpenRecentThread,
+  onCreateMenuOpenChange,
+  onRetryEngines,
+  engines, engineHint, offline, busy, onNewChat, onNewTerminal, onNewTui,
 }: WorkspaceTabBarProps) {
   const activeRef = useRef<HTMLDivElement>(null);
-  const plusBtnRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [menuPos, setMenuPos] = useState<{ left: number; top: number }>({ left: 16, top: 44 });
+  const activeMode = tabs.find(tab => tab.id === activeTabId)?.kind;
+  const [trigger, setTrigger] = useState<HTMLButtonElement>();
+  const anchor = trigger?.getBoundingClientRect();
+  const closeMenu = useCallback(() => setTrigger(undefined), []);
+  useEffect(() => {
+    if (!trigger) return;
+    onCreateMenuOpenChange?.(true);
+    return () => onCreateMenuOpenChange?.(false);
+  }, [trigger, onCreateMenuOpenChange]);
+
+  const menu = useMemo(() => {
+    if (!trigger) return [];
+    const items = workspaceCreateMenu({ engines, engineHint, offline, busy, onNewChat, onNewTerminal, onNewTui });
+    if (recentThreads.length) items.push({ type: "heading", label: "打开最近对话" });
+    for (const recent of recentThreads.slice(0, 5)) {
+      items.push({ type: "item", id: "recent/" + recent.threadId, label: recent.title,
+        icon: <IconAdapterMark slot={recent.adapterSlot} size={14} />,
+        onSelect: () => onOpenRecentThread(recent.threadId) });
+    }
+    return items;
+  }, [trigger, engines, engineHint, offline, busy, onNewChat, onNewTerminal, onNewTui, recentThreads, onOpenRecentThread]);
 
   useEffect(() => {
     const reveal = () => activeRef.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
@@ -86,51 +138,6 @@ export function WorkspaceTabBar({
     window.addEventListener("resize", reveal);
     return () => window.removeEventListener("resize", reveal);
   }, [activeTabId]);
-
-  useLayoutEffect(() => {
-    if (!menuOpen || !plusBtnRef.current) return;
-    const updatePos = () => {
-      if (!plusBtnRef.current) return;
-      const rect = plusBtnRef.current.getBoundingClientRect();
-      const menuWidth = menuRef.current?.getBoundingClientRect().width || 256;
-      const vw = window.innerWidth || 1280;
-      const pad = 10;
-      let left = rect.left;
-      if (left + menuWidth > vw - pad) {
-        left = Math.max(pad, rect.right - menuWidth);
-      }
-      setMenuPos({ left, top: rect.bottom + 6 });
-    };
-    updatePos();
-    window.addEventListener("resize", updatePos);
-    window.addEventListener("scroll", updatePos, true);
-    return () => {
-      window.removeEventListener("resize", updatePos);
-      window.removeEventListener("scroll", updatePos, true);
-    };
-  }, [menuOpen]);
-
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (menuRef.current?.contains(target) || plusBtnRef.current?.contains(target)) return;
-      setMenuOpen(false);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setMenuOpen(false);
-      }
-    };
-    window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, [menuOpen]);
 
   function renderStatusDot(tab: WorkspaceTabItem) {
     if (tab.kind === "terminal") {
@@ -218,18 +225,31 @@ export function WorkspaceTabBar({
 
         {/* Orca-style inline '+' New Tab button right after the last tab */}
         <button
-          ref={plusBtnRef}
           type="button"
-          className={`ws-tab-add-btn${menuOpen ? " is-open" : ""}`}
+          className={`ws-tab-add-btn${trigger ? " is-open" : ""}`}
           aria-label="新建标签页"
           title="新建 Agent 对话或终端"
           aria-haspopup="menu"
-          aria-expanded={menuOpen}
-          onClick={() => setMenuOpen(open => !open)}
+          aria-expanded={!!trigger}
+          onClick={event => {
+            if (trigger) return closeMenu();
+            onRetryEngines?.();
+            setTrigger(event.currentTarget);
+          }}
         >
           <IconPlus size={14} />
         </button>
       </nav>
+
+      <div className="ws-mode-switch" role="group" aria-label="会话模式切换">
+        {([["chat", "对话", IconChat], ["terminal", "终端", IconTerminal]] as const).map(([mode, label, Icon]) => (
+          <button key={mode} type="button" aria-label={`切换到${label}视图`} title={`切换到${label}视图`}
+            aria-pressed={activeMode === mode} onClick={() => onSwitchMode?.(mode)}>
+            <Icon size={12} />
+            <span>{label}</span>
+          </button>
+        ))}
+      </div>
 
       {onLayout && tabs.length > 1 && (
         <div className="ws-tabbar-layout" aria-label="分屏布局">
@@ -254,104 +274,8 @@ export function WorkspaceTabBar({
         </div>
       )}
 
-      {menuOpen &&
-        typeof document !== "undefined" &&
-        createPortal(
-          <div
-            ref={menuRef}
-            role="menu"
-            aria-label="新建标签页菜单"
-            className="ws-newtab-menu"
-            style={{ left: `${menuPos.left}px`, top: `${menuPos.top}px` }}
-          >
-            <button
-              type="button"
-              role="menuitem"
-              className="ws-newtab-item"
-              onClick={() => {
-                setMenuOpen(false);
-                onNewChat();
-              }}
-            >
-              <IconChat size={14.5} />
-              <span className="ws-newtab-item-copy">
-                <span className="ws-newtab-item-title">新建 Agent 对话</span>
-                <span className="ws-newtab-item-desc">在当前工作区开启新会话</span>
-              </span>
-            </button>
-
-            {engines.length > 1 && (
-              <div className="ws-newtab-engines" role="group" aria-label="选择引擎快速新建">
-                {engines.map(engine => (
-                  <button
-                    key={engine.slotKey}
-                    type="button"
-                    role="menuitem"
-                    className="ws-newtab-engine-chip"
-                    disabled={busy}
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onNewChat(engine.slotKey);
-                    }}
-                  >
-                    <IconAdapterMark slot={engine.slotKey} size={13} />
-                    <span className="truncate">{engine.label}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <button
-              type="button"
-              role="menuitem"
-              className="ws-newtab-item"
-              disabled={busy}
-              onClick={() => {
-                setMenuOpen(false);
-                onNewTerminal();
-              }}
-            >
-              <IconTerminal size={14.5} />
-              <span className="ws-newtab-item-copy">
-                <span className="ws-newtab-item-title">新建终端</span>
-                <span className="ws-newtab-item-desc">在工作区目录打开交互 Shell</span>
-              </span>
-            </button>
-
-            {onNewTui && <button
-              type="button" role="menuitem" className="ws-newtab-item" disabled={busy}
-              onClick={() => { setMenuOpen(false); onNewTui(); }}
-            >
-              <IconTerminal size={14.5} />新建 TUI Worker
-            </button>}
-
-            {recentThreads.length > 0 && (
-              <>
-                <div className="ws-newtab-divider" />
-                <div className="ws-newtab-section-label">
-                  <IconClock size={12} />
-                  <span>打开最近对话</span>
-                </div>
-                {recentThreads.slice(0, 5).map(recent => (
-                  <button
-                    key={recent.threadId}
-                    type="button"
-                    role="menuitem"
-                    className="ws-newtab-recent-item"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onOpenRecentThread(recent.threadId);
-                    }}
-                  >
-                    <IconAdapterMark slot={recent.adapterSlot} size={13} />
-                    <span className="truncate">{recent.title}</span>
-                  </button>
-                ))}
-              </>
-            )}
-          </div>,
-          document.body,
-        )}
+      {anchor && <ContextMenu open trigger={trigger} x={anchor.left} y={anchor.bottom + 6}
+        ariaLabel="新建标签页菜单" items={menu} onClose={closeMenu} />}
     </div>
   );
 }
