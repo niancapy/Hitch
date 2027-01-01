@@ -130,7 +130,7 @@ impl Mesh {
         let req = JsonRpcRequest {
             jsonrpc: JsonRpcVersion::V2,
             id,
-            call,
+            call: super::handoff::mesh_call(call)?,
         };
         match self
             .router
@@ -239,6 +239,18 @@ impl GatewayState {
         call: RpcCall,
     ) -> RpcResult<Value> {
         match call {
+            RpcCall::ThreadDelete(ref p) => {
+                let thread_id = p.thread_id.clone();
+                let reply = self.mesh.request(target, id, call).await?;
+                let result: ThreadDeleteResult = serde_json::from_value(reply).map_err(internal)?;
+                if result.thread_id != thread_id {
+                    return Err(invalid());
+                }
+                if result.deleted {
+                    self.thread_deleted(target, &thread_id);
+                }
+                encode(result)
+            }
             RpcCall::ThreadCreate(params) => {
                 let call = RpcCall::ThreadCreate(params.clone());
                 let reply = self.mesh.request(target, id, call).await?;
@@ -330,6 +342,9 @@ impl GatewayState {
         if matches!(call, RpcCall::InboxListProposals(_) | RpcCall::InboxResolveProposal(_)) {
             return Err(error(403, "Local owner decisions only"));
         }
+        if let RpcCall::MeshHandoff(value) = call {
+            return self.incoming_handoff(route,value).await;
+        }
         if let Some(target) = rpc::target(&call)? {
             self.local(target)?;
         }
@@ -348,8 +363,19 @@ impl GatewayState {
             | RpcCall::PtyAttach(_)
             | RpcCall::PtyDetach(_)
             | RpcCall::PtyResize(_)
+            | RpcCall::PtyExportExcerpt(_)
+            | RpcCall::PtyRemove(_)
             | RpcCall::PtyKill(_)
             | RpcCall::PtyWriteInput(_) => pty::incoming(self, route, id, call).await,
+            RpcCall::MeshListArtifacts(ref p) => {
+                self.authorize_artifact_peer(&route)?;
+                let thread = p
+                    .thread_id
+                    .as_ref()
+                    .ok_or_else(|| error(403, "Artifact thread required"))?;
+                self.authorize_artifact_chat(&route, thread, false)?;
+                self.dispatch(call).await
+            }
             RpcCall::MeshPushArtifact(_) | RpcCall::MeshSyncWorkspace(_) => {
                 self.receive_transfer(route, id, call).await
             }

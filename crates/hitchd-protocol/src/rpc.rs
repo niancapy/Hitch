@@ -83,6 +83,10 @@ pub enum RpcEvent {
     CapabilitiesUpdated(AgentCapabilitiesRefreshResult),
     #[serde(rename = "event.pty_exited")]
     PtyExited(PtyExitedNotification),
+    #[serde(rename = "event.pty_removed")]
+    PtyRemoved(PtyRemovedNotification),
+    #[serde(rename = "event.thread_deleted")]
+    ThreadDeleted(ThreadDeletedNotification),
     #[serde(rename = "event.thread_event")]
     ThreadEvent(ThreadEventNotification),
     #[serde(rename = "event.inbox_updated")]
@@ -97,6 +101,8 @@ pub enum RpcEvent {
     SshBootstrapProgress(SshBootstrapProgressEvent),
     #[serde(rename = "event.permission_requested")]
     PermissionRequested(PermissionRequest),
+    #[serde(rename = "event.orchestrator_updated")]
+    OrchestratorUpdated(OrchestratorUpdatedNotification),
     #[serde(rename = "event.quota_updated")]
     QuotaUpdated(NodeQuotaSummary),
     #[serde(rename = "event.bot_updated")]
@@ -135,6 +141,10 @@ macro_rules! methods {
         #[serde(tag = "method", content = "params")]
         pub enum RpcCall {
             $(#[serde(rename = $name)] $variant($params),)+
+            // Authenticated owner-to-controller protocol only. No RpcMethod on /ws.
+            #[serde(rename = "mesh.handoff")]
+            #[ts(skip)]
+            MeshHandoff(Value),
         }
 
         #[derive(TS)]
@@ -152,6 +162,8 @@ methods! {
     PtyDetach: "pty.detach" (PtyDetachParams) -> (),
     PtyWriteInput: "pty.write_input" (PtyWriteInputParams) -> PtyWriteInputResult,
     PtyResize: "pty.resize" (PtyResizeParams) -> PtyResizeResult,
+    PtyExportExcerpt: "pty.export_excerpt" (PtyExportExcerptParams) -> PtyExportExcerptResult,
+    PtyRemove: "pty.remove" (PtyRemoveParams) -> PtyRemoveResult,
     PtyKill: "pty.kill" (PtyKillParams) -> PtyKillResult,
     PrefsUiSurfaceGet: "prefs.ui_surface_get" (EmptyParams) -> UiSurfacePreferences,
     PrefsUiSurfacePut: "prefs.ui_surface_put" (UiSurfacePrefsPutParams) -> UiSurfacePreferences,
@@ -180,6 +192,7 @@ methods! {
     ThreadPrompt: "thread.prompt" (ThreadPromptParams) -> TurnId,
     ThreadSteer: "thread.steer" (ThreadMessageParams) -> (),
     ThreadSetModel: "thread.set_model" (ThreadSetModelParams) -> ThreadSummary,
+    ThreadDelete: "thread.delete" (ThreadDeleteParams) -> ThreadDeleteResult,
     ThreadCancel: "thread.cancel" (ThreadTurnParams) -> (),
     ThreadRollback: "thread.rollback" (ThreadTurnParams) -> TurnCheckpoint,
     InboxList: "inbox.list" (EmptyParams) -> Vec<PermissionRequest>,
@@ -229,6 +242,11 @@ methods! {
     ProfileDelete: "profile.delete" (ProfileDeleteParams) -> ProfileDeleteResult,
     QuotaStatusGet: "quota.status_get" (QuotaStatusGetParams) -> NodeQuotaSummary,
     QuotaCooldownClear: "quota.cooldown_clear" (QuotaCooldownClearParams) -> NodeQuotaSummary,
+    WorkspaceHandoff: "workspace.handoff" (WorkspaceHandoffParams) -> WorkspaceHandoffResult,
+    OrchestratorGateResolve: "orchestrator.gate_resolve" (OrchestratorGateResolveParams) -> OrchestratorGateResolveResult,
+    OrchestratorTaskCancel: "orchestrator.task_cancel" (OrchestratorTaskCancelParams) -> OrchestratorTaskCancelResult,
+    OrchestratorHoldSet: "orchestrator.hold_set" (OrchestratorHoldSetParams) -> OrchestratorSnapshot,
+    OrchestratorTasksList: "orchestrator.tasks_list" (OrchestratorTasksListParams) -> OrchestratorSnapshot,
     ThreadHandoff: "thread.handoff" (ThreadHandoffParams) -> ThreadHandoffResult,
     MeshSyncWorkspace: "mesh.sync_workspace" (SyncWorkspaceParams) -> SyncWorkspaceResult,
     MeshPushArtifact: "mesh.push_artifact" (PushArtifactParams) -> RunArtifact,
@@ -377,6 +395,29 @@ pub struct ThreadSetModelParams {
     pub adapter: AdapterKind,
     pub model: String,
     pub effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ThreadDeleteParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+    pub thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub force: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ThreadDeleteResult {
+    pub thread_id: ThreadId,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ThreadDeletedNotification {
+    pub origin_node_id: NodeId,
+    pub thread_id: ThreadId,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

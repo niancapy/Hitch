@@ -547,7 +547,9 @@ async fn check_transfer(a: &Server, b: &Server, mut ws: Client) {
         json!({"target_node_id":b.node}),
     )
     .await;
-    assert_eq!(listed["result"], json!([meta]));
+    assert_eq!(listed["error"]["code"], 403);
+    let local = call(&mut b.connect().await, "mesh.list_artifacts", json!({})).await;
+    assert_eq!(local["result"], json!([meta]));
     let received = ArtifactStore::open(b.dir.path(), &b.hub.storage)
         .unwrap()
         .read_artifact_bytes(&meta.artifact_id)

@@ -261,3 +261,279 @@ pub struct ThreadHandoffParams {
     #[ts(optional)]
     pub extra_instruction: Option<String>,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HandoffSource {
+    Chat {
+        thread_id: ThreadId,
+    },
+    Terminal {
+        origin_node_id: NodeId,
+        pty_id: PtySessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        label: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffTargetKind {
+    Chat,
+    Tui,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceHandoffParams {
+    pub source: HandoffSource,
+    pub target_kind: HandoffTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_profile_id: Option<ProfileId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_adapter: Option<AdapterKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_mount_id: Option<MountId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub confirmed_brief: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub extra_instruction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub handoff_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct WorkspaceHandoffSummary {
+    pub goal_summary: String,
+    pub completed_steps: Vec<String>,
+    pub touched_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub git_status_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_instruction: Option<String>,
+    pub source_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct WorkspaceHandoffResult {
+    pub source: HandoffSource,
+    pub from_node_id: NodeId,
+    pub to_node_id: NodeId,
+    pub to_adapter: AdapterKind,
+    pub target_kind: HandoffTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub to_thread_id: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub to_pty_id: Option<PtySessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub brief_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub requires_manual_copy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub handoff_id: Option<String>,
+    pub handoff_context: WorkspaceHandoffSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct OrchestratorTasksListParams {
+    pub parent_thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct OrchestratorHoldSetParams {
+    pub parent_thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+    pub hold: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestrationTaskStatus {
+    Blocked,
+    Ready,
+    Dispatched,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerReachability {
+    Reachable,
+    Unreachable,
+    Unverifiable,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct OrchestrationTask {
+    pub parent_thread_id: ThreadId,
+    pub adapter: AdapterKind,
+    pub pending_gate: Option<WorkerGate>,
+    pub last_answer: Option<String>,
+    pub summary: String,
+    pub delivery_mode: WorkerDeliveryMode,
+    pub delivery: Option<WorkerDelivery>,
+    pub previous_deliveries: Vec<WorkerDelivery>,
+    pub task_id: String,
+    pub deps: Vec<String>,
+    pub dispatch_id: String,
+    pub run_id: WorkerRunId,
+    pub node_id: NodeId,
+    pub target_mount_id: Option<MountId>,
+    pub status: OrchestrationTaskStatus,
+    pub reason: Option<String>,
+    pub attempt: u32,
+    pub failure_streak: u8,
+    pub circuit_broken: bool,
+    pub reachability: WorkerReachability,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct OrchestratorSnapshot {
+    pub parent_thread_id: ThreadId,
+    pub hold: bool,
+    pub tasks: Vec<OrchestrationTask>,
+    pub runs: Vec<WorkerRunSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerGateKind {
+    Question,
+    Permission,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerGate {
+    pub request_version: u32,
+    pub dispatch_id: String,
+    pub run_id: WorkerRunId,
+    pub request_id: String,
+    pub content_id: String,
+    pub kind: WorkerGateKind,
+    pub requires_human: bool,
+    pub node_id: NodeId,
+    pub adapter: AdapterKind,
+    pub action: String,
+    pub impact: String,
+    pub summary: String,
+    pub options: Vec<String>,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerGateDecision {
+    AllowOnce,
+    RejectOnce,
+    Reply,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct OrchestratorGateResolveParams {
+    pub parent_thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+    pub dispatch_id: String,
+    pub run_id: WorkerRunId,
+    pub request_id: String,
+    pub content_id: String,
+    pub decision: WorkerGateDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reply: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct OrchestratorGateResolveResult {
+    pub resolved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct OrchestratorTaskCancelParams {
+    pub parent_thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+    pub dispatch_id: String,
+    pub run_id: WorkerRunId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct OrchestratorTaskCancelResult {
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct OrchestratorUpdatedNotification {
+    pub parent_thread_id: ThreadId,
+    pub origin_node_id: NodeId,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerDeliveryMode {
+    #[default]
+    KeepWorktree,
+    Patch,
+    Commit,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct WorkerOmission {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerDelivery {
+    pub run_id: WorkerRunId,
+    pub exec_node_id: NodeId,
+    pub mount_id: MountId,
+    pub worktree_path_ref: String,
+    pub branch: String,
+    pub retained: bool,
+    pub baseline_sha: Option<String>,
+    pub commit_sha: Option<String>,
+    pub artifact: Option<RunArtifact>,
+    pub verified: bool,
+    pub omitted: Vec<WorkerOmission>,
+}

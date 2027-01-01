@@ -121,12 +121,20 @@ fn upgrade_v2_preserves_costs_and_replays_migration_safely() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        13
+        15
     );
     db.execute_batch(include_str!("../migrations/0003_m4_orchestrator_arena.sql"))
         .unwrap();
     db.execute_batch(
-        "DROP INDEX idx_threads_mount_id;
+        "DROP VIEW idle_worker_parents;
+         DROP TRIGGER accept_worker_feedback;
+         DROP TRIGGER protect_worker_fence;
+         DROP TABLE worker_feedback_outbox;
+         DROP TABLE worker_feedback_inbox;
+         DROP TABLE worker_dispatches;
+         DROP TABLE orchestration_tasks;
+         DROP TABLE parent_wakeup_batches;
+         DROP INDEX idx_threads_mount_id;
          ALTER TABLE threads DROP COLUMN mount_id;
          ALTER TABLE project_mounts DROP COLUMN label;
          PRAGMA user_version = 7",
@@ -143,7 +151,7 @@ fn upgrade_v2_preserves_costs_and_replays_migration_safely() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        13
+        15
     );
 }
 

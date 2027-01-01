@@ -33,6 +33,8 @@ Shell 与 TUI 在目标节点复用 [ACP 的 PATH 水合和可执行文件解析
 
 Pi 的 RPC 与 TUI 共用[镜像实现](../../../crates/hitchd-acp/src/system_pi.rs)。每个会话在 `HITCH_HOME/runtimes/pi/system-mirror/` 下隔离用户配置和托管安装包资源，持有 `fs4` 独占文件租约。退出时删除会话副本，启动和新建镜像时只清扫失去租约的遗留副本。
 
+`pty.kill` 仅停止进程，退出记录仍按保留期清理。`pty.remove({ pty_id, target_node_id?, force? })` 省略目标时在本机执行。运行中的终端默认返回 409，显式 `force: true` 与 kill 共享进程树回收结果。回收成功后立即清除内存和持久化元数据，广播 `event.pty_removed({ origin_node_id, pty_id })`。已清理的 ID 返回 `removed: false`，与保留期到时清理互不冲突。
+
 ## 字节流与恢复
 
 [网关](../../../crates/hitchd-bin/src/gateway/pty.rs) 在同一 WebSocket 上复用 JSON-RPC 控制消息和二进制帧。帧头为 `0x01 | ID 字节数 (u16) | UTF-8 pty_id`，整数均为大端。输入帧随后是原始字节，输出帧在原始字节前增加排他结束偏移 `end_byte_offset (u64)`。
@@ -48,3 +50,11 @@ TUI 批注通过 `pty.write_input` 发送 `{ pty_id, data }`，按当前连接�
 独立终端调用 `workspace.diff` 时将 `thread_id` 和 `turn_id` 都设为 `pty_id`。[处理器](../../../crates/hitchd-bin/src/gateway/workspace.rs) 优先查询线程，线程缺失时由 `is_session_accessible_for_diff` 校验 PTY。仅当前进程持有的运行会话或仍在保留期内的正常退出记录可访问，其余返回 404。启动对账将遗留的 `running` 持久化为 `exited` 且 `ended_at_ms = 0`，立即失效，下次启动按过期记录清理。由 `workspace_diff(cwd, None)` 打开 Git 仓库并返回相对 HEAD 的文件与 Hunk。回滚和提交审阅仍要求真实线程。
 
 [真实 Shell 回归](../../../crates/hitchd-bin/tests/gateway/pty_shell.rs) 覆盖二进制写入、偏移连续性、断线回放、Diff、进程树回收和 `thread_events` 零写入。
+
+## 手动交接预览
+
+用户点击「交接」后，交互客户端可调用 `pty.export_excerpt`。成功的 spawn 或 attach 为该连接和终端授予一次预览，120 秒后过期。远端用 Mesh 视图 ID、连接世代、来源、终端 ID 和当前配对关系验权。保留期内已退出的终端在回放完成后立即释放输出视图，预览凭据仍可用一次。detach、删除终端或断开连接会撤销凭据。每条 Mesh 连接最多保留 128 份凭据，超限淘汰最早到期的一份。凭据用完、过期或被淘汰后须重新 attach。通知、Bot 转发、MCP 和后台任务没有预览入口。是否发生点击由交互客户端把关。
+
+宿主在环形缓冲锁内只复制末尾至多 128 KiB。窗口失去开头时丢弃首个不完整行，无法安全解码时返回空摘录及 `truncated: true`，允许手填。去除控制序列、规范换行、按工作区密钥及凭据规则脱敏后截取尾部。默认 4000 字符，上限 8000 字符和 8192 UTF-8 字节。只读 Git 状态按真实工作区范围提取，跳过敏感路径和链接，至多 128 个文件及 4096 字节状态文字。预览不写事件、日志或文件，取消时客户端丢弃。交接请求独立提交确认稿。
+
+目标 TUI 使用 `HITCH_HOME/handoff-briefs/` 下独占创建的随机 Markdown 文件。拒绝目录重定向和工作区内落盘。Unix 目录权限 0700、文件权限 0600。内置引擎通过独立参数收到短引导和目标机文件位置，Antigravity 使用 `-i`。正文不进参数、环境或会话摘要。自定义 ACP 必须配置 `tui_command`，启动后以 `requires_manual_copy: true` 提示用户手动引用。返回的 `brief_path` 相对目标 HITCH_HOME。进程退出或启动失败时释放文件，启动守护进程和写新稿时清扫超过 24 小时的遗留稿。

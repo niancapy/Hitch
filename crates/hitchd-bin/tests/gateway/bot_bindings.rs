@@ -8,7 +8,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-fn init_git_repo(root: &Path) {
+pub(super) fn init_git_repo(root: &Path) {
     fs::create_dir_all(root).unwrap();
     let repo = git2::Repository::init(root).unwrap();
     repo.config()
@@ -881,7 +881,7 @@ async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_onl
     let scope = build_caller_scope(&bot, None);
     let orchestrator = a.state.orchestrator();
 
-    // === 1. GitWorktree via binding_id: runs in isolated real worktree, reports diff, redacts secrets, cleans up ===
+    // Explicit and mount-default Git strategies retain their isolated checkout.
     let wt_run = orchestrator
         .worker_spawn(
             &scope,
@@ -893,7 +893,37 @@ async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_onl
         )
         .await
         .unwrap();
-    let wt_report = orchestrator
+    let delivered = orchestrator.worker_wait(&scope, &[wt_run.run_id], 10_000)
+        .await.unwrap().remove(0);
+    assert_eq!(delivered.status, WorkerRunStatus::Completed, "{delivered:?}");
+    assert!(delivered.diff_stats.unwrap().contains("branch=hitch-worker-"));
+    assert_eq!(spawner.count.load(Ordering::SeqCst),1);
+    let checkout=spawner.spawns.lock().unwrap().remove(0);
+    assert!(checkout.is_linked_worktree && checkout.workspace_root.join("wt_change.txt").exists());
+    assert!(!repo_b.join("wt_change.txt").exists());
+
+    let implicit = orchestrator.worker_spawn(&scope, WorkerSpawnRequest {
+        prompt: "implicit worktree".into(),
+        node_id: Some(NodeId(b.node.clone())),
+        target_mount_id: Some(MountId("mnt-b-git".into())),
+        adapter: Some(AdapterKind::Codex),
+        ..Default::default()
+    }).await.unwrap();
+    let delivered = orchestrator.worker_wait(&scope, &[implicit.run_id], 10_000).await.unwrap().remove(0);
+    assert_eq!(delivered.status, WorkerRunStatus::Completed,"{delivered:?}");
+    assert_eq!(spawner.count.load(Ordering::SeqCst),2);
+    let other=spawner.spawns.lock().unwrap().remove(0);
+    assert!(other.is_linked_worktree && other.workspace_root.exists());
+    assert_ne!(checkout.workspace_root,other.workspace_root);
+
+    let local = b.state.orchestrator();
+    let wt_run = local.worker_spawn(&scope, WorkerSpawnRequest {
+        prompt: "edit worktree".into(),
+        target_mount_id: Some(MountId("mnt-b-git".into())),
+        adapter: Some(AdapterKind::Codex),
+        ..Default::default()
+    }).await.unwrap();
+    let wt_report = local
         .worker_wait(&scope, &[wt_run.run_id], 10_000)
         .await
         .unwrap()
@@ -919,28 +949,24 @@ async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_onl
         "expected real linked git worktree, got {:?}",
         wt_spawn.workspace_root
     );
-    // Main checkout on node B stays clean and isolated; temporary worktree is cleaned up.
     assert!(!repo_b.join("wt_change.txt").exists());
-    assert!(
-        !wt_spawn.workspace_root.exists(),
-        "ephemeral worker worktree should be cleaned up: {:?}",
-        wt_spawn.workspace_root
-    );
+    assert_eq!(fs::read_to_string(wt_spawn.workspace_root.join("wt_change.txt")).unwrap(),"from-worktree sk-leak12345678\n");
 
     // === 2. GitWorktree on non-Git directory fails cleanly without spawning ===
     let before_count = spawner.count.load(Ordering::SeqCst);
-    let nongit_run = orchestrator
+    let nongit_run = local
         .worker_spawn(
             &scope,
             WorkerSpawnRequest {
                 prompt: "edit worktree".into(),
-                binding_id: Some(BindingId("bind-nongit".into())),
+                target_mount_id: Some(MountId("mnt-b-nongit".into())),
+                adapter: Some(AdapterKind::Codex),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-    let nongit_report = orchestrator
+    let nongit_report = local
         .worker_wait(&scope, &[nongit_run.run_id], 10_000)
         .await
         .unwrap()
@@ -1106,6 +1132,49 @@ async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_onl
         "{elevate_report:?}"
     );
     assert_eq!(spawner.count.load(Ordering::SeqCst), count_before_elevate);
+
+    for mount in ["mnt-b-nongit", "mnt-b-ro"] {
+        let id = MountId(mount.into());
+        assert!(a.hub.storage.delete_mount(&id).unwrap());
+        assert!(a.hub.storage.get_mount(&id).unwrap().is_none());
+        let uncached = orchestrator
+            .worker_spawn(
+                &scope,
+                WorkerSpawnRequest {
+                    prompt: "read only audit".into(),
+                    adapter: Some(AdapterKind::Codex),
+                    node_id: Some(NodeId(b.node.clone())),
+                    target_mount_id: Some(id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let result = orchestrator
+            .worker_wait(&scope, &[uncached.run_id], 10_000)
+            .await
+            .unwrap()
+            .remove(0);
+        if mount == "mnt-b-nongit" {
+            assert_eq!(result.status, WorkerRunStatus::Failed);
+            assert!(
+                result
+                    .error_summary
+                    .unwrap()
+                    .contains("GitWorktree strategy requires a valid Git repository")
+            );
+            assert_eq!(spawner.count.load(Ordering::SeqCst), count_before_elevate);
+        } else {
+            assert_eq!(result.status, WorkerRunStatus::Completed, "{result:?}");
+            assert_eq!(result.summary, "audited initial");
+            let spawn = spawner.spawns.lock().unwrap().remove(0);
+            assert_eq!(spawn.permission_mode, PermissionMode::Ask);
+            assert_eq!(
+                spawn.workspace_root.canonicalize().unwrap(),
+                ro_repo_b.canonicalize().unwrap()
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

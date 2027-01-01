@@ -52,6 +52,16 @@ impl Inbox {
             .send_replace(pending.values().map(|p| p.request.clone()).collect());
     }
 
+    pub(super) fn withdraw(&self, thread: &ThreadId) {
+        let mut pending = self.pending.lock().unwrap();
+        let len = pending.len();
+        // Dropping the sender resolves the handler as CancelTurn.
+        pending.retain(|_, entry| &entry.request.thread_id != thread);
+        if pending.len() != len {
+            self.publish(&pending);
+        }
+    }
+
     fn resolve(
         &self,
         id: &str,

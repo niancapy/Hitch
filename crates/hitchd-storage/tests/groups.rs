@@ -25,7 +25,7 @@ fn groups_migrate_and_reopen() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            13
+            15
         );
         assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE name IN
             ('bot_groups','bot_group_members','bot_group_messages','idx_group_messages_group_time')", [], |r| r.get::<_, i64>(0)).unwrap(), 4);

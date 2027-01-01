@@ -9,6 +9,10 @@ pub fn strip_orchestration_env(env: &mut BTreeMap<String, String>) {
             "HITCH_WORKER_MCP",
             "HITCH_BOARD_MCP",
             "HITCH_ORCHESTRATOR",
+            "HITCH_BOT_TOKEN",
+            "HITCH_BOT_CAPABILITY",
+            "HITCH_WORKER_TOKEN",
+            "HITCH_BOARD_TOKEN",
             "HITCH_TOOL_BROKER_",
         ]
         .iter()
@@ -21,19 +25,32 @@ pub fn strip_orchestration_args(args: &mut Vec<String>) {
     let mut iter = std::mem::take(args).into_iter().peekable();
     while let Some(arg) = iter.next() {
         let lower = arg.to_ascii_lowercase().replace('_', "-");
-        if lower == "tool-proxy" {
+        if matches!(lower.as_str(), "tool-proxy" | "worker-mcp" | "board-mcp") {
             if kept.last().is_some_and(|s| {
                 let binary = s.rsplit(['/', '\\']).next().unwrap();
                 binary.eq_ignore_ascii_case("hitchd") || binary.eq_ignore_ascii_case("hitchd.exe")
             }) {
                 kept.pop();
             }
-            while iter
-                .peek()
-                .is_some_and(|s| matches!(s.as_str(), "--url" | "--token-env"))
-            {
-                iter.next();
-                iter.next_if(|s| !s.starts_with('-'));
+            while iter.peek().is_some_and(|s| {
+                matches!(
+                    s.split('=').next(),
+                    Some(
+                        "--url"
+                            | "--token-env"
+                            | "--parent-thread"
+                            | "--visible-nodes"
+                            | "--bot-id"
+                            | "--project-id"
+                            | "--depth"
+                            | "--home"
+                            | "--token"
+                    )
+                )
+            }) {
+                if !iter.next().unwrap().contains('=') {
+                    iter.next_if(|s| !s.starts_with('-'));
+                }
             }
         }
         if [
@@ -155,4 +172,29 @@ fn tool_broker_child_has_no_credentials_or_launch_arguments() {
     .to_vec();
     strip_orchestration_args(&mut args);
     assert_eq!(args, ["--extension", "hitchd-guard.ts", "--keep"]);
+}
+
+#[test]
+fn child_drops_both_bridges_and_scoped_arguments() {
+    let mut args = [
+        "--mcp-server",
+        "hitchd",
+        "worker-mcp",
+        "--parent-thread",
+        "parent",
+        "--depth=0",
+        "--visible-nodes",
+        "private",
+        "--mcp",
+        "board-mcp",
+        "--bot-id",
+        "owner",
+        "--home",
+        "private",
+        "--keep",
+    ]
+    .map(String::from)
+    .to_vec();
+    strip_orchestration_args(&mut args);
+    assert_eq!(args, ["--keep"]);
 }

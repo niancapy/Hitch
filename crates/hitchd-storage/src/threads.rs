@@ -52,7 +52,64 @@ fn checkpoint_row(row: &Row<'_>) -> rusqlite::Result<TurnCheckpoint> {
     })
 }
 
+fn check_deletion(db: &rusqlite::Connection, id: &ThreadId, force: bool) -> Result<bool> {
+    let flags = db
+        .query_row(
+            "SELECT thread_kind != 'direct' OR bot_id IS NOT NULL
+            OR EXISTS(SELECT 1 FROM bots WHERE home_thread_id = ?1)
+            OR EXISTS(SELECT 1 FROM worker_runs WHERE thread_id = ?1 OR parent_thread_id = ?1),
+            EXISTS(SELECT 1 FROM needs_you_proposals WHERE thread_id = ?1 AND status = 'pending')
+         FROM threads WHERE thread_id = ?1",
+            [&id.0],
+            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional()?;
+    match flags {
+        None => Ok(false),
+        Some((true, _)) => Err(StorageError::ProtectedThread),
+        Some((_, true)) if !force => Err(StorageError::PendingApproval),
+        _ => Ok(true),
+    }
+}
+
 impl Storage {
+    pub fn check_thread_deletion(&self, id: &ThreadId, force: bool) -> Result<bool> {
+        check_deletion(&*self.db()?, id, force)
+    }
+
+    pub fn delete_thread(
+        &self,
+        id: &ThreadId,
+        force: bool,
+        controller: Option<&NodeId>,
+    ) -> Result<bool> {
+        self.transaction(|tx| {
+            if !check_deletion(tx, id, force)? {
+                return Ok(false);
+            }
+            // Revocation can commit while the gateway waits for the process tree.
+            if let Some(peer) = controller
+                && !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mesh_peers WHERE peer_node_id = ?1)
+                        AND EXISTS(SELECT 1 FROM threads t JOIN project_mounts m ON m.mount_id=t.mount_id
+                                   WHERE t.thread_id=?2 AND m.node_id=t.origin_node_id
+                                     AND m.project_id=t.project_id AND m.deleted=0 AND m.strategy_kind!='read_only')",
+                    params![peer.0,id.0], |row| row.get::<_,bool>(0),
+                )?
+            {
+                return Err(StorageError::ProtectedThread);
+            }
+            // These two tables have no foreign key to threads.
+            tx.execute(
+                "DELETE FROM needs_you_proposals WHERE thread_id = ?1",
+                [&id.0],
+            )?;
+            tx.execute("DELETE FROM run_artifacts WHERE thread_id = ?1", [&id.0])?;
+            tx.execute("DELETE FROM threads WHERE thread_id = ?1", [&id.0])?;
+            Ok(true)
+        })
+    }
+
     // Workspaces can appear later, and rotations can preserve size and mtime.
     pub(super) fn load_workspace_secrets(&self, workspace: Option<&str>) -> Result<()> {
         if let Some(root) = workspace.map(Path::new) {
@@ -65,11 +122,15 @@ impl Storage {
 
     /// The caller supplies the protocol IDs. Only event appends advance last_seq.
     pub fn create_thread(&self, thread: &ThreadSummary) -> Result<()> {
+        self.load_workspace_secrets(thread.workspace_path.as_deref())?;
+        Self::insert_thread(&*self.db()?, thread)
+    }
+
+    fn insert_thread(db: &rusqlite::Connection, thread: &ThreadSummary) -> Result<()> {
         if thread.last_seq != 0 {
             return Err(StorageError::InvalidInitialSequence);
         }
-        self.load_workspace_secrets(thread.workspace_path.as_deref())?;
-        self.db()?.execute(
+        db.execute(
             "INSERT INTO threads
              (thread_id, origin_node_id, trace_id, thread_kind, project_id, issue_id, bot_id,
               adapter_slot, workspace_path, status, created_at_ms, updated_at_ms, permission_mode, mount_id)
@@ -175,6 +236,7 @@ impl Storage {
         now: i64,
     ) -> Result<ThreadEvent> {
         self.append_prepared(
+            None,
             &change.thread_id,
             turn,
             None,
@@ -245,6 +307,24 @@ impl Storage {
     }
 
     /// Allocate the sequence and commit the sanitized event in one write transaction.
+    pub fn create_thread_with_message(
+        &self,
+        thread: &ThreadSummary,
+        turn: &TurnId,
+        message: &Value,
+    ) -> Result<ThreadEvent> {
+        self.append_prepared(
+            Some(thread),
+            &thread.thread_id,
+            turn,
+            None,
+            ThreadEventKind::UserMessage,
+            thread.created_at_ms,
+            |_| Ok(Some(self.redactor.redact_json(message))),
+        )
+        .map(Option::unwrap)
+    }
+
     pub fn append_thread_event(
         &self,
         thread_id: &ThreadId,
@@ -255,6 +335,7 @@ impl Storage {
         created_at_ms: i64,
     ) -> Result<ThreadEvent> {
         self.append_prepared(
+            None,
             thread_id,
             turn_id,
             item_id,
@@ -277,7 +358,7 @@ impl Storage {
         finish: bool,
         created_at_ms: i64,
     ) -> Result<Option<ThreadEvent>> {
-        self.append_prepared(thread_id, turn_id, None, kind, created_at_ms, |_| {
+        self.append_prepared(None, thread_id, turn_id, None, kind, created_at_ms, |_| {
             let mut text = stream.push(chunk, &self.redactor);
             if finish {
                 text.push_str(&stream.flush(&self.redactor));
@@ -287,8 +368,10 @@ impl Storage {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn append_prepared(
         &self,
+        new_thread: Option<&ThreadSummary>,
         thread_id: &ThreadId,
         turn_id: &TurnId,
         item_id: Option<&ItemId>,
@@ -298,6 +381,9 @@ impl Storage {
     ) -> Result<Option<ThreadEvent>> {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(thread) = new_thread {
+            Self::insert_thread(&tx, thread)?;
+        }
         let (seq, workspace) = tx
             .query_row(
                 "UPDATE threads SET last_seq = last_seq + 1, updated_at_ms = ?2

@@ -196,3 +196,64 @@ pub fn format_review_batch_prompt(batch: &ReviewBatchSubmission, files: &[DiffFi
     }
     prompt
 }
+
+/// Porcelain-style metadata only. Never materialize patches or refresh the on-disk index.
+pub fn handoff_status(
+    root: &Path,
+    redactor: &hitchd_storage::SecretRedactor,
+) -> Result<(Option<String>, Vec<String>)> {
+    use git2::{Status, StatusOptions};
+    let (repo, prefix) = match open_workspace_repo(root) {
+        Err(WorkspaceError::NotAGitRepository { .. }) => return Ok((None, vec![])),
+        other => other?,
+    };
+    let mut opts = StatusOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .no_refresh(true)
+        .update_index(false);
+    if let Some(path) = git_relative_prefix(&prefix)? {
+        opts.disable_pathspec_match(true).pathspec(path);
+    }
+    let mut summary = String::new();
+    let mut files = vec![];
+    for entry in repo.statuses(Some(&mut opts))?.iter() {
+        let Some(path) = entry
+            .path()
+            .ok()
+            .and_then(|s| Path::new(s).strip_prefix(&prefix).ok())
+        else {
+            continue;
+        };
+        let Some(name) = path.to_str() else { continue };
+        if name.len() > 512
+            || name.chars().any(char::is_control)
+            || name
+                .split(['/', '\\'])
+                .any(crate::inspect::is_sensitive_filename)
+            || checked_path(root, path, false).is_err()
+            || redactor.redact_credentials(name) != name
+        {
+            continue;
+        }
+        if files.len() == 128 || summary.len() + name.len() + 8 > 4096 {
+            summary.push('…');
+            break;
+        }
+        let flags = entry.status();
+        let code = if flags.is_conflicted() {
+            "UU"
+        } else if flags.contains(Status::WT_NEW) {
+            "??"
+        } else if flags.intersects(Status::WT_DELETED | Status::INDEX_DELETED) {
+            "D"
+        } else if flags.contains(Status::INDEX_NEW) {
+            "A"
+        } else {
+            "M"
+        };
+        writeln!(summary, "{code} {name}").unwrap();
+        files.push(name.to_owned());
+    }
+    Ok((Some(summary.trim_end().to_owned()), files))
+}

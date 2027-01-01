@@ -242,6 +242,47 @@ fn local_target_mount(
 }
 
 impl GatewayState {
+    pub(super) fn authorize_artifact_peer(&self, route: &Route) -> RpcResult<()> {
+        authorize_transfer(route)?;
+        self.mesh
+            .peers
+            .get_peer(&route.origin_node_id)
+            .map_err(mesh_error)?
+            .ok_or_else(|| error(403, "Unpaired artifact peer"))?;
+        Ok(())
+    }
+
+    pub(super) fn authorize_artifact_chat(
+        &self,
+        route: &Route,
+        thread: &ThreadId,
+        write: bool,
+    ) -> RpcResult<()> {
+        let scope = chat::prefix(&route.origin_node_id, &route.target_node_id);
+        self.authorize_chat(thread, &scope, write).map_err(|err| {
+            if err.code == 404 {
+                error(403, "Artifact outside caller scope")
+            } else {
+                err
+            }
+        })
+    }
+
+    fn authorize_artifact_push(&self, route: &Route, meta: &RunArtifact) -> RpcResult<()> {
+        self.authorize_artifact_peer(route)?;
+        let peer = &route.origin_node_id;
+        if &meta.origin_node_id != peer {
+            return Err(error(403, "Artifact origin mismatch"));
+        }
+        let Some(thread) = &meta.thread_id else {
+            return Ok(());
+        };
+        if chat::controller(thread).as_ref() == Some(peer) {
+            return self.authorize_artifact_chat(route, thread, true);
+        }
+        self.authorize_worker_artifact(peer, thread, meta)
+    }
+
     pub(in crate::gateway) fn artifacts(&self) -> RpcResult<ArtifactStore<'_>> {
         ArtifactStore::open(&self.data_dir(), &self.hub.storage).map_err(internal)
     }
@@ -311,15 +352,19 @@ impl GatewayState {
         let receive = async {
             match call {
                 RpcCall::MeshPushArtifact(p) => {
+                    self.authorize_artifact_push(&route, &p.artifact)?;
                     if p.artifact.byte_size > 50 * 1024 * 1024 {
                         return Err(invalid());
                     }
                     let data = wire.bytes("", p.artifact.byte_size).await?;
-                    encode(
-                        self.artifacts()?
-                            .receive_remote_artifact(&p.artifact, &data)
-                            .map_err(|_| invalid())?,
-                    )
+                    // Pairing or the dispatch grant can be revoked during chunked transfer.
+                    self.authorize_artifact_push(&route, &p.artifact)?;
+                    let mut store=self.artifacts()?;
+                    let meta=store.receive_remote_artifact(&p.artifact,&data).map_err(|_|invalid())?;
+                    if store.read_artifact_bytes(&meta.artifact_id).map_err(|_|invalid())?.0!=meta {
+                        return Err(error(409,"Artifact verification failed"));
+                    }
+                    encode(meta)
                 }
                 RpcCall::MeshSyncWorkspace(p) => {
                     let local = self.mesh.identity.node_id().clone();

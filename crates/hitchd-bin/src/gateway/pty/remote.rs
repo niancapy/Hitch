@@ -154,6 +154,8 @@ impl Client {
             RpcCall::PtyAttach(p) => Some(&p.pty_id),
             RpcCall::PtyDetach(p) => Some(&p.pty_id),
             RpcCall::PtyResize(p) => Some(&p.pty_id),
+            RpcCall::PtyRemove(p) => Some(&p.pty_id),
+            RpcCall::PtyExportExcerpt(p) => Some(&p.pty_id),
             RpcCall::PtyKill(p) => Some(&p.pty_id),
             _ => None,
         };
@@ -183,6 +185,38 @@ impl Client {
                     return Err(invalid());
                 }
                 Some(p.pty_id.clone())
+            }
+            RpcCall::PtyExportExcerpt(p) => {
+                let id = p.pty_id.clone();
+                let limit = p.max_chars.unwrap_or(4000).min(8000) as usize;
+                let reply = slot.request(state, call).await?;
+                let preview: PtyExportExcerptResult =
+                    serde_json::from_value(reply).map_err(internal)?;
+                if preview.origin_node_id != node
+                    || preview.pty_id != id
+                    || preview.excerpt.len() > 8192
+                    || preview.excerpt.chars().count() > limit
+                {
+                    return Err(invalid());
+                }
+                return encode(preview);
+            }
+            RpcCall::PtyRemove(p) => {
+                let pty_id = p.pty_id.clone();
+                let reply = slot.request(state, call).await?;
+                let result: PtyRemoveResult = serde_json::from_value(reply).map_err(internal)?;
+                if result.pty_id != pty_id {
+                    return Err(invalid());
+                }
+                if result.removed {
+                    let _ = state
+                        .removals
+                        .send(RpcEvent::PtyRemoved(PtyRemovedNotification {
+                            origin_node_id: node,
+                            pty_id,
+                        }));
+                }
+                return encode(result);
             }
             RpcCall::PtySpawn(_) => None,
             RpcCall::PtyDetach(p) => {
@@ -300,12 +334,18 @@ impl Client {
                 result = pump => result?,
             };
             if attached {
-                let message = match exit {
-                    Some(event) => notification(RpcEvent::PtyExited(event))?,
-                    None => Message::text(json!({"jsonrpc":"2.0","method":"event.pty_exited",
-                        "params":{"origin_node_id":node,"pty_id":id,"exit_code":null,"reason":"disconnected"}}).to_string()),
-                };
-                out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
+                let message = notification(RpcEvent::PtyExited(exit.unwrap_or_else(|| {
+                    PtyExitedNotification {
+                        origin_node_id: node,
+                        pty_id: id.clone(),
+                        exit_code: None,
+                        reason: Some(PtyExitReason::Disconnected),
+                    }
+                })))?;
+                out.high_priority_tx
+                    .send(Some(message))
+                    .await
+                    .map_err(|_| ())?;
             }
             Ok(Some((id, lifetime)))
         }));
@@ -328,17 +368,47 @@ pub(crate) async fn incoming(
     };
     let key = Uuid::parse_str(key).map_err(|_| invalid())?;
     let origin = &route.origin_node_id;
+    if let RpcCall::PtyRemove(p) = &call
+        && (p.target_node_id.as_ref() != Some(&route.target_node_id)
+            || !(route.is_direct() || route.is_origin_verified())
+            || state
+                .mesh
+                .peers
+                .get_peer(origin)
+                .map_err(mesh_error)?
+                .is_none())
+    {
+        return Err(error(403, "Invalid PTY removal route"));
+    }
     let (epoch, mut closed) = state.mesh.link(origin)?;
     let index = (origin.clone(), key);
     let mut client = Client {
         id: format!("mesh:{}:{epoch}:{key}", origin.0),
         views: HashMap::new(),
+        previews: HashMap::new(),
         remote: HashMap::new(),
         pending: None,
     };
     let requested = match &call {
         RpcCall::PtyAttach(p) => Some(&p.pty_id),
         RpcCall::PtySpawn(_) => None,
+        RpcCall::PtyExportExcerpt(p) => {
+            if p.target_node_id.as_ref() != Some(&route.target_node_id)
+                || !(route.is_direct() || route.is_origin_verified())
+                || state
+                    .mesh
+                    .peers
+                    .get_peer(origin)
+                    .map_err(mesh_error)?
+                    .is_none()
+            {
+                return Err(error(403, "Invalid terminal preview route"));
+            }
+            if !state.mesh.take_pty_preview(origin, epoch, key, &p.pty_id) {
+                return Err(error(403, "Attach this terminal again for a new preview"));
+            }
+            return state.export_preview(p.clone()).await;
+        }
         RpcCall::PtyWriteInput(p) => {
             let attached = state
                 .mesh
@@ -369,6 +439,7 @@ pub(crate) async fn incoming(
             {
                 let mut views = state.mesh.views.lock().unwrap();
                 let Some(view) = views.get_mut(&index).filter(|v| v.epoch == epoch) else {
+                    state.mesh.take_pty_preview(origin, epoch, key, &p.pty_id);
                     return Ok(Value::Null);
                 };
                 if view.id.is_none() {
@@ -381,13 +452,18 @@ pub(crate) async fn incoming(
                 if view.id.as_ref() != Some(&p.pty_id) {
                     return Ok(Value::Null);
                 }
+                state.mesh.take_pty_preview(origin, epoch, key, &p.pty_id);
                 views.remove(&index);
             }
             return client
-                .dispatch(state, service.as_ref(), RpcCall::PtyDetach(p))
+                .dispatch(state, service.as_ref(), RpcCall::PtyDetach(p), Some(origin))
                 .await;
         }
-        _ => return client.dispatch(state, service.as_ref(), call).await,
+        _ => {
+            return client
+                .dispatch(state, service.as_ref(), call, Some(origin))
+                .await;
+        }
     };
 
     // Count pending attaches and spawn-owned viewports before yielding to the service.
@@ -422,7 +498,7 @@ pub(crate) async fn incoming(
             .await
             .map(|(reply, session)| (reply, p.pty_id.clone(), Some((p, session)))),
         _ => client
-            .dispatch(state, service.as_ref(), call)
+            .dispatch(state, service.as_ref(), call, Some(origin))
             .await
             .and_then(|reply| {
                 let id = serde_json::from_value(reply["pty_id"].clone()).map_err(internal)?;
@@ -443,10 +519,16 @@ pub(crate) async fn incoming(
     };
     drop(previous);
     let attached = session.is_some();
+    let already_exited = session.as_ref().is_some_and(|(_, stream)| !stream.running);
     let detach_pending = {
         let mut views = state.mesh.views.lock().unwrap();
         let slot = views.get_mut(&index).unwrap();
         slot.id = Some(id.clone());
+        if !slot.detach_pending
+            && let Some(until) = client.previews.remove(&id)
+        {
+            state.mesh.grant_pty_preview(origin, epoch, key, &id, until);
+        }
         slot.attached = attached;
         slot.detach_pending
     };
@@ -494,6 +576,10 @@ pub(crate) async fn incoming(
                 tokio::select! {
                     result = &mut output, if !ended => {
                         result?;
+                        // Late attaches have already missed the exit broadcast.
+                        if already_exited {
+                            return Ok(());
+                        }
                         ended = true;
                     }
                     event = exits.recv() => {
@@ -549,6 +635,9 @@ pub(crate) async fn incoming(
                 return;
             }
             views.remove(&index);
+            if !already_exited {
+                state.mesh.take_pty_preview(&index.0, epoch, key, &id);
+            }
         }
         if service.detach(&id, &client.id).await.is_err() {
             eprintln!("Failed to release remote terminal view");

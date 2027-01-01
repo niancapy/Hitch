@@ -986,3 +986,144 @@ it("sends bot.binding_list, bot.binding_upsert and bot.binding_delete with typed
   await expect(Promise.all(calls)).resolves.toEqual(results);
   client.disconnect();
 });
+
+it("keeps a disconnected remote terminal killable without announcing an exit", async () => {
+  const { client, first } = setup();
+  const exited = vi.fn();
+  client.onPtyExited(exited);
+  client.ptyAttach(target, vi.fn());
+  first.receive({ id: 1, result: attached });
+  await vi.advanceTimersByTimeAsync(0);
+  const params = { origin_node_id: "node", pty_id: "p", exit_code: null };
+  first.receive({ method: "event.pty_exited", params: { ...params, reason: "disconnected" } });
+  expect(exited).not.toHaveBeenCalled();
+  expect(() => client.ptyWriteInput("p", "x")).toThrow(/PTY/);
+  const reattached = vi.fn();
+  client.ptyAttach(target, vi.fn(), reattached);
+  expect(first.sent.at(-1)).toMatchObject({ method: "pty.attach", params: target });
+  first.receive({ id: 2, result: attached });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(reattached).toHaveBeenCalledWith(attached);
+  const killing = client.ptyKill(target);
+  expect(first.sent.at(-1)).toMatchObject({ method: "pty.kill", params: target });
+  first.receive({ id: 3, result: { pty_id: "p", exit_code: 1 } });
+  await killing;
+  first.receive({ method: "event.pty_exited", params: { ...params, reason: "exited" } });
+  expect(exited.mock.calls).toEqual([[{ ...params, reason: "exited" }]]);
+  client.disconnect();
+});
+
+it("routes lifecycle calls and releases deletion listeners", async () => {
+  const { client, first } = setup();
+  const removed = vi.fn(), deleted = vi.fn();
+  const offPty = client.onPtyRemoved(removed), offThread = client.onThreadDeleted(deleted);
+  const calls = [client.ptyRemove({ ...target, force: true }), client.threadDelete({ thread_id: "t" })];
+  expect(first.sent.map(({ method, params }) => [method, params])).toEqual([
+    ["pty.remove", { ...target, force: true }], ["thread.delete", { thread_id: "t" }],
+  ]);
+  const results = [{ pty_id: "p", removed: true }, { thread_id: "t", deleted: true }];
+  results.forEach((result, index) => first.receive({ id: index + 1, result }));
+  await expect(Promise.all(calls)).resolves.toEqual(results);
+  const pty = { origin_node_id: "node", pty_id: "p" }, thread = { origin_node_id: "local", thread_id: "t" };
+  for (let i = 0; i < 2; i++) {
+    first.receive({ method: "event.pty_removed", params: pty });
+    first.receive({ method: "event.thread_deleted", params: thread });
+    offPty();
+    offThread();
+  }
+  expect(removed.mock.calls).toEqual([[pty]]);
+  expect(deleted.mock.calls).toEqual([[thread]]);
+  client.disconnect();
+});
+
+it("ignores stale attach and replay replies after deletion and does not resubscribe", async () => {
+  const { client, first, second, events } = setup();
+  const ready = vi.fn();
+  client.ptyAttach(target, vi.fn(), ready);
+  const replay = client.threadSubscribe({ thread_id: "a", after_seq: 0 });
+  first.receive({ method: "event.pty_removed", params: { origin_node_id: "node", pty_id: "p" } });
+  first.receive({ method: "event.thread_deleted", params: { origin_node_id: "node", thread_id: "a" } });
+  first.receive({ id: 1, result: attached });
+  const settled = expect(replay).resolves.toEqual([]);
+  await vi.advanceTimersByTimeAsync(1001);
+  await settled;
+  first.receive({ id: 2, result: [event(1)] });
+  expect(ready).not.toHaveBeenCalled();
+  expect(events).toEqual([]);
+  first.close();
+  await vi.advanceTimersByTimeAsync(500);
+  second.onopen!();
+  expect(second.sent).toEqual([]);
+  client.disconnect();
+});
+
+it("keeps a confirmed exit when a running attach snapshot arrives late", async () => {
+  const { client, first } = setup();
+  client.ptyAttach(target, vi.fn());
+  first.receive({ method: "event.pty_exited", params: { origin_node_id: "node", pty_id: "p", exit_code: 0 } });
+  first.receive({ id: 1, result: attached });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(() => client.ptyWriteInput("p", "x")).toThrow(/PTY/);
+  client.disconnect();
+});
+
+it("exports only on request and hands off the edited brief independently", async () => {
+  const { client, first } = setup();
+  const local = client.ptyExportExcerpt({ pty_id: "p" });
+  const remote = client.ptyExportExcerpt({ target_node_id: "a", pty_id: "p", max_chars: 40 });
+  const source = { kind: "terminal", origin_node_id: "a", pty_id: "p" } as const;
+  const params = { source, target_kind: "chat", target_node_id: "b", target_mount_id: "m",
+    target_adapter: { slot: "codex" }, confirmed_brief: "edited" } as const;
+  const moved = client.workspaceHandoff(params);
+  expect(first.sent.map(({method, params}) => [method, params])).toEqual([
+    ["pty.export_excerpt", {pty_id:"p"}],
+    ["pty.export_excerpt", {target_node_id:"a", pty_id:"p", max_chars:40}],
+    ["workspace.handoff", params],
+  ]);
+  const preview = { origin_node_id:"a", pty_id:"p", excerpt:"preview", truncated:true,
+    touched_files:[] } satisfies import("../src").PtyExportExcerptResult;
+  const result = { source, from_node_id:"a", to_node_id:"b", to_adapter:{slot:"codex"},
+    target_kind:"chat", to_thread_id:"t", handoff_context:{goal_summary:"edited",
+      completed_steps:[], touched_files:[], source_label:"Shell"} } satisfies import("../src").WorkspaceHandoffResult;
+  first.receive({id:first.sent[2]!.id,result});
+  first.receive({id:first.sent[1]!.id,result:preview});
+  first.receive({id:first.sent[0]!.id,result:{...preview,origin_node_id:"local"}});
+  expect((await local).origin_node_id).toBe("local");
+  await expect(remote).resolves.toEqual(preview);
+  await expect(moved).resolves.toEqual(result);
+});
+
+it.each([
+  { parent_thread_id: "local" },
+  { parent_thread_id: "chat_a_b_t", target_node_id: "b" },
+])("routes orchestration controls for $parent_thread_id", async (scope) => {
+  const { client, first } = setup();
+  const hold = { ...scope, hold: true };
+  const pending = [client.orchestratorHoldSet(hold), client.orchestratorTasksList(scope)];
+  expect(first.sent.map(({ method, params }) => [method, params])).toEqual([
+    ["orchestrator.hold_set", hold], ["orchestrator.tasks_list", scope],
+  ]);
+  const result = { parent_thread_id: scope.parent_thread_id, hold: true, tasks: [], runs: [] };
+  for (const { id } of first.sent) first.receive({ id, result });
+  await expect(Promise.all(pending)).resolves.toEqual([result, result]);
+});
+
+it("binds decisions and cancellation to the remote parent and invalidates the panel", async () => {
+  const { client, first } = setup();
+  const task = { parent_thread_id: "p", target_node_id: "host", run_id: "r", dispatch_id: "d" };
+  const gate = { ...task, request_id: "q", content_id: "v", decision: "reject_once" } as const;
+  const pending = [client.orchestratorGateResolve(gate), client.orchestratorTaskCancel(task)];
+  expect(first.sent.map(({ method, params }) => [method, params])).toEqual([
+    ["orchestrator.gate_resolve", gate], ["orchestrator.task_cancel", task],
+  ]);
+  const update = vi.fn();
+  const off = client.onOrchestratorUpdated(update);
+  const params = { parent_thread_id: "p", origin_node_id: "host" };
+  first.receive({ method: "event.orchestrator_updated", params });
+  off();
+  first.receive({ method: "event.orchestrator_updated", params });
+  expect(update.mock.calls).toEqual([[params]]);
+  first.receive({ id: first.sent[1]!.id, result: { cancelled: true } });
+  first.receive({ id: first.sent[0]!.id, result: { resolved: true } });
+  await expect(Promise.all(pending)).resolves.toEqual([{ resolved: true }, { cancelled: true }]);
+});

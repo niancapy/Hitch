@@ -57,8 +57,16 @@ async fn mount_remote_chat(
     ws: &mut Client,
     peer: &Server,
 ) -> (ThreadSummary, Value) {
-    let mut remote = peer.connect().await;
     pair(ws, peer).await;
+    mount_paired_chat(caller, ws, peer).await
+}
+
+async fn mount_paired_chat(
+    caller: &Server,
+    ws: &mut Client,
+    peer: &Server,
+) -> (ThreadSummary, Value) {
+    let mut remote = peer.connect().await;
     let root = peer.dir.path().join("remote");
     init_git_repo(&root);
     let project = call(
@@ -392,30 +400,29 @@ async fn remote_mount_chat_rechecks_authority_before_grant_and_cancel() {
     );
 }
 
+// Terminate each test link separately so we can drop one snapshot without disconnecting.
+async fn paired_router(local: &Server, remote: &Server) -> Arc<hitchd_mesh::relay::MeshRouter> {
+    use hitchd_mesh::{identity::NodeIdentity, peer_store::PeerTrustStore, relay::MeshRouter};
+    let home = HitchHomePaths::new(local.dir.path());
+    let identity = Arc::new(NodeIdentity::load_or_generate(&home).unwrap());
+    let peers = Arc::new(PeerTrustStore::open(&home, local.hub.storage.clone()).unwrap());
+    let router = MeshRouter::new(identity, peers, |_, _| async { unreachable!() });
+    let ticket = call(
+        &mut remote.connect().await,
+        "hosts.advertise_link_create",
+        json!({"bind_addr":remote.addr.to_string()}),
+    )
+    .await;
+    router
+        .pair(ticket["result"]["access_link"].as_str().unwrap())
+        .await
+        .unwrap();
+    router
+}
+
 #[tokio::test]
 async fn remote_mount_chat_retries_a_lost_empty_approval_snapshot() {
-    use hitchd_mesh::{
-        identity::NodeIdentity, peer_store::PeerTrustStore, relay::MeshRouter, transport::MeshFrame,
-    };
-
-    // Terminate each test link separately so we can drop one snapshot without disconnecting.
-    async fn endpoint(local: &Server, remote: &Server) -> Arc<MeshRouter> {
-        let home = HitchHomePaths::new(local.dir.path());
-        let identity = Arc::new(NodeIdentity::load_or_generate(&home).unwrap());
-        let peers = Arc::new(PeerTrustStore::open(&home, local.hub.storage.clone()).unwrap());
-        let router = MeshRouter::new(identity, peers, |_, _| async { unreachable!() });
-        let ticket = call(
-            &mut remote.connect().await,
-            "hosts.advertise_link_create",
-            json!({"bind_addr":remote.addr.to_string()}),
-        )
-        .await;
-        router
-            .pair(ticket["result"]["access_link"].as_str().unwrap())
-            .await
-            .unwrap();
-        router
-    }
+    use hitchd_mesh::transport::MeshFrame;
 
     let caller = node().await;
     let peer = Server::start(Arc::new(Mock::default())).await;
@@ -424,8 +431,8 @@ async fn remote_mount_chat_retries_a_lost_empty_approval_snapshot() {
     let mut thread = peer.hub.storage.get_thread(&local).unwrap().unwrap();
     thread.thread_id = ThreadId(format!("chat_{}_{}_retry", caller.node, peer.node));
     peer.hub.storage.create_thread(&thread).unwrap();
-    let from_peer = endpoint(&caller, &peer).await;
-    let to_caller = endpoint(&peer, &caller).await;
+    let from_peer = paired_router(&caller, &peer).await;
+    let to_caller = paired_router(&peer, &caller).await;
     let mut frames = from_peer.subscribe();
     let mut snapshot = async || {
         timeout(Duration::from_secs(3), async {
@@ -2681,4 +2688,441 @@ async fn p1_5_ws_broadcasts_carry_monotonic_canonical_hlc_keys_for_bot_and_takeo
         hlc_bot_del > hlc_bot_5,
         "bot delete HLC {hlc_bot_del:?} must be strictly greater than {hlc_bot_5:?}"
     );
+}
+
+#[tokio::test]
+async fn thread_delete_idle_and_force_waits_for_turn_and_endpoint() {
+    let mock = Arc::new(Mock::default());
+    let server = Server::start(mock.clone()).await;
+    let mut ws = server.connect().await;
+    let id = server.create(&mut ws).await;
+    let mut live = server.connect().await;
+    assert!(subscribe(&mut live, &id, 0).await.is_empty());
+    let mut inbox = server.connect().await;
+    let prompt = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"edit before approval"}),
+    )
+    .await;
+    assert_eq!(pending(&mut inbox).await[0]["turn_id"], prompt["result"]);
+    let refused = call(&mut ws, "thread.delete", json!({"thread_id":id})).await;
+    assert_eq!(refused["error"]["code"], 409, "{refused}");
+    assert!(server.hub.storage.get_thread(&id).unwrap().is_some());
+    let deleted = call(
+        &mut ws,
+        "thread.delete",
+        json!({"thread_id":id,"force":true}),
+    )
+    .await;
+    assert_eq!(
+        deleted["result"],
+        json!({"thread_id":id,"deleted":true}),
+        "{deleted}"
+    );
+    assert!(mock.observed.lock().unwrap().iter().any(|s| s == "cancel"));
+    assert_eq!(Arc::strong_count(&mock.observed), 1);
+    assert!(server.hub.storage.get_thread(&id).unwrap().is_none());
+    assert_eq!(pending(&mut inbox).await, json!([]));
+    let event = recv_event_matching(&mut live, |v| v["method"] == "event.thread_deleted").await;
+    assert_eq!(
+        event["params"],
+        json!({"origin_node_id":server.node,"thread_id":id})
+    );
+    let idle =
+        call(&mut ws, "thread.create", server.create_params()).await["result"]["thread_id"].clone();
+    let result = call(&mut ws, "thread.delete", json!({"thread_id":idle})).await;
+    assert_eq!(result["result"], json!({"thread_id":idle,"deleted":true}));
+}
+
+#[tokio::test]
+async fn thread_delete_remote_requires_controller_and_owner_and_rejects_offline() {
+    let (caller, peer, other) = (node().await, node().await, node().await);
+    let mut ws = caller.connect().await;
+    let (thread, params) = mount_remote_chat(&caller, &mut ws, &peer).await;
+    let id = thread.thread_id;
+    let mut stranger = other.connect().await;
+    pair(&mut stranger, &peer).await;
+    let delete = json!({"thread_id":id,"target_node_id":peer.node});
+    assert_eq!(
+        call(&mut stranger, "thread.delete", delete.clone()).await["error"]["code"],
+        403
+    );
+    let wrong = json!({"thread_id":id,"target_node_id":other.node});
+    assert_eq!(
+        call(&mut ws, "thread.delete", wrong).await["error"]["code"],
+        403
+    );
+    assert!(peer.hub.storage.get_thread(&id).unwrap().is_some());
+    let trust = hitchd_mesh::peer_store::PeerTrustStore::open(
+        &HitchHomePaths::new(peer.dir.path()),
+        peer.hub.storage.clone(),
+    )
+    .unwrap();
+    let controller = NodeId(caller.node.clone());
+    let pin = trust.get_peer(&controller).unwrap().unwrap();
+    trust.remove_peer(&controller).unwrap();
+    assert_eq!(
+        call(&mut ws, "thread.delete", delete.clone()).await["error"]["code"],
+        403
+    );
+    trust.trust_upsert(&pin).unwrap();
+    drop(trust);
+    let mut live = caller.connect().await;
+    subscribe(&mut live, &id, 0).await;
+    let result = call(&mut ws, "thread.delete", delete).await;
+    assert_eq!(
+        result["result"],
+        json!({"thread_id":id,"deleted":true}),
+        "{result}"
+    );
+    assert!(peer.hub.storage.get_thread(&id).unwrap().is_none());
+    let event = recv_event_matching(&mut live, |v| v["method"] == "event.thread_deleted").await;
+    assert_eq!(
+        event["params"],
+        json!({"origin_node_id":peer.node,"thread_id":id})
+    );
+    assert_eq!(
+        fs::read_to_string(peer.dir.path().join("remote/README.md")).unwrap(),
+        "initial\n"
+    );
+    let id = call(&mut ws, "thread.create", params.clone()).await["result"]["thread_id"].clone();
+    let mut host = peer.connect().await;
+    let deleted = call(&mut host, "thread.delete", json!({"thread_id":id})).await;
+    assert_eq!(deleted["result"]["deleted"], true, "{deleted}");
+    let event = recv_event_matching(&mut live, |v| v["method"] == "event.thread_deleted").await;
+    assert_eq!(event["params"]["thread_id"], id);
+    drop(host);
+    let id = call(&mut ws, "thread.create", params).await["result"]["thread_id"].clone();
+    let target = json!({"thread_id":id,"target_node_id":peer.node});
+    drop(live);
+    drop(stranger);
+    let dir = peer.shutdown().await;
+    let offline = call(&mut ws, "thread.delete", target).await;
+    assert_eq!(offline["error"]["code"], 404, "{offline}");
+    let db = hitchd_storage::Storage::open(dir.path(), hitchd_storage::SecretRedactor::default())
+        .unwrap();
+    assert!(
+        db.get_thread(&serde_json::from_value(id).unwrap())
+            .unwrap()
+            .is_some()
+    );
+}
+
+fn shell_on(peer: &Server) -> Value {
+    json!({
+        "target_node_id":peer.node,"cwd":peer.dir.path(),"create_new_worktree":false,
+        "session_kind":{"kind":"plain_shell","shell_override":if cfg!(windows) {"cmd.exe"} else {"/bin/sh"}},"initial_cols":120,"initial_rows":30
+    })
+}
+
+#[tokio::test]
+async fn pty_remove_remote_conflict_force_and_disconnect() {
+    let (caller, peer) = (node().await, node().await);
+    let mut ws = caller.connect().await;
+    pair(&mut ws, &peer).await;
+    let spawn = shell_on(&peer);
+    let id = call(&mut ws, "pty.spawn", spawn.clone()).await["result"]["pty_id"].clone();
+    let mut live = caller.connect().await;
+    let target = json!({"target_node_id":peer.node,"pty_id":id});
+    let wrong = call(
+        &mut ws,
+        "pty.remove",
+        json!({"target_node_id":caller.node,"pty_id":id,"force":true}),
+    )
+    .await;
+    assert_eq!(wrong["error"]["code"], 409, "{wrong}");
+    let refused = call(&mut ws, "pty.remove", target.clone()).await;
+    assert_eq!(refused["error"]["code"], 409, "{refused}");
+    let result = call(
+        &mut ws,
+        "pty.remove",
+        json!({"target_node_id":peer.node,"pty_id":id,"force":true}),
+    )
+    .await;
+    assert_eq!(
+        result["result"],
+        json!({"pty_id":id,"removed":true}),
+        "{result}"
+    );
+    let event = recv_event_matching(&mut live, |v| v["method"] == "event.pty_removed").await;
+    assert_eq!(
+        event["params"],
+        json!({"origin_node_id":peer.node,"pty_id":id})
+    );
+    assert!(
+        peer.hub
+            .storage
+            .get_pty_session(&serde_json::from_value(id).unwrap())
+            .unwrap()
+            .is_none()
+    );
+    let mut host = peer.connect().await;
+    let local = call(&mut host, "pty.spawn", spawn.clone()).await["result"]["pty_id"].clone();
+    let removed = call(
+        &mut host,
+        "pty.remove",
+        json!({"pty_id":local,"force":true}),
+    )
+    .await;
+    assert_eq!(removed["result"]["removed"], true, "{removed}");
+    let event = recv_event_matching(&mut live, |v| v["method"] == "event.pty_removed").await;
+    assert_eq!(
+        event["params"],
+        json!({"origin_node_id":peer.node,"pty_id":local})
+    );
+    drop(host);
+    let id = call(&mut ws, "pty.spawn", spawn).await["result"]["pty_id"].clone();
+    let attach = json!({"target_node_id":peer.node,"pty_id":id,"last_byte_offset":0});
+    assert_eq!(
+        call(&mut live, "pty.attach", attach).await["result"]["running"],
+        true
+    );
+    let _dir = peer.shutdown().await;
+    loop {
+        if let Message::Text(msg) = receive(&mut live).await {
+            let event: Value = serde_json::from_str(&msg).unwrap();
+            if event["method"] == "event.pty_exited" {
+                assert_eq!(event["params"]["pty_id"], id);
+                assert_eq!(event["params"]["reason"], "disconnected");
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        call(&mut ws, "pty.remove", target).await["error"]["code"],
+        404
+    );
+}
+
+#[tokio::test]
+async fn thread_delete_preserves_data_when_terminal_event_cannot_commit() {
+    let server = Server::start(Arc::new(Mock::default())).await;
+    let mut ws = server.connect().await;
+    let id = server.create(&mut ws).await;
+    let mut inbox = server.connect().await;
+    let turn = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"edit before approval"}),
+    )
+    .await;
+    assert_eq!(pending(&mut inbox).await[0]["turn_id"], turn["result"]);
+    let sql = rusqlite::Connection::open(server.dir.path().join("state.sqlite")).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER stop BEFORE INSERT ON thread_events
+        WHEN NEW.event_kind = 'turn_cancelled' BEGIN SELECT RAISE(ABORT,'stop'); END;",
+    )
+    .unwrap();
+    let reply = call(
+        &mut ws,
+        "thread.delete",
+        json!({"thread_id":id,"force":true}),
+    )
+    .await;
+    assert_eq!(reply["error"]["code"], 409, "{reply}");
+    assert!(server.hub.storage.get_thread(&id).unwrap().is_some());
+    assert!(
+        !server
+            .hub
+            .storage
+            .query_events_after(&id, 0, None)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn pty_remove_and_thread_delete_reject_valid_bot_dispatch() {
+    let (caller, host) = (bot_node().await, bot_node().await);
+    let mut ws = caller.connect().await;
+    pair(&mut ws, &host).await;
+    let bot = call(
+        &mut ws,
+        "bot.upsert",
+        json!({
+            "bot_id":"bot","name":"Bot","host_node_id":caller.node,
+            "visible_nodes":[caller.node,host.node],"default_profile":"profile"
+        }),
+    )
+    .await;
+    assert_eq!(bot["result"]["bot_id"], "bot");
+    let token = caller
+        .state
+        .issue_bot_token(&BotId("bot".into()), None, 60_000)
+        .unwrap();
+    host.state.verify_incoming_bot_token(&token, None).unwrap();
+    let node = NodeId(host.node.clone());
+    for call in [
+        RpcCall::PtyRemove(PtyRemoveParams {
+            pty_id: PtySessionId("target".into()),
+            target_node_id: Some(node.clone()),
+            force: Some(true),
+        }),
+        RpcCall::ThreadDelete(ThreadDeleteParams {
+            thread_id: ThreadId("target".into()),
+            target_node_id: Some(node.clone()),
+            force: Some(true),
+        }),
+    ] {
+        let rejected = caller
+            .state
+            .dispatch_bot_remote_with_token(&node, token.clone(), None, call)
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.code, 403, "{rejected:?}");
+    }
+}
+
+#[tokio::test]
+async fn thread_delete_rechecks_trust_after_cancellation() {
+    let caller = node().await;
+    let peer = alma_scheduling::fixture("1k", "").await;
+    let mut ws = caller.connect().await;
+    mesh::pair_agents(&mut ws, &peer, json!([{"slot":"codex"},{"slot":"claude"}])).await;
+    let (thread, _) = mount_paired_chat(&caller, &mut ws, &peer).await;
+    let id = thread.thread_id;
+    let mut live = caller.connect().await;
+    subscribe(&mut live, &id, 0).await;
+    let start = call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"hang"}),
+    )
+    .await;
+    assert!(start["result"].is_string(), "{start}");
+    recv_event_matching(&mut live, |msg| {
+        msg["params"]["event"]["event_kind"] == "tool_call"
+    })
+    .await;
+    send(
+        &mut ws,
+        "thread.delete",
+        json!({"thread_id":id,"force":true}),
+    )
+    .await;
+    let marker = peer.dir.path().join("remote/cancelled");
+    wait_until(|| async { marker.exists() }).await;
+    let trust = hitchd_mesh::peer_store::PeerTrustStore::open(
+        &HitchHomePaths::new(peer.dir.path()),
+        peer.hub.storage.clone(),
+    )
+    .unwrap();
+    trust.remove_peer(&NodeId(caller.node.clone())).unwrap();
+    let denied = recv_event_matching(&mut ws, |msg| msg["id"] == "req").await;
+    assert_eq!(denied["error"]["code"], 403, "{denied}");
+    assert!(peer.hub.storage.get_thread(&id).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn thread_delete_poll_recovers_a_lost_notification() {
+    let (caller, peer) = (node().await, node().await);
+    let mut ws = caller.connect().await;
+    let (thread, _) = mount_remote_chat(&caller, &mut ws, &peer).await;
+    let id = thread.thread_id;
+    subscribe(&mut ws, &id, 0).await;
+    // Bypass publication to reproduce a dropped mesh hint.
+    assert!(peer.hub.storage.delete_thread(&id, true, None).unwrap());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::resume();
+    let event = recv_event_matching(&mut ws, |e| e["method"] == "event.thread_deleted").await;
+    assert_eq!(
+        event["params"],
+        json!({"origin_node_id":peer.node,"thread_id":id})
+    );
+}
+
+#[tokio::test]
+async fn pty_remove_retries_a_lost_hint_until_acknowledged() {
+    use hitchd_mesh::transport::MeshFrame;
+    let (caller, peer) = (node().await, node().await);
+    let from_peer = paired_router(&caller, &peer).await;
+    let to_caller = paired_router(&peer, &caller).await;
+    let mut frames = from_peer.subscribe();
+    let mut acks = to_caller.subscribe();
+    let mut live = caller.connect().await;
+    let mut host = peer.connect().await;
+    let spawn = shell_on(&peer);
+    let id = call(&mut host, "pty.spawn", spawn).await["result"]["pty_id"].clone();
+    assert!(id.is_string());
+    let result = call(&mut host, "pty.remove", json!({"pty_id":id,"force":true})).await;
+    assert_eq!(result["result"]["removed"], true, "{result}");
+    let mut hint = async || {
+        loop {
+            if let (_, MeshFrame::Event(event)) = frames.recv().await.unwrap()
+                && event["pty_removed"] == id
+            {
+                return event;
+            }
+        }
+    };
+    timeout(Duration::from_secs(2), hint()).await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::resume();
+    let retry = timeout(Duration::from_secs(2), hint())
+        .await
+        .expect("missing PTY removal retry");
+    let forward = |event| {
+        to_caller
+            .route_binary_stream(from_peer.node_id(), MeshFrame::Event(event))
+            .unwrap()
+    };
+    forward(retry.clone());
+    let event = recv_event_matching(&mut live, |e| e["method"] == "event.pty_removed").await;
+    assert_eq!(
+        event["params"],
+        json!({"origin_node_id":peer.node,"pty_id":id})
+    );
+    let ack = timeout(Duration::from_secs(2), async {
+        loop {
+            if let (_, MeshFrame::Event(event)) = acks.recv().await.unwrap()
+                && event["pty_removed_ack"] == id
+            {
+                return event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    forward(retry);
+    forward(json!({"pty_removed":"next"}));
+    let next = recv_event_matching(&mut live, |e| e["method"] == "event.pty_removed").await;
+    assert_eq!(next["params"]["pty_id"], "next");
+    from_peer
+        .route_binary_stream(to_caller.node_id(), MeshFrame::Event(ack))
+        .unwrap();
+    // A round trip on this link puts the acknowledgement ahead of the next tick.
+    from_peer
+        .route_binary_stream(
+            to_caller.node_id(),
+            MeshFrame::Event(json!({"pty_removed":"marker"})),
+        )
+        .unwrap();
+    recv_event_matching(&mut host, |e| {
+        e["method"] == "event.pty_removed" && e["params"]["pty_id"] == "marker"
+    })
+    .await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::resume();
+    timeout(Duration::from_secs(2), async {
+        let mut after_marker = false;
+        loop {
+            if let (_, MeshFrame::Event(event)) = frames.recv().await.unwrap() {
+                if event["pty_removed_ack"] == "marker" {
+                    after_marker = true;
+                }
+                if after_marker {
+                    assert_ne!(event["pty_removed"], id);
+                    if event.get("mesh.oplog_sync").is_some() {
+                        return;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("missing sync after acknowledgement");
 }
