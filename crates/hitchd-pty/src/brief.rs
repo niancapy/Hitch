@@ -10,34 +10,45 @@ use tempfile::TempPath;
 
 const DIRECTORY: &str = "handoff-briefs";
 
+fn ignore_not_found<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn directory(home: &HitchHomePaths) -> io::Result<PathBuf> {
     let root = home.state_sqlite().parent().unwrap().canonicalize()?;
     let path = root.join(DIRECTORY);
-    if path.exists() && (path.canonicalize()? != path || !path.symlink_metadata()?.is_dir()) {
+    if let Some(meta) = ignore_not_found(path.symlink_metadata())?
+        && (!meta.is_dir() || path.canonicalize()? != path)
+    {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(path)
 }
 
 pub fn sweep(home: &HitchHomePaths) -> io::Result<()> {
-    let path = directory(home)?;
-    if !path.exists() {
+    let Some(entries) = ignore_not_found(directory(home).and_then(fs::read_dir))? else {
         return Ok(());
-    }
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
+    };
+    for entry in entries {
+        let Some(entry) = ignore_not_found(entry)? else {
+            continue;
+        };
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.starts_with("brief-")
             && name.ends_with(".md")
-            && entry.file_type()?.is_file()
-            && entry
-                .metadata()?
+            && let Some(meta) = ignore_not_found(entry.metadata())?
+            && meta.is_file()
+            && meta
                 .modified()?
                 .elapsed()
                 .is_ok_and(|age| age >= Duration::from_secs(86400))
         {
-            fs::remove_file(entry.path())?;
+            ignore_not_found(fs::remove_file(entry.path()))?;
         }
     }
     Ok(())
@@ -94,6 +105,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let home = HitchHomePaths::new(root.path());
         let dir = root.path().join(DIRECTORY);
+        sweep(&HitchHomePaths::new(root.path().join("missing"))).unwrap();
+        sweep(&home).unwrap();
         fs::create_dir(&dir).unwrap();
         for name in ["brief-old.md", "unrelated.md"] {
             fs::File::create(dir.join(name))
@@ -113,6 +126,12 @@ mod tests {
         {
             fs::rename(&dir, root.path().join("original")).unwrap();
             let other = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(other.path().join("missing"), &dir).unwrap();
+            assert_eq!(
+                sweep(&home).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            fs::remove_file(&dir).unwrap();
             std::os::unix::fs::symlink(other.path(), dir).unwrap();
             assert!(write(&home, other.path(), "private").is_err());
             assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);

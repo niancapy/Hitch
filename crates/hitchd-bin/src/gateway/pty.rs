@@ -27,7 +27,7 @@ use uuid::Uuid;
 pub(super) const MAX_ID: usize = 256;
 pub(super) const MAX_PAYLOAD: usize = 256 * 1024;
 const PREVIEW_TTL: Duration = Duration::from_secs(120);
-const MAX_VIEWS: usize = 128;
+pub(super) const MAX_VIEWS: usize = 128;
 const INPUT_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_SAFE_OFFSET: u64 = (1 << 53) - 1;
 
@@ -541,6 +541,9 @@ impl Client {
                 encode(service.resize(p, &self.id).await?)
             }
             RpcCall::PtyExportExcerpt(p) => {
+                if let Some(node) = &p.target_node_id {
+                    state.local(node)?;
+                }
                 if !self
                     .previews
                     .remove(&p.pty_id)

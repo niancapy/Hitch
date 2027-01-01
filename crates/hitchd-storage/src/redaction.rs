@@ -154,7 +154,11 @@ impl SecretRedactor {
     pub fn redact_handoff(&self, input: &str) -> String {
         // A user's spelling can differ from the canonical workspace (symlinks, drives).
         static ABSOLUTE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#"(^|[\s=:('"<>，。])(?:[a-zA-Z]:[\\/]|[/\\]{2}|/)[^\s"'<>]*"#).unwrap()
+            Regex::new(concat!(
+                r#"(^|[\s=:('"<>，。`\[\]])(?:[a-zA-Z]:[\\/]|[/\\]{2}|/)"#,
+                r#"(?:[^\s"'<>]*[^\s"'<>`\]])?"#,
+            ))
+            .unwrap()
         });
         ABSOLUTE
             .replace_all(&self.redact_credentials(input), "$1[PATH]")

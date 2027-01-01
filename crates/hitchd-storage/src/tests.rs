@@ -445,6 +445,15 @@ fn pty_metadata_round_trips_filters_exits_and_deletes() {
 }
 
 #[test]
+fn handoff_masks_absolute_paths_inside_markdown() {
+    let input = r"`/outside/private` [C:\outside\private] [/other/[id]/file] `src/lib.rs`";
+    assert_eq!(
+        SecretRedactor::default().redact_handoff(input),
+        "`[PATH]` [[PATH]] [[PATH]] `src/lib.rs`"
+    );
+}
+
+#[test]
 fn diagnostic_masks_inline_credentials() {
     let redactor = SecretRedactor::default();
     for field in [

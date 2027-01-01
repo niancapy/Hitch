@@ -48,7 +48,6 @@ pub(crate) struct TargetView {
     id: Option<PtySessionId>,
     attached: bool,
     detach_pending: bool,
-    preview_until: Option<Instant>,
     lifetime: Arc<View>,
 }
 
@@ -405,15 +404,7 @@ pub(crate) async fn incoming(
             {
                 return Err(error(403, "Invalid terminal preview route"));
             }
-            let until = state
-                .mesh
-                .views
-                .lock()
-                .unwrap()
-                .get_mut(&index)
-                .filter(|v| v.epoch == epoch && v.id.as_ref() == Some(&p.pty_id))
-                .and_then(|v| v.preview_until.take());
-            if !until.is_some_and(|t| Instant::now() < t) {
+            if !state.mesh.take_pty_preview(origin, epoch, key, &p.pty_id) {
                 return Err(error(403, "Attach this terminal again for a new preview"));
             }
             return state.export_preview(p.clone()).await;
@@ -448,6 +439,7 @@ pub(crate) async fn incoming(
             {
                 let mut views = state.mesh.views.lock().unwrap();
                 let Some(view) = views.get_mut(&index).filter(|v| v.epoch == epoch) else {
+                    state.mesh.take_pty_preview(origin, epoch, key, &p.pty_id);
                     return Ok(Value::Null);
                 };
                 if view.id.is_none() {
@@ -460,6 +452,7 @@ pub(crate) async fn incoming(
                 if view.id.as_ref() != Some(&p.pty_id) {
                     return Ok(Value::Null);
                 }
+                state.mesh.take_pty_preview(origin, epoch, key, &p.pty_id);
                 views.remove(&index);
             }
             return client
@@ -493,7 +486,6 @@ pub(crate) async fn incoming(
                 id: None,
                 attached: false,
                 detach_pending: false,
-                preview_until: None,
                 lifetime: view,
             },
         )
@@ -532,7 +524,11 @@ pub(crate) async fn incoming(
         let mut views = state.mesh.views.lock().unwrap();
         let slot = views.get_mut(&index).unwrap();
         slot.id = Some(id.clone());
-        slot.preview_until = Some(Instant::now() + PREVIEW_TTL);
+        if !slot.detach_pending
+            && let Some(until) = client.previews.remove(&id)
+        {
+            state.mesh.grant_pty_preview(origin, epoch, key, &id, until);
+        }
         slot.attached = attached;
         slot.detach_pending
     };
@@ -639,6 +635,9 @@ pub(crate) async fn incoming(
                 return;
             }
             views.remove(&index);
+            if !already_exited {
+                state.mesh.take_pty_preview(&index.0, epoch, key, &id);
+            }
         }
         if service.detach(&id, &client.id).await.is_err() {
             eprintln!("Failed to release remote terminal view");

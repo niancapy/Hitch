@@ -408,11 +408,16 @@ impl GatewayState {
         peer: Option<&NodeId>,
     ) -> RpcResult<bool> {
         self.validate_target(t)?;
-        self.target_root(t, source, peer.is_some())?;
+        let (root, _) = self.target_root(t, source, peer.is_some())?;
         let record = self.handoff_record(peer.unwrap_or(self.mesh.identity.node_id()), id)?;
         if record.read(digest)?.is_some() {
             return Ok(false);
         }
+        let releasing = match &source.source {
+            HandoffSource::Chat { thread_id } if source.node == t.node => Some(thread_id),
+            _ => None,
+        };
+        self.workspaces.check_available(&root, releasing)?;
         self.check_quota(&t.adapter)?;
         Ok(true)
     }

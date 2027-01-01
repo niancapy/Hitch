@@ -24,6 +24,7 @@ struct Link {
     epoch: u64,
     lifetime: watch::Sender<()>,
     pending_removals: HashMap<PtySessionId, u8>,
+    pty_previews: HashMap<uuid::Uuid, (PtySessionId, tokio::time::Instant)>,
 }
 
 impl Links {
@@ -34,6 +35,7 @@ impl Links {
             epoch: self.next_epoch,
             lifetime: watch::channel(()).0,
             pending_removals: HashMap::new(),
+            pty_previews: HashMap::new(),
         };
         self.active.entry(peer).insert_entry(link).into_mut()
     }
@@ -77,11 +79,56 @@ impl Mesh {
         }
     }
 
+    // A retained terminal can finish replay before the preview request arrives.
+    pub(in crate::gateway) fn grant_pty_preview(
+        &self,
+        peer: &NodeId,
+        epoch: u64,
+        key: uuid::Uuid,
+        id: &PtySessionId,
+        until: tokio::time::Instant,
+    ) {
+        let mut links = self.links.lock().unwrap();
+        if let Some(link) = links.active.get_mut(peer).filter(|l| l.epoch == epoch) {
+            let grants = &mut link.pty_previews;
+            grants.insert(key, (id.clone(), until));
+            if grants.len() > pty::MAX_VIEWS
+                && let Some(oldest) = grants
+                    .iter()
+                    .min_by_key(|(_, (_, end))| *end)
+                    .map(|(k, _)| *k)
+            {
+                grants.remove(&oldest);
+            }
+        }
+    }
+
+    pub(in crate::gateway) fn take_pty_preview(
+        &self,
+        peer: &NodeId,
+        epoch: u64,
+        key: uuid::Uuid,
+        id: &PtySessionId,
+    ) -> bool {
+        let mut links = self.links.lock().unwrap();
+        let Some(link) = links.active.get_mut(peer).filter(|l| l.epoch == epoch) else {
+            return false;
+        };
+        let grants = &mut link.pty_previews;
+        grants.get(&key).is_some_and(|(pty, _)| pty == id)
+            && grants
+                .remove(&key)
+                .is_some_and(|(_, end)| tokio::time::Instant::now() < end)
+    }
+
     pub(in crate::gateway) fn publish_pty_removal(
         &self,
         id: &PtySessionId,
         caller: Option<&NodeId>,
     ) {
+        for link in self.links.lock().unwrap().active.values_mut() {
+            link.pty_previews.retain(|_, (pty, _)| pty != id);
+        }
         // The requesting gateway publishes from the validated RPC reply.
         let Ok(peers) = self.peers.list_peers() else {
             return;
@@ -224,6 +271,7 @@ impl Mesh {
                             state.mesh.publish_approvals(&approvals.borrow_and_update(), &mut previous);
                         }
                         for (peer, link) in &mut state.mesh.links.lock().unwrap().active {
+                            link.pty_previews.retain(|_, (_, end)| tokio::time::Instant::now() < *end);
                             link.pending_removals.retain(|id, remaining| {
                                 state.mesh.send_pty_removal(peer, id);
                                 *remaining -= 1;

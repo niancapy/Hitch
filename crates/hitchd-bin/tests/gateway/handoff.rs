@@ -22,6 +22,10 @@ async fn node_with_tui() -> Server {
 async fn mount(node: &Server, id: &str) {
     let root = node.dir.path().join(id);
     m5::init_git_repo(&root);
+    register_mount(node, id, &root).await;
+}
+
+async fn register_mount(node: &Server, id: &str, root: &std::path::Path) {
     let mut ws = node.connect().await;
     let project = call(
         &mut ws,
@@ -428,4 +432,125 @@ async fn handoff_refused_target_keeps_active_source_and_workspace_lock() {
     )
     .await;
     assert!(stopped.get("error").is_none(), "{stopped}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_busy_chat_target_preserves_active_source() {
+    let host = node_with_tui().await;
+    let mut ws = host.connect().await;
+    let mut turns = Vec::new();
+    mount(&host, "source").await;
+    mount(&host, "target").await;
+    let held = host.dir.path().join("target/held");
+    let child = held.join("child");
+    fs::create_dir_all(&child).unwrap();
+    register_mount(&host, "held", &held).await;
+    register_mount(&host, "child", &child).await;
+    for name in ["source", "held"] {
+        let mut create = host.create_params();
+        create["mount_id"] = json!(name);
+        let chat = call(&mut ws, "thread.create", create).await;
+        let id = &chat["result"]["thread_id"];
+        let turn = call(
+            &mut ws,
+            "thread.prompt",
+            json!({"thread_id":id,"text":"stream then cancel"}),
+        )
+        .await;
+        assert!(turn["result"].is_string(), "{turn}");
+        turns.push(json!({"thread_id":id, "turn_id":turn["result"]}));
+    }
+    let source = &turns[0]["thread_id"];
+    for target in ["held", "target", "child"] {
+        let refused = call(
+            &mut ws,
+            "workspace.handoff",
+            json!({"source":{"kind":"chat","thread_id":source},"target_kind":"chat",
+                "target_node_id":host.node,"target_adapter":{"slot":"codex"},"target_mount_id":target}),
+        )
+        .await;
+        assert_eq!(refused["error"]["code"], 409, "{refused}");
+        assert_eq!(
+            refused["error"]["message"],
+            format!(
+                "Workspace busy by thread {}",
+                turns[1]["thread_id"].as_str().unwrap()
+            )
+        );
+    }
+    let events = host
+        .hub
+        .storage
+        .query_events_after(&ThreadId(source.as_str().unwrap().into()), 0, None)
+        .unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.event_kind == ThreadEventKind::TurnCancelled)
+    );
+    for turn in turns {
+        let cancel = call(&mut ws, "thread.cancel", turn).await;
+        assert_eq!(cancel.get("result"), Some(&Value::Null), "{cancel}");
+    }
+}
+
+#[tokio::test]
+async fn handoff_exited_remote_terminal_allows_one_preview_after_replay() {
+    let owner = node_with_tui().await;
+    mount(&owner, "source").await;
+    let mut local = owner.connect().await;
+    let shell = terminal(&mut local, &owner).await;
+    let target = json!({"target_node_id":owner.node, "pty_id":shell["pty_id"]});
+    let killed = call(&mut local, "pty.kill", target.clone()).await;
+    assert_eq!(killed["result"]["pty_id"], shell["pty_id"], "{killed}");
+
+    let controller = node_with_tui().await;
+    let mut ws = controller.connect().await;
+    mesh::pair(&mut ws, &owner).await;
+    let mut attach = target.clone();
+    attach["last_byte_offset"] = json!(0);
+    let replay = call(&mut local, "pty.attach", attach.clone()).await;
+    assert_eq!(replay["result"]["running"], false, "{replay}");
+    let expected_snapshot = receive(&mut local).await;
+    assert!(expected_snapshot.is_binary());
+    let invalid = call(
+        &mut local,
+        "pty.export_excerpt",
+        json!({"target_node_id":"", "pty_id":shell["pty_id"]}),
+    )
+    .await;
+    assert_eq!(invalid["error"]["code"], 404, "{invalid}");
+    let expected = call(&mut local, "pty.export_excerpt", target.clone()).await;
+    let excerpt = expected["result"]["excerpt"].as_str().unwrap();
+    // macOS may echo the EOF sent during PTY teardown.
+    assert_eq!(
+        excerpt.strip_suffix("\n^D").unwrap_or(excerpt),
+        "PREVIEW_ONLY [REDACTED]\n"
+    );
+    let reply = call(&mut ws, "pty.attach", attach.clone()).await;
+    assert_eq!(reply["result"]["running"], false, "{reply}");
+    let snapshot = receive(&mut ws).await;
+    assert_eq!(snapshot, expected_snapshot);
+    let preview = call(&mut ws, "pty.export_excerpt", target.clone()).await;
+    assert_eq!(preview["result"], expected["result"], "{preview}");
+    let second = call(&mut ws, "pty.export_excerpt", target.clone()).await;
+    assert_eq!(second["error"]["code"], 403, "{second}");
+
+    attach["last_byte_offset"] = reply["result"]["current_byte_offset"].clone();
+    let renewed = call(&mut ws, "pty.attach", attach.clone()).await;
+    assert_eq!(renewed["result"]["running"], false, "{renewed}");
+    // Keep the Mesh link alive across the 45-second receive timeout.
+    for _ in 0..4 {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::resume();
+        let list = call(&mut ws, "pty.list", json!({"target_node_id":owner.node})).await;
+        assert_eq!(list["result"][0]["pty_id"], shell["pty_id"], "{list}");
+    }
+    let expired = call(&mut ws, "pty.export_excerpt", target.clone()).await;
+    assert_eq!(expired["error"]["code"], 403, "{expired}");
+    let renewed = call(&mut ws, "pty.attach", attach).await;
+    assert_eq!(renewed["result"]["running"], false, "{renewed}");
+    let fresh = call(&mut ws, "pty.export_excerpt", target).await;
+    assert_eq!(fresh["result"], expected["result"], "{fresh}");
 }

@@ -100,12 +100,39 @@ pub(super) struct WorkspaceOwner {
     waiters: HashMap<ThreadId, Weak<GatewayState>>,
 }
 
+impl WorkspaceOwner {
+    fn busy(&self) -> JsonRpcError {
+        error(409, &format!("Workspace busy by thread {}", self.thread.0))
+    }
+}
+
+fn roots_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
 type Owners = Arc<Mutex<HashMap<PathBuf, WorkspaceOwner>>>;
 
 #[derive(Default)]
 pub(super) struct ActiveWorkspaces {
     owners: Owners,
     pub(super) standby: super::acp_pool::StandbyPool,
+}
+
+impl ActiveWorkspaces {
+    pub(super) fn check_available(
+        &self,
+        root: &Path,
+        releasing: Option<&ThreadId>,
+    ) -> RpcResult<()> {
+        let owners = self.owners.lock().unwrap();
+        if let Some((_, owner)) = owners
+            .iter()
+            .find(|(path, owner)| Some(&owner.thread) != releasing && roots_overlap(root, path))
+        {
+            return Err(owner.busy());
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct WorkspaceGuard {
@@ -406,7 +433,7 @@ impl GatewayState {
         let mut owners = self.workspaces.owners.lock().unwrap();
         if let Some((_, owner)) = owners
             .iter_mut()
-            .find(|(path, _)| root.starts_with(path) || path.starts_with(&root))
+            .find(|(path, _)| roots_overlap(&root, path))
         {
             // Register under the ownership lock so a concurrent drop cannot miss the waiter.
             if let Some(state) = waiter
@@ -414,10 +441,7 @@ impl GatewayState {
             {
                 owner.waiters.insert(thread_id, state);
             }
-            return Err(error(
-                409,
-                &format!("Workspace busy by thread {}", owner.thread.0),
-            ));
+            return Err(owner.busy());
         }
         owners.insert(
             root.clone(),
