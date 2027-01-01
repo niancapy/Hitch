@@ -165,7 +165,7 @@ impl AcpEndpoint for Agent {
 
 type Turns = mpsc::UnboundedReceiver<Turn>;
 async fn node(dir: Arc<TempDir>) -> (Server, Turns) {
-    let mut state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    let mut state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap().with_bots_disabled_for_test();
     let (tx, rx) = mpsc::unbounded_channel();
     state.spawner = Arc::new(Capture(tx));
     (Server::bind(dir, state).await, rx)
@@ -1526,4 +1526,48 @@ async fn worker_artifact_push_rejects_forged_peer_and_thread_before_storage() {
         403
     );
     assert_eq!(store.list_artifacts(None, None).unwrap(), vec![meta]);
+}
+
+#[tokio::test]
+async fn cli_worker_gate_and_cancel_match_live_dispatch() {
+    use super::cli_workspace::cli;
+    let (server, mut rx) = node(m4::fixture(false)).await;
+    let mut ws = server.connect().await;
+    let (id, parent) = root(&server, &mut rx, &mut ws).await;
+    let (_proxy, mut tools) = Mcp::connect(&parent.tools);
+    let run = tools.tool("worker_spawn", task("permission")).await;
+    let child = turn(&mut rx).await;
+    let live = ask_permission(&child);
+    let card = gate(&mut ws, &id, &Value::Null).await;
+    let id = id.as_str().unwrap();
+    let response = cli(
+        &server,
+        &[
+            "worker",
+            "gate-resolve",
+            "--thread",
+            id,
+            "--dispatch",
+            run["dispatch_id"].as_str().unwrap(),
+            "--run",
+            run["run_id"].as_str().unwrap(),
+            "--gate",
+            card["request_id"].as_str().unwrap(),
+            "--content",
+            card["content_id"].as_str().unwrap(),
+            "--decision",
+            "reject_once",
+        ],
+    )
+    .await;
+    assert_eq!(response["resolved"], true);
+    assert_eq!(
+        live.await.unwrap(),
+        AcpPermissionResolution::RejectOnce { reason: None }
+    );
+    assert_eq!(
+        cli(&server, &["worker", "cancel", "permission", "--thread", id]).await["cancelled"],
+        true
+    );
+    assert!(child.finish.is_closed());
 }

@@ -393,6 +393,15 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
             }
             let out = out.clone();
             let state = state.clone();
+            let receipt = if !notification && value.get("request_id").is_some() {
+                match state.requests.begin(&value) {
+                    Ok(receipt) => Some(receipt),
+                    Err(reply) => {
+                        out.reply(id, reply).await?;
+                        continue;
+                    }
+                }
+            } else { None };
             let call = rpc::parse(value, &state);
             if let Ok(rpc::Call::Unsubscribe(key)) = call {
                 if let Some(task) = subscriptions.remove(&key) {
@@ -446,6 +455,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                     .send(pty::Command::Rpc(
                         (!notification).then_some(id),
                         Box::new(call),
+                        receipt,
                     ))
                     .await
                     .map_err(|_| ())?;
@@ -473,6 +483,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                         Ok(rpc::Call::Unsubscribe(_)) => unreachable!(),
                         Err(e) => Err(e),
                     };
+                    super::requests::finish(receipt, &result);
                     if notification {
                         return Ok(());
                     }

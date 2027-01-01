@@ -88,7 +88,7 @@ async fn node(id: &str, recorder: &Recorder) -> Server {
 }
 
 #[tokio::test]
-async fn default_gateway_preserves_sleeping_bots_without_resuming_their_turns() {
+async fn disabled_gateway_preserves_sleeping_bots_without_resuming_their_turns() {
     let recorder = Recorder::default();
     let first = node("alpha", &recorder).await;
     let mut ws = first.connect().await;
@@ -125,7 +125,7 @@ async fn default_gateway_preserves_sleeping_bots_without_resuming_their_turns() 
         .unwrap();
     drop(ws);
     let dir = first.shutdown().await;
-    let mut state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    let mut state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap().with_bots_disabled_for_test();
     state.spawner = Arc::new(recorder.clone());
     let server = Server::bind(dir, state).await;
     let mut ws = server.connect().await;
@@ -480,4 +480,27 @@ async fn group_chat_reply_depth_receipt_and_membership() {
     let removed = rpc(&mut ws, "group.remove_member", member).await;
     assert_eq!(removed["members"], json!([]));
     assert_eq!(log.0.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn cli_default_bots_and_legacy_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+    let file = home.node_local_toml();
+    let legacy = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace("bots_enabled = true\n", "");
+    std::fs::write(&file, &legacy).unwrap();
+    let server = Server::bind(dir, GatewayState::open(home.clone()).unwrap()).await;
+    let mut ws = server.connect().await;
+    assert_eq!(rpc(&mut ws, "bot.list", json!({})).await, json!([]));
+    drop(ws);
+    let dir = server.shutdown().await;
+    std::fs::write(file, format!("bots_enabled = false\n{legacy}")).unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    assert_eq!(
+        call(&mut server.connect().await, "bot.list", json!({})).await["error"]["code"],
+        -32004
+    );
 }

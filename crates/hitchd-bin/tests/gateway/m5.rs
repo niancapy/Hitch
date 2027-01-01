@@ -2953,7 +2953,42 @@ async fn pty_remove_and_thread_delete_reject_valid_bot_dispatch() {
         .unwrap();
     host.state.verify_incoming_bot_token(&token, None).unwrap();
     let node = NodeId(host.node.clone());
+    let rpc = |method: &str, params: Value| {
+        serde_json::from_value(json!({"method":method,"params":params})).unwrap()
+    };
     for call in [
+        rpc(
+            "node.settings_patch",
+            json!({"target_node_id":node,"expected_revision":1,"patch":{"display_name":"hijacked"}}),
+        ),
+        rpc(
+            "node.builtin_pi_providers_put",
+            json!({"target_node_id":node,"expected_revision":1,"providers":[],"api_keys":{}}),
+        ),
+        rpc(
+            "node.self_upgrade",
+            json!({"target_node_id":node,"source":"missing"}),
+        ),
+        rpc(
+            "pty.spawn",
+            json!({"target_node_id":node,"session_kind":{"kind":"plain_shell"},"initial_cols":80,"initial_rows":24,"create_new_worktree":false}),
+        ),
+        rpc("pty.kill", json!({"target_node_id":node,"pty_id":"target"})),
+        rpc(
+            "pty.export_excerpt",
+            json!({"target_node_id":node,"pty_id":"target"}),
+        ),
+        rpc("hosts.relay_configure", json!({"enabled":false})),
+        rpc("hosts.advertise_link_create", json!({"bind_addr":""})),
+        rpc("hosts.ssh_scan_config", json!({})),
+        rpc(
+            "inbox.resolve_permission",
+            json!({"target_node_id":node,"request_id":"approval","decision":"allow_once"}),
+        ),
+        rpc(
+            "workspace.handoff",
+            json!({"source":{"kind":"chat","thread_id":"target"},"target_kind":"chat"}),
+        ),
         RpcCall::PtyRemove(PtyRemoveParams {
             pty_id: PtySessionId("target".into()),
             target_node_id: Some(node.clone()),
@@ -2971,6 +3006,7 @@ async fn pty_remove_and_thread_delete_reject_valid_bot_dispatch() {
             .await
             .unwrap_err();
         assert_eq!(rejected.code, 403, "{rejected:?}");
+        assert_eq!(rejected.message, "Method not allowed for bot_dispatch");
     }
 }
 

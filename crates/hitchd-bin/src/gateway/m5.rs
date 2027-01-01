@@ -418,20 +418,15 @@ impl GatewayState {
                     return state.receive_bot_dm(&route.origin_node_id, &token.bot_id,
                         serde_json::from_value(dm.clone()).map_err(|_| invalid())?);
                 }
+                let forbidden = || error(403, "Method not allowed for bot_dispatch");
                 let call: RpcCall =
-                    serde_json::from_value(req["call"].clone()).map_err(|_| invalid())?;
-                if matches!(call, RpcCall::OrchestratorTasksList(_) | RpcCall::OrchestratorHoldSet(_) | RpcCall::OrchestratorGateResolve(_) | RpcCall::OrchestratorTaskCancel(_) | RpcCall::MeshHandoff(_) | RpcCall::WorkspaceHandoff(_) | RpcCall::PtyExportExcerpt(_)) {
-                    return Err(error(403, "Manual interaction required"));
+                    serde_json::from_value(req["call"].clone()).map_err(|_| forbidden())?;
+                state.local(&route.target_node_id)?;
+                match call {
+                    RpcCall::ThreadPrompt(p) => state.incoming_bot_prompt(&route, p).await,
+                    RpcCall::NodeAgentsProbe(_) | RpcCall::BotMindHistory(_) => state.dispatch(call).await,
+                    _ => Err(forbidden()),
                 }
-                if matches!(call, RpcCall::PtyRemove(_) | RpcCall::ThreadDelete(_)) {
-                    return Err(error(403, "Session deletion requires a human controller"));
-                }
-                if let RpcCall::ThreadPrompt(p) = call {
-                    return state.incoming_bot_prompt(&route, p).await;
-                }
-                state
-                    .incoming(route, &JsonRpcId::String(request_id.clone()), call)
-                    .await
             }
             .await;
             let reply = match outcome {

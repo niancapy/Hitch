@@ -1080,7 +1080,12 @@ async fn worker_mesh_panel_recovers_permission_on_reconnect_and_frame_lag() {
     executor
         .db(|tx| Ok(tx.execute("UPDATE worker_dispatches SET state='running'", [])?))
         .unwrap();
-    let (ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    let (ws, _) = connect_async({
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+        request.headers_mut().insert("Origin",format!("http://{addr}").parse().unwrap());
+        request
+    }).await.unwrap();
     let (mut send, mut ws) = ws.split();
     let list=Message::text(json!({"jsonrpc":"2.0","id":"list","method":"orchestrator.tasks_list","params":{"parent_thread_id":parent.thread_id}}).to_string());
     let mut read = async |key: &str, expected: &str| {

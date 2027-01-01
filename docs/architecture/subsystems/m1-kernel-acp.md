@@ -21,6 +21,8 @@ applies_to:
 
 ## 进程、注册表与会话
 
+托管进程在应用槽位环境后统一移除 `HITCH_CLI_TOKEN`。Stdio ACP、Pi RPC、引擎探测和模型目录进程还会清掉独立 MCP 票据并设置 `HITCH_AGENT_CONTEXT=1`。持有 Agent 标记或会话令牌的进程只能读命令指南、查看版本与帮助，或以专用工具令牌运行 `tool-proxy`。主人命令在打开运行文件、数据库和读取正文前拒绝这些会话。
+
 - [ManagedChild](../../../crates/hitchd-acp/src/process_cage/mod.rs) 托管探针和引擎。Unix 为独立进程组启动[监护进程](../../../crates/hitchd-acp/src/process_cage/unix.rs)。Linux、BSD 等用 `pipe2(O_CLOEXEC)` 创建控制管道。macOS 等用进程级读写锁隔离管道创建及 `FD_CLOEXEC` 设置（写锁）与派生引擎（读锁）。若父进程被 `SIGKILL` 等异常终止，监护进程从控制管道读到 EOF，向进程组发送 `SIGTERM`，宽限期后再发 `SIGKILL`。Windows 默认隐藏窗口，挂起创建、绑定 JobObject 后再恢复主线程。
 - [NodeAgentRegistry](../../../crates/hitchd-acp/src/registry.rs) 在目标节点核对版本，同目录临时文件同步并原子替换成功后才发布新配置。新会话通过 `acquire_session` 检查开关，已有租约保留原启动配置。
 - [spawn_endpoint](../../../crates/hitchd-acp/src/lib.rs) 返回 `Box<dyn AcpEndpoint>`。Codex、Antigravity、Claude、OMP、CustomAcp 使用 [stdio ACP](../../../crates/hitchd-acp/src/stdio_acp.rs) 的 JSON-RPC。审批按 `kind` 精确匹配 `allow_once`、`allow_always` 或 `reject_once`，返回 `selected` 和对应的 `optionId`。缺少匹配项时终止会话并报错，只有取消整轮才返回 `cancelled`。
@@ -73,3 +75,9 @@ Pi 在 `get_state` 后按模型、思考级别的顺序应用，报告了 `think
 `hitchd probe` 按 `--home`、`HITCH_HOME`、`~/.hitch` 的顺序选择目录，只读加载 `node.local.toml`。首次探测若缺少配置，仅在内存中使用默认值，不写入 `~/.hitch/node.local.toml` 或指定目录下的配置文件。
 
 五个标准槽位和已配置的自定义槽位并发探测，禁用项仅报告静态状态。[探针](../../../crates/hitchd-acp/src/probe.rs)在执行版本检查和认证命令前、处理命令结果时复核注册表开关。若槽位在探测期间被禁用，探针丢弃命令结果，停止后续命令并返回禁用状态。
+
+[工作台命令](../../../crates/hitchd-bin/src/cli/mod.rs) 复用同一二进制，入口名为 `hitch` 或 `hitch.exe` 时使用 `hitch` 帮助。开发时可直接运行 `hitchd hosts list --online` 或 `hitchd send --node local --wait --file -`。全局参数可在命令前后传入。超时支持 `30s` 等带单位值，裸整数在两种 send 命令中按秒，其余按毫秒。长等待每 15 秒向 stderr 输出一次心跳，超时返回 124，不自动取消在途任务。
+
+`agent-context --json` 的 Schema v1 和 `skills get [topic]` 共享[命令表](../../../crates/hitchd-bin/src/cli/guide.rs)。成功直接输出结果，`--full` 保留详细字段，`thread watch` 按行输出事件。JSON 错误包含 `ok: false` 和 `error.{code,message,nextSteps}`。通用错误退出 1，用法错误退出 2。只读发现不会初始化节点。诊断仅报告目录配置状态，不回显凭证和引擎诊断原文。
+
+`hosts list` 以节点 ID 合并已绑定 SSH 目标，区分在线、离线缓存和未配对目标。跨机发送要求目标在线且可以唯一确定可写挂载，支持 ID、标签和路径。创建 Direct 后按需切模，再提交正文。等待时按线程订阅回放与增量，只消费匹配的 Turn。Worker 审批必须匹配当前派发、运行、请求与内容 ID。见[发现与隔离测试](../../../crates/hitchd-bin/tests/cli_foundation.rs)和[跨设备回归](../../../crates/hitchd-bin/tests/gateway/cli_workspace.rs)。

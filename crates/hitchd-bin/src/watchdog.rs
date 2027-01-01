@@ -473,11 +473,8 @@ impl HttpHealthProbe {
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
-}
 
-#[async_trait]
-impl HealthProbe for HttpHealthProbe {
-    async fn check(&self) -> Result<HealthStatus, String> {
+    pub async fn inspect(&self) -> Result<serde_json::Value, String> {
         if !self.addr.ip().is_loopback() || self.addr.port() == 0 {
             return Err(format!("non-loopback health probe address: {}", self.addr));
         }
@@ -551,14 +548,20 @@ impl HealthProbe for HttpHealthProbe {
             ));
         }
 
-        Ok(HealthStatus {
-            status: status.to_owned(),
-            service: service.to_owned(),
-            protocol: protocol.to_owned(),
-            node_id: node_id.to_owned(),
-            daemon_version: daemon_version.to_owned(),
-            display_name: payload["display_name"].as_str().map(str::to_owned),
-        })
+        Ok(
+            serde_json::json!({"status":status, "service":service, "protocol":protocol,
+            "node_id":node_id, "daemon_version":daemon_version,
+            "display_name":payload["display_name"].as_str(),
+            "bots_enabled":payload["bots_enabled"].as_bool(), "pid":payload["pid"].as_u64(),
+            "started_at_ms":payload["started_at_ms"].as_i64()}),
+        )
+    }
+}
+
+#[async_trait]
+impl HealthProbe for HttpHealthProbe {
+    async fn check(&self) -> Result<HealthStatus, String> {
+        serde_json::from_value(self.inspect().await?).map_err(|e| e.to_string())
     }
 }
 

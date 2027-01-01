@@ -6,7 +6,7 @@
 //! Review batches resolve line comments against the current HEAD diff under that lock and
 //! enter the normal prompt flow. Plain directories support prompts without checkpoints.
 //! The client listener binds only to loopback. WebSockets require a loopback Host on
-//! the listening port and, when present, a matching web Origin or a Tauri desktop Origin.
+//! the listening port and either a trusted web/desktop Origin or an owner credential.
 //! An explicit thread.create workspace_path must resolve to an existing directory.
 //! Rollback publishes a durable rolled_back event carrying the checkpoint cursor and tree.
 //!
@@ -34,6 +34,7 @@
 //! Standalone terminal diffs require a live session or an exit within the configured retention.
 pub mod acp_pool;
 mod bot_factory;
+mod discovery;
 mod groups;
 mod handoff;
 mod outbound;
@@ -47,6 +48,7 @@ mod mesh;
 mod orchestration;
 mod pty;
 mod replay;
+mod requests;
 mod rpc;
 mod runtime;
 mod settings;
@@ -55,6 +57,7 @@ pub(crate) mod takeover_flow;
 mod tool_router;
 mod workspace;
 
+pub use discovery::Runtime;
 pub use events::ThreadEventHub;
 pub use lody::{
     CONTINUATION_RECOVERY_WINDOW_MS, CapabilityProbeProvider, DefaultCapabilityProbeProvider,
@@ -116,6 +119,7 @@ pub struct GatewayState {
     sessions: Mutex<HashMap<ThreadId, Arc<runtime::Session>>>,
     workspaces: runtime::ActiveWorkspaces,
     mesh: mesh::Mesh,
+    requests: requests::Requests,
     bots_enabled: bool,
     bots: hitchd_orchestrator::bot_host::BotHostManager,
     tool_mind: Arc<hitchd_orchestrator::bot_mind::BotMindStore>,
@@ -147,6 +151,12 @@ impl GatewayState {
         self
     }
 
+    #[doc(hidden)]
+    pub fn with_bots_disabled_for_test(mut self) -> Self {
+        self.bots_enabled = false;
+        self
+    }
+
     pub fn open(home: HitchHomePaths) -> Result<Self, Box<dyn std::error::Error>> {
         let redactor = SecretRedactor::default();
         let storage = Storage::open(home.state_sqlite().parent().unwrap(), redactor.clone())?;
@@ -174,7 +184,8 @@ impl GatewayState {
         let state = Self {
             ssh_bridge: Arc::new(ManagedChild::spawn),
             mesh: mesh::Mesh::open(&home, &hub, redactor.clone())?,
-            bots_enabled: false,
+            requests: Default::default(),
+            bots_enabled: registry.config().bots_enabled(),
             bots,
             tool_mind,
             takeovers,
@@ -210,6 +221,7 @@ impl GatewayState {
 }
 
 pub struct GatewayServer {
+    _runtime: discovery::Published,
     listener: TcpListener,
     router: Router,
     mesh: Option<(TcpListener, Router)>,
@@ -233,7 +245,7 @@ impl GatewayServer {
         ) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "unauthenticated hitchd requires a loopback address (127.0.0.1 or ::1)",
+                "hitchd requires a loopback address (127.0.0.1 or ::1)",
             ));
         }
         let listener = TcpListener::bind(addr).await?;
@@ -258,6 +270,7 @@ impl GatewayServer {
         let peers = Router::new()
             .route("/mesh", get(mesh::upgrade))
             .with_state(state.clone());
+        let runtime = Arc::new(Runtime::publish(&state, listener.local_addr()?)?);
         let router = Router::new()
             .route("/health", get(health))
             .route(
@@ -268,14 +281,13 @@ impl GatewayServer {
                 "/local/trust/{ticket}",
                 axum::routing::post(mesh::trust_ticket),
             )
-            .route(
-                "/ws",
-                get(upgrade).layer(Extension(listener.local_addr()?.port())),
-            )
+            .route("/ws", get(upgrade))
+            .layer(Extension(runtime.clone()))
             .fallback(get(static_file))
             .with_state(state.clone())
             .merge(peers.clone());
         Ok(Self {
+            _runtime: discovery::Published(state.home.clone(), runtime),
             listener,
             router,
             mesh: peer_listener.map(|l| (l, peers)),
@@ -314,20 +326,25 @@ impl GatewayServer {
     }
 }
 
-async fn health(State(state): State<Arc<GatewayState>>) -> Json<Value> {
+async fn health(
+    State(state): State<Arc<GatewayState>>,
+    Extension(runtime): Extension<Arc<Runtime>>,
+) -> Json<Value> {
     let config = state.registry.config();
     Json(
         json!({"status":"ok","service":"hitchd","protocol":"hitch-rpc-v2",
+            "pid":runtime.pid,"started_at_ms":runtime.started_at_ms,"bots_enabled":state.bots_enabled,
             "node_id":config.node_id,"display_name":config.display_name,"daemon_version":state.daemon_version()}),
     )
 }
 
 async fn upgrade(
     State(state): State<Arc<GatewayState>>,
-    Extension(port): Extension<u16>,
+    Extension(runtime): Extension<Arc<Runtime>>,
     headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
+    let port = runtime.listen_addr.port();
     let mut hosts = headers.get_all(header::HOST).iter();
     let Some(host) = hosts.next().and_then(|h| h.to_str().ok()) else {
         return StatusCode::FORBIDDEN.into_response();
@@ -350,6 +367,12 @@ async fn upgrade(
         {
             return StatusCode::FORBIDDEN.into_response();
         }
+    }
+    let mut auth = headers.get_all(header::AUTHORIZATION).iter();
+    match auth.next() {
+        Some(value) if auth.next().is_none() && runtime.accepts(value.as_bytes()) => {}
+        None if headers.contains_key(header::ORIGIN) => {}
+        _ => return StatusCode::UNAUTHORIZED.into_response(),
     }
     let ws = match ws {
         Ok(ws) => ws,

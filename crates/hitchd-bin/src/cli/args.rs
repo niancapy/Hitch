@@ -1,0 +1,217 @@
+use super::*;
+use std::collections::BTreeMap;
+
+pub struct Args {
+    pub path: &'static str,
+    pub words: Vec<String>,
+    options: BTreeMap<String, String>,
+}
+
+impl Args {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.options.get(key).map(String::as_str)
+    }
+    pub fn has(&self, key: &str) -> bool {
+        self.options.contains_key(key)
+    }
+    pub fn need(&self, key: &str) -> Result<&str> {
+        self.get(key)
+            .ok_or_else(|| usage(format!("Missing --{key}")))
+    }
+    pub fn number<T: std::str::FromStr + Default + PartialEq>(
+        &self,
+        key: &str,
+        default: T,
+    ) -> Result<T> {
+        match self.get(key) {
+            None => Ok(default),
+            Some(s) => s
+                .parse()
+                .ok()
+                .filter(|n| *n != T::default())
+                .ok_or_else(|| usage(format!("Invalid --{key}"))),
+        }
+    }
+
+    pub fn parse(raw: Vec<String>) -> Result<Self> {
+        let mut words = vec![];
+        let mut options = BTreeMap::new();
+        let mut args = raw.into_iter();
+        while let Some(arg) = args.next() {
+            if arg == "--" {
+                words.extend(args);
+                break;
+            }
+            let Some(key) = arg.strip_prefix("--") else {
+                words.push(arg);
+                continue;
+            };
+            let value = match key {
+                "json" | "full" | "wait" | "force" | "online" | "to-chat" | "to-tui" => {
+                    String::new()
+                }
+                _ => args
+                    .next()
+                    .filter(|s| !s.starts_with("--") && !s.is_empty())
+                    .ok_or_else(|| usage(format!("Missing value for --{key}")))?,
+            };
+            if options.insert(key.to_owned(), value).is_some() {
+                return Err(usage(format!("Duplicate --{key}")));
+            }
+        }
+        let &(path, params, _) = guide::COMMANDS
+            .iter()
+            .find(|(path, _, _)| {
+                let mut it = words.iter();
+                path.split_whitespace()
+                    .all(|w| it.next().is_some_and(|s| s == w))
+            })
+            .ok_or_else(|| usage("Unknown command"))?;
+        words.drain(..path.split_whitespace().count());
+        for key in options.keys() {
+            if !guide::options(guide::GLOBALS)
+                .chain(guide::options(params))
+                .any(|s| s == key)
+            {
+                return Err(usage(format!("Unexpected --{key} for {path}")));
+            }
+        }
+        let a = Self {
+            path,
+            words,
+            options,
+        };
+        if let Some(id) = a.get("request-id") {
+            uuid::Uuid::parse_str(id).map_err(|_| usage("Expected UUID for --request-id"))?;
+        }
+        let file = a.has("file") || a.has("brief-file");
+        let n = a.words.len();
+        let valid = match path {
+            "send" => n + usize::from(file) == 1,
+            "thread send" | "thread steer" => n + usize::from(file) == 2,
+            "thread show" | "thread watch" | "thread cancel" | "thread delete" | "hosts show"
+            | "hosts ping" | "pty kill" | "pty remove" | "worker cancel" => n == 1,
+            "worker hold" => n == 1 && matches!(a.words[0].as_str(), "on" | "off"),
+            "handoff" => {
+                a.has("from-thread") != a.has("from-pty")
+                    && a.has("to-chat") != a.has("to-tui")
+                    && (!a.has("from-node") || a.has("from-pty"))
+                    && n + usize::from(a.has("file")) + usize::from(a.has("brief-file")) <= 1
+            }
+            "worker gate-resolve" => match a.need("decision")? {
+                "reply" => n + usize::from(file) == 1,
+                "allow_once" | "reject_once" => n == 0 && !file,
+                _ => false,
+            },
+            "skills get" => n <= 1,
+            _ => n == 0,
+        };
+        if !valid || a.words.iter().any(|s| s.trim().is_empty()) {
+            return Err(usage(format!("Expected {path} {params}")));
+        }
+        if path.starts_with("worker ") || path == "workspace diff" {
+            a.need("thread")?;
+        }
+        if path == "worker gate-resolve" {
+            for k in ["dispatch", "run", "gate", "content"] {
+                a.need(k)?;
+            }
+        }
+        if matches!(
+            path,
+            "send" | "handoff" | "pty spawn" | "pty kill" | "pty remove"
+        ) {
+            a.need("node")?;
+        }
+        if path == "handoff" {
+            a.need("adapter")?;
+        }
+        if path == "pty spawn"
+            && (a.has("adapter") && a.has("shell")
+                || !a.has("adapter") && (a.has("model") || a.has("effort")))
+        {
+            return Err(usage("Choose a shell or an adapter"));
+        }
+        if a.has("limit") {
+            a.number("limit", 1usize)?;
+        }
+        if a.has("adapter") {
+            a.adapter()?;
+        }
+        Ok(a)
+    }
+
+    pub fn adapter(&self) -> Result<Value> {
+        let name = self.need("adapter")?;
+        let value = if let Some(id) = name.strip_prefix("custom_acp:").filter(|id| !id.is_empty()) {
+            json!({"slot":"custom_acp","slot_id":id})
+        } else {
+            json!({"slot":name.replace('-',"_")})
+        };
+        serde_json::from_value::<hitchd_protocol::AdapterKind>(value.clone())
+            .map_err(|_| usage("Unknown adapter"))?;
+        Ok(value)
+    }
+
+    pub fn timeout(&self) -> Result<Duration> {
+        let Some(s) = self.get("timeout") else {
+            return Ok(if self.path == "thread watch" || self.has("wait") {
+                Duration::from_secs(3600)
+            } else {
+                Duration::from_secs(30)
+            });
+        };
+        let d = if let Ok(n) = s.parse::<u64>() {
+            if matches!(self.path, "send" | "thread send") {
+                Duration::from_secs(n)
+            } else {
+                Duration::from_millis(n)
+            }
+        } else {
+            humantime::parse_duration(s).map_err(|_| usage("Invalid timeout"))?
+        };
+        if d.is_zero() || std::time::Instant::now().checked_add(d).is_none() {
+            return Err(usage("Invalid timeout"));
+        }
+        Ok(d)
+    }
+
+    pub async fn text(&self) -> Result<String> {
+        use std::io::Read;
+        let path = self.get("file").or_else(|| self.get("brief-file"));
+        let Some(path) = path else {
+            return self
+                .words
+                .last()
+                .cloned()
+                .ok_or_else(|| usage("Missing text"));
+        };
+        let input = || Error::new("INPUT", "Cannot read UTF-8 input");
+        let path = path.to_owned();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // A blocked stdin read in Tokio's blocking pool would delay process exit on timeout.
+        std::thread::Builder::new()
+            .spawn(move || {
+                let read = || {
+                    let source: Box<dyn Read> = if path == "-" {
+                        Box::new(std::io::stdin())
+                    } else {
+                        Box::new(std::fs::File::open(path).map_err(|_| input())?)
+                    };
+                    let mut body = String::new();
+                    const MAX: u64 = 4 * 1024 * 1024;
+                    source
+                        .take(MAX + 1)
+                        .read_to_string(&mut body)
+                        .map_err(|_| input())?;
+                    if body.len() as u64 > MAX || body.trim().is_empty() {
+                        return Err(usage("Empty or oversized input"));
+                    }
+                    Ok(body)
+                };
+                let _ = tx.send(read());
+            })
+            .map_err(|_| input())?;
+        rx.await.map_err(|_| input())?
+    }
+}

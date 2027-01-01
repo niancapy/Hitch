@@ -15,12 +15,11 @@ mod bootstrap {
         Ok(())
     }
 }
+mod cli;
 mod self_test;
 mod up;
 
-use hitchd_acp::{
-    config::HitchHomePaths, probe::DefaultProbeRunner, registry::NodeAgentRegistry,
-};
+use hitchd_acp::{config::HitchHomePaths, probe::DefaultProbeRunner, registry::NodeAgentRegistry};
 use hitchd_bin::gateway::{GatewayServer, GatewayState};
 use std::{env, error::Error, process::ExitCode};
 
@@ -44,27 +43,82 @@ Internal / Plumbing commands
        hitchd [mesh] stdio-bridge [--home <dir>]
        hitchd promote --self-test [--watch] [--observation-ms <ms>] [--health-url <url>] [--expected-version <ver>] [--home <dir>]";
 
+fn main() -> ExitCode {
+    if matches!(
+        env::args_os().nth(1).as_deref().and_then(|v| v.to_str()),
+        Some("daemon" | "up")
+    ) {
+        // SAFETY: single-threaded entry, before Tokio or any child (including PTY) starts.
+        unsafe {
+            env::remove_var("HITCH_CLI_TOKEN");
+            env::remove_var("HITCH_WORKER_MCP_TICKET");
+        }
+    }
+    start()
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn start() -> ExitCode {
     match run().await {
         Ok(code) => code,
         Err(error) => {
+            if env::args_os().any(|s| s == "--json") {
+                return cli::Error::new("RPC_ERROR", error.to_string()).report(cli::bin(), true);
+            }
             eprintln!("hitchd: {error}");
             ExitCode::FAILURE
         }
     }
 }
 
+fn restricted() -> bool {
+    [
+        "HITCH_AGENT_CONTEXT",
+        "HITCH_TOOL_BROKER_TOKEN",
+        "HITCH_BROKER_TOKEN",
+        "HITCH_WORKER_TOKEN",
+        "HITCH_BOARD_TOKEN",
+        "HITCH_BOT_TOKEN",
+        "HITCH_SESSION_TOKEN",
+    ]
+    .iter()
+    .any(|key| env::var_os(key).is_some())
+}
+
 async fn run() -> Result<ExitCode, Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
-    match args.next().as_ref().and_then(|arg| arg.to_str()) {
-        Some("relay") => run_relay(args).await?,
-        Some("--version" | "-V") if args.next().is_none() => {
-            println!("hitchd {}", env!("CARGO_PKG_VERSION"));
+    let name = args.next();
+    let name = name.as_ref().and_then(|arg| arg.to_str());
+    let bin = cli::bin();
+    match name {
+        Some("--version" | "-V") if args.len() == 0 => {
+            println!("{bin} {}", env!("CARGO_PKG_VERSION"));
+            return Ok(ExitCode::SUCCESS);
         }
         Some("--help" | "-h") => {
-            println!("{USAGE}\nDefault port: {}", hitchd_protocol::DEFAULT_PORT)
+            if bin == "hitchd" {
+                println!("{USAGE}\nDefault port: {}", hitchd_protocol::DEFAULT_PORT);
+            }
+            cli::help(bin);
+            return Ok(ExitCode::SUCCESS);
         }
+        None if bin == "hitch" => {
+            cli::help(bin);
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some(command)
+            if (cli::handles(command) && command != "--self-test")
+                || bin == "hitch" && command != "tool-proxy" =>
+        {
+            return Ok(cli::run(bin).await);
+        }
+        _ => {}
+    }
+    if restricted() && name != Some("tool-proxy") {
+        return Ok(cli::Error::auth().report(bin, args.any(|v| v == "--json")));
+    }
+    match name {
+        Some("relay") => run_relay(args).await?,
         Some("self-test" | "--self-test") if args.next().is_none() => self_test::run()?,
         Some("tool-proxy") => {
             use hitchd_acp::tool_broker::HITCH_TOOL_BROKER_TOKEN;
@@ -95,58 +149,59 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
         }
         Some("worker-mcp") => {
             use hitchd_orchestrator::{CallerScope, serve_stdio};
-            use hitchd_protocol::{BotId, NodeId, ProjectId, ThreadId};
+            let home = HitchHomePaths::from_env()?;
             let mut scope = CallerScope::default();
-            let mut depth = None;
-            let mut bot_id: Option<BotId> = None;
-            while let Some(arg) = args.next() {
-                let Some(value) = args
-                    .next()
-                    .and_then(|s| s.into_string().ok())
-                    .filter(|s| !s.trim().is_empty() && !s.starts_with("--"))
-                else {
-                    return Ok(usage());
-                };
-                match arg.to_str() {
-                    Some("--depth") if depth.is_none() => depth = Some(value.parse()?),
-                    Some("--parent-thread") if scope.parent_thread_id.is_none() => {
-                        scope.parent_thread_id = Some(ThreadId(value))
-                    }
-                    Some("--bot-id") if bot_id.is_none() => bot_id = Some(BotId(value)),
-                    Some("--project-id") if scope.project_id.is_none() => {
-                        scope.project_id = Some(ProjectId(value))
-                    }
-                    Some("--visible-nodes") if scope.visible_nodes.is_none() => {
-                        if value.split(',').any(|s| s.trim().is_empty()) {
-                            return Ok(usage());
+            if args.len() == 0 {
+                // Standalone owner launch consumes a one-shot local ticket, like SSH bootstrap.
+                let ticket = env::var("HITCH_WORKER_MCP_TICKET")
+                    .ok()
+                    .and_then(|s| uuid::Uuid::parse_str(&s).ok())
+                    .ok_or("missing worker-mcp ticket")?;
+                std::fs::remove_file(
+                    home.state_sqlite()
+                        .with_file_name(format!("worker-mcp-{ticket}")),
+                )
+                .map_err(|_| "invalid worker-mcp ticket")?;
+            } else {
+                // Legacy catalog mode cannot attach to a parent or gain spawn rights.
+                let mut depth = false;
+                let mut parent = false;
+                while let Some(arg) = args.next() {
+                    let Some(value) = args
+                        .next()
+                        .filter(|s| !s.is_empty() && !s.to_string_lossy().starts_with("--"))
+                    else {
+                        return Ok(usage());
+                    };
+                    match arg.to_str() {
+                        Some("--depth") if !depth && value == "1" => depth = true,
+                        Some("--parent-thread") if !parent => parent = true,
+                        Some("--visible-nodes") if scope.visible_nodes.is_none() => {
+                            scope.visible_nodes = Some(
+                                value
+                                    .to_str()
+                                    .ok_or("invalid visibility")?
+                                    .split(',')
+                                    .map(|s| hitchd_protocol::NodeId(s.trim().into()))
+                                    .collect(),
+                            );
                         }
-                        scope.visible_nodes =
-                            Some(value.split(',').map(|s| NodeId(s.trim().into())).collect());
+                        _ => return Err("worker-mcp identity overrides forbidden".into()),
                     }
-                    _ => return Ok(usage()),
                 }
-            }
-            scope.depth = depth.unwrap_or(0);
-            let state = std::sync::Arc::new(GatewayState::open(HitchHomePaths::from_env()?)?);
-            if let Some(ref bid) = bot_id {
-                let bot = state
-                    .bots()
-                    .get_bot(bid)?
-                    .ok_or_else(|| format!("unknown bot_id: {}", bid.0))?;
-                scope.bot_id = Some(bot.bot_id.clone());
-                if scope.parent_thread_id.is_none() {
-                    scope.parent_thread_id = bot.home_thread_id.clone();
+                if !depth {
+                    return Err("missing worker-mcp credential".into());
                 }
-                scope.visible_nodes = match scope.visible_nodes {
-                    Some(explicit) => Some(
-                        explicit
-                            .into_iter()
-                            .filter(|n| bot.visible_nodes.contains(n))
-                            .collect(),
-                    ),
-                    None => Some(bot.visible_nodes),
-                };
+                scope.depth = 1;
+                let node = hitchd_protocol::NodeId(
+                    hitchd_acp::config::NodeLocalConfig::load_readonly_or_default(&home)?.node_id,
+                );
+                scope
+                    .visible_nodes
+                    .get_or_insert_with(|| vec![node.clone()])
+                    .retain(|n| n == &node);
             }
+            let state = std::sync::Arc::new(GatewayState::open(home)?);
             serve_stdio(
                 tokio::io::stdin(),
                 tokio::io::stdout(),
@@ -155,7 +210,7 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
             )
             .await?;
         }
-        Some(command @ ("up" | "status" | "pair")) => return up::run(command, args).await,
+        Some(command @ ("up" | "pair")) => return up::run(command, args).await,
         Some("daemon") => {
             let mut home = None;
             let mut listen = None;
@@ -188,12 +243,17 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
                 Some(addr) => addr,
                 None => state.registry.config().listen_addr.parse()?,
             };
+            up::install_interrupt_handler()?;
             let server = GatewayServer::bind_with_mesh(addr, mesh_listen, state).await?;
             let pid_path = home.state_sqlite().with_file_name("daemon.pid");
             let _ = std::fs::write(pid_path, format!("{}\n", std::process::id()));
             println!("hitchd listening on {}", server.local_addr()?);
             server.state().warm_capabilities();
-            server.serve().await?;
+            tokio::select! {
+                result = server.serve() => result?,
+                () = up::interrupted() => {}
+            }
+            let _ = std::fs::remove_file(home.state_sqlite().with_file_name("daemon.pid"));
         }
         Some("probe") => {
             let mut home = None;
@@ -438,6 +498,9 @@ async fn tool_proxy(addr: std::net::SocketAddrV4, token: &str) -> std::io::Resul
 }
 
 fn usage() -> ExitCode {
+    if env::args_os().any(|s| s == "--json") {
+        return cli::Error::new("USAGE", "Invalid command or arguments").report(cli::bin(), true);
+    }
     eprintln!("{USAGE}");
     ExitCode::from(2)
 }

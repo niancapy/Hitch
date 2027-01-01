@@ -242,6 +242,7 @@ impl PiRpcTransport {
         };
         let broker = PermissionBroker::start_session(decider, mode, root.clone()).await?;
         spec.env_remove.extend_from_slice(&registry.env_remove);
+        spec = spec.agent();
         let mut child = ManagedChild::spawn(
             spec.env("HITCH_WORKSPACE_ROOT", root)
                 .env("HITCH_PERM_MODE", mode_env)

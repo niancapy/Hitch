@@ -1,5 +1,4 @@
 use crate::{bootstrap, usage};
-use futures::{SinkExt, StreamExt};
 use hitchd_acp::{
     config::{HitchHomePaths, NodeLocalConfig},
     probe::DefaultProbeRunner,
@@ -10,7 +9,6 @@ use hitchd_bin::{
     watchdog::{HealthProbe, HttpHealthProbe},
 };
 use hitchd_protocol::{AgentAuthState, NodeAgentProbeStatus};
-use serde_json::{Value, json};
 use std::{
     env,
     error::Error,
@@ -23,7 +21,6 @@ use std::{
     time::Duration,
 };
 use tokio::time::{sleep, timeout};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -34,7 +31,6 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
     let mut pair = false;
     let mut background = false;
     let mut dry_run = false;
-    let mut json = false;
     while let Some(arg) = args.next() {
         let mut value = || {
             args.next()
@@ -51,7 +47,6 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
                         .parse::<SocketAddr>()?,
                 );
             }
-            ("status", Some("--json")) if !json => json = true,
             ("up", Some("--pair")) if !pair => pair = true,
             ("up", Some("--no-open")) if !no_open => no_open = true,
             ("up", Some("--background")) if !background => background = true,
@@ -85,7 +80,7 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
     let health = probe.check().await;
     if command == "pair" {
         health.map_err(|_| format!("No matching daemon at {addr}. Run hitchd up --pair"))?;
-        print_pair(addr, &config.node_id).await?;
+        print_pair(&home, addr, &config.node_id).await?;
         return Ok(ExitCode::SUCCESS);
     }
     let probes = match initial {
@@ -93,25 +88,6 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
         None => registry.probe_all_agents(&DefaultProbeRunner, None).await,
     };
     let online = health.is_ok();
-    if command == "status" {
-        let engines: Vec<_> = probes.iter().filter(|p| p.enabled).collect();
-        if json {
-            println!(
-                "{}",
-                json!({"online":online,"listen":addr,"display_name":config.display_name,"engines":engines})
-            );
-        } else {
-            let state = if online { "online" } else { "offline" };
-            let details = engines
-                .iter()
-                .map(|p| engine(p))
-                .collect::<Vec<_>>()
-                .join(" | ");
-            println!("{} {state} at {addr}  {details}", config.display_name);
-        }
-        return Ok(ExitCode::SUCCESS);
-    }
-
     if !online && TcpListener::bind(addr).is_err() {
         let free = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
         return Err(format!(
@@ -155,7 +131,7 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
             home.node_local_toml().parent().unwrap().display()
         );
         if pair && !dry_run {
-            print_pair(addr, &config.node_id).await?;
+            print_pair(&home, addr, &config.node_id).await?;
         }
         if !dry_run && !no_open && io::stdout().is_terminal() {
             // The printed URL is also usable when no desktop opener is installed.
@@ -169,9 +145,7 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
             result = server.serve() => result.map_err(Into::into),
             result = async {
                 present.await?;
-                while !INTERRUPTED.load(Ordering::Relaxed) {
-                    sleep(Duration::from_millis(100)).await;
-                }
+                interrupted().await;
                 Ok(())
             } => result,
         };
@@ -183,7 +157,7 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
     Ok(ExitCode::SUCCESS)
 }
 
-fn engine(probe: &NodeAgentProbeStatus) -> String {
+pub(super) fn engine(probe: &NodeAgentProbeStatus) -> String {
     let note = probe.detail_note.as_deref().unwrap_or("");
     let name = &probe.adapter;
     if !probe.binary_found {
@@ -201,26 +175,13 @@ fn engine(probe: &NodeAgentProbeStatus) -> String {
         .into()
 }
 
-async fn print_pair(addr: SocketAddr, node_id: &str) -> Result<()> {
+async fn print_pair(home: &HitchHomePaths, addr: SocketAddr, node_id: &str) -> Result<()> {
     // create_access_link registers the nonce on the live daemon's in-memory identity.
-    let link = timeout(Duration::from_secs(5), async {
-        let (mut socket, _) = connect_async(format!("ws://{addr}/ws")).await?;
-        let request = json!({"jsonrpc":"2.0","id":1,"method":"hosts.advertise_link_create","params":{"bind_addr":""}});
-        socket.send(Message::text(request.to_string())).await?;
-        while let Some(frame) = socket.next().await {
-            let frame = frame?;
-            if !frame.is_text() {
-                continue;
-            }
-            let response: Value = serde_json::from_str(frame.to_text()?)?;
-            if response["id"] == 1 {
-                let link = response["result"]["access_link"].as_str().ok_or("daemon could not issue a pairing link")?;
-                return Ok::<_, Box<dyn Error>>(link.to_owned());
-            }
-        }
-        Err("daemon closed the pairing connection".into())
-    }).await??;
-    let payload = hitchd_mesh::access_link::parse_access_link(&link)?;
+    let result = timeout(Duration::from_secs(5), crate::cli::pair(home, addr)).await??;
+    let link = result["access_link"]
+        .as_str()
+        .ok_or("daemon could not issue a pairing link")?;
+    let payload = hitchd_mesh::access_link::parse_access_link(link)?;
     if payload.node_id.0 != node_id {
         return Err("pairing node mismatch".into());
     }
@@ -324,7 +285,7 @@ echo "$1" > url
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
-fn install_interrupt_handler() -> io::Result<()> {
+pub(super) fn install_interrupt_handler() -> io::Result<()> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
@@ -344,7 +305,7 @@ fn install_interrupt_handler() -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn install_interrupt_handler() -> io::Result<()> {
+pub(super) fn install_interrupt_handler() -> io::Result<()> {
     unsafe extern "C" {
         fn signal(number: i32, handler: extern "C" fn(i32)) -> usize;
     }
@@ -352,8 +313,14 @@ fn install_interrupt_handler() -> io::Result<()> {
         INTERRUPTED.store(true, Ordering::Relaxed);
     }
     // SAFETY: the SIGINT handler only performs an async-signal-safe atomic store.
-    if unsafe { signal(2, interrupt) } == usize::MAX {
+    if unsafe { signal(2, interrupt) == usize::MAX || signal(15, interrupt) == usize::MAX } {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+pub(super) async fn interrupted() {
+    while !INTERRUPTED.load(Ordering::Relaxed) {
+        sleep(Duration::from_millis(100)).await;
+    }
 }

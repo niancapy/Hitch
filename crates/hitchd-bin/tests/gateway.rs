@@ -18,6 +18,8 @@ use tokio::{
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
+#[path = "gateway/cli_workspace.rs"]
+mod cli_workspace;
 #[path = "gateway/alma_scheduling.rs"]
 mod alma_scheduling;
 #[path = "gateway/bot_ecosystem_e2e.rs"]
@@ -45,6 +47,13 @@ mod takeover_flow;
 mod wave2_e2e;
 
 type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+fn web_request(addr: impl std::fmt::Display) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+    request.headers_mut().insert("Origin",format!("http://{addr}").parse().unwrap());
+    request
+}
 
 struct Server {
     addr: SocketAddr,
@@ -121,7 +130,7 @@ impl Server {
     }
 
     async fn connect(&self) -> Client {
-        connect_async(format!("ws://{}/ws", self.addr))
+        connect_async(web_request(self.addr))
             .await
             .unwrap()
             .0
@@ -359,9 +368,15 @@ async fn embedded_html_health_spa_and_traversal() {
     let health = get(server.addr, "/health").await;
     assert!(health.starts_with("HTTP/1.1 200"));
     assert!(health.contains("content-type: application/json"));
+    let runtime = hitchd_bin::gateway::Runtime::read(&HitchHomePaths::new(server.dir.path())).unwrap();
+    assert_eq!(runtime.listen_addr,server.addr);
+    assert_eq!(runtime.pid, std::process::id());
+    assert_eq!(runtime.node_id, server.node);
+    assert!(runtime.started_at_ms > 0);
+    assert!(!health.contains(&runtime.cli_token));
     assert_eq!(
         serde_json::from_str::<Value>(health.split_once("\r\n\r\n").unwrap().1).unwrap(),
-        json!({"status":"ok","service":"hitchd","protocol":"hitch-rpc-v2","node_id":server.node,"display_name":"Hitch","daemon_version":env!("CARGO_PKG_VERSION")})
+        json!({"status":"ok","service":"hitchd","protocol":"hitch-rpc-v2","node_id":server.node,"display_name":"Hitch","daemon_version":env!("CARGO_PKG_VERSION"),"bots_enabled":true,"pid":runtime.pid,"started_at_ms":runtime.started_at_ms})
     );
     for path in [
         "/../Cargo.toml",
@@ -382,7 +397,7 @@ async fn a_stalled_socket_times_out_and_replay_resumes_on_another_connection() {
     socket.set_recv_buffer_size(8192).unwrap();
     let stream = socket.connect(server.addr).await.unwrap();
     let (mut slow, _) = tokio_tungstenite::client_async(
-        format!("ws://{}/ws", server.addr),
+        web_request(server.addr),
         MaybeTlsStream::Plain(stream),
     )
     .await
@@ -451,6 +466,8 @@ async fn websocket_requires_a_loopback_host_and_trusted_origin() {
         ("localhost", "http://localhost:0".into(), 403),
         ("evil.test", format!("http://evil.test:{port}"), 403),
         ("evil.test", String::new(), 403),
+        ("localhost", String::new(), 401),
+        ("localhost", "tauri://localhost\r\nAuthorization: Bearer invalid".into(), 401),
         ("evil.test", "tauri://localhost".into(), 403),
         ("localhost", "tauri://localhost\r\nOrigin: null".into(), 403),
     ] {

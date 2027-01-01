@@ -1,0 +1,167 @@
+use super::*;
+use futures::{SinkExt, StreamExt};
+use hitchd_bin::{gateway::Runtime, watchdog::HttpHealthProbe};
+use hitchd_protocol::JsonRpcResponse;
+use std::net::SocketAddr;
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+
+pub struct Local {
+    pub addr: SocketAddr,
+    pub config: NodeLocalConfig,
+    runtime: Option<Runtime>,
+}
+
+impl Local {
+    pub fn discover(home: &HitchHomePaths, listen: Option<&str>) -> Result<Self> {
+        let config = NodeLocalConfig::load_readonly_or_default(home)
+            .map_err(|_| Error::new("CONFIG", "Invalid node.local.toml"))?;
+        let runtime = if crate::restricted() {
+            None
+        } else {
+            match Runtime::read(home) {
+                Ok(info) if info.node_id == config.node_id => Some(info),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                _ => return Err(Error::auth()),
+            }
+        };
+        let addr: SocketAddr = match (listen, &runtime) {
+            (None, Some(info)) => info.listen_addr,
+            _ => listen
+                .unwrap_or(&config.listen_addr)
+                .parse()
+                .map_err(|_| usage("Invalid listen address"))?,
+        };
+        if !addr.ip().is_loopback() || addr.port() == 0 {
+            return Err(usage("Expected a loopback address with a nonzero port"));
+        }
+        Ok(Self {
+            addr,
+            config,
+            runtime,
+        })
+    }
+
+    pub async fn health(&self) -> Result<Value> {
+        let health = HttpHealthProbe::new(self.addr)
+            .inspect()
+            .await
+            .map_err(|cause| {
+                if cause.starts_with("connect ") {
+                    Error::new("DAEMON_OFFLINE", "Daemon is not running")
+                } else if cause.contains("timed out") {
+                    Error::timeout()
+                } else {
+                    Error::new("WRONG_SERVICE", "Port occupied by an incompatible service")
+                }
+            })?;
+        if health["node_id"] != self.config.node_id {
+            return Err(Error::new(
+                "WRONG_SERVICE",
+                "Daemon belongs to a different node",
+            ));
+        }
+        Ok(health)
+    }
+
+    pub async fn connect(&self, health: &Value, request_id: Option<&str>) -> Result<Client> {
+        let info = self.runtime.as_ref().ok_or_else(Error::auth)?;
+        if crate::restricted()
+            || info.listen_addr != self.addr
+            || health["pid"] != info.pid
+            || health["started_at_ms"] != info.started_at_ms
+            || health["daemon_version"] != info.daemon_version
+            || std::env::var_os("HITCH_CLI_TOKEN").is_some_and(|t| t != info.cli_token.as_str())
+        {
+            return Err(Error::auth());
+        }
+        let mut req = format!("ws://{}/ws", self.addr)
+            .into_client_request()
+            .map_err(|_| Error::auth())?;
+        let mut auth = format!("Bearer {}", info.cli_token)
+            .parse::<axum::http::HeaderValue>()
+            .map_err(|_| Error::auth())?;
+        auth.set_sensitive(true);
+        req.headers_mut().insert("authorization", auth);
+        let (ws, _) = connect_async(req).await.map_err(|e| match e {
+            tokio_tungstenite::tungstenite::Error::Http(r)
+                if matches!(r.status().as_u16(), 401 | 403) =>
+            {
+                Error::auth()
+            }
+            _ => closed(),
+        })?;
+        Ok(Client {
+            ws,
+            node: self.config.node_id.clone(),
+            request_id: request_id.map(str::to_owned),
+        })
+    }
+}
+
+pub struct Client {
+    ws: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    pub node: String,
+    request_id: Option<String>,
+}
+
+fn closed() -> Error {
+    Error::new("CONNECTION_CLOSED", "Daemon connection closed")
+}
+
+impl Client {
+    pub async fn next(&mut self) -> Result<Value> {
+        while let Some(frame) = self.ws.next().await {
+            match frame.map_err(|_| closed())? {
+                Message::Text(text) => return serde_json::from_str(&text).map_err(|_| closed()),
+                Message::Ping(_) => self.ws.flush().await.map_err(|_| closed())?,
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        Err(closed())
+    }
+
+    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.request(method, params, None).await
+    }
+    pub async fn write(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.request(method, params, self.request_id.clone()).await
+    }
+    async fn request(&mut self, method: &str, params: Value, key: Option<String>) -> Result<Value> {
+        let id = key
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let mut body = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        if let Some(key) = key {
+            body["request_id"] = json!(key);
+        }
+        self.ws
+            .send(Message::text(body.to_string()))
+            .await
+            .map_err(|_| closed())?;
+        loop {
+            let reply = self.next().await?;
+            if reply["id"] != id {
+                continue;
+            }
+            return match serde_json::from_value(reply).map_err(|_| closed())? {
+                JsonRpcResponse::Success(reply) => Ok(reply.result),
+                JsonRpcResponse::Failure(reply) => {
+                    let err = reply.error;
+                    Err(match err.code {
+                        408 => Error::timeout(),
+                        404 if err.message.contains("offline") => Error::offline(),
+                        -32602 => usage(err.message),
+                        _ => Error::new(
+                            "RPC_ERROR",
+                            format!("{method} ({}): {}", err.code, err.message),
+                        ),
+                    })
+                }
+            };
+        }
+    }
+}

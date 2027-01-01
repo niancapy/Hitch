@@ -1,0 +1,146 @@
+use super::*;
+
+pub const GLOBALS: &str = "--home <dir> --listen <addr> --json --full --timeout <duration|ms>";
+
+// The parser and the two discovery commands share this list.
+pub const COMMANDS: &[(&str, &str, &str)] = &[
+    ("status", "", ""),
+    ("doctor", "", ""),
+    ("hosts list", "[--online]", "--online"),
+    ("hosts show", "<node>", "local"),
+    ("hosts ping", "<node>", "local"),
+    ("hosts pair", "[--request-id <uuid>]", ""),
+    (
+        "send",
+        "--node <node> [--mount <id|label|path>] [--adapter <slot>] [--model <m>] [--effort <e>] [--wait] (<text>|--file <path|->) [--request-id <uuid>]",
+        "--node local --wait 'Review changes'",
+    ),
+    ("thread list", "[--node <node>]", "--node local"),
+    (
+        "thread show",
+        "<thread_id> [--limit <n>]",
+        "THREAD --limit 10",
+    ),
+    (
+        "thread create",
+        "[--node <node>] [--mount <id|label|path>] [--adapter <slot>] [--model <m>] [--effort <e>] [--request-id <uuid>]",
+        "--node local",
+    ),
+    (
+        "thread send",
+        "<thread_id> [--wait] (<text>|--file <path|->) [--request-id <uuid>]",
+        "THREAD --wait --file -",
+    ),
+    ("thread watch", "<thread_id>", "THREAD"),
+    (
+        "thread steer",
+        "<thread_id> (<text>|--file <path|->) [--request-id <uuid>]",
+        "THREAD 'Focus on tests'",
+    ),
+    (
+        "thread cancel",
+        "<thread_id> [--turn <turn_id>] [--request-id <uuid>]",
+        "THREAD",
+    ),
+    (
+        "thread delete",
+        "<thread_id> [--force] [--request-id <uuid>]",
+        "THREAD",
+    ),
+    ("pty list", "[--node <node>]", "--node local"),
+    (
+        "pty spawn",
+        "--node <node> [--mount <mount>] [--cwd <dir>] [--shell <program>|--adapter <slot>] [--model <m>] [--effort <e>] [--cols <n>] [--rows <n>] [--request-id <uuid>]",
+        "--node local",
+    ),
+    (
+        "pty kill",
+        "<pty_id> --node <node> [--request-id <uuid>]",
+        "PTY --node local",
+    ),
+    (
+        "pty remove",
+        "<pty_id> --node <node> [--force] [--request-id <uuid>]",
+        "PTY --node local",
+    ),
+    (
+        "handoff",
+        "(--from-thread <id>|--from-pty <id> [--from-node <node>]) (--to-chat|--to-tui) --node <node> --adapter <slot> [--mount <mount>] [--model <m>] [--effort <e>] [<text>|--brief-file <path|->|--file <path|->] [--request-id <uuid>]",
+        "--from-thread THREAD --to-chat --node local --adapter codex",
+    ),
+    ("worker list", "--thread <id>", "--thread THREAD"),
+    (
+        "worker cancel",
+        "<task_id> --thread <id> [--request-id <uuid>]",
+        "TASK --thread THREAD",
+    ),
+    (
+        "worker hold",
+        "--thread <id> on|off [--request-id <uuid>]",
+        "--thread THREAD on",
+    ),
+    (
+        "worker gate-resolve",
+        "--thread <id> --dispatch <id> --run <id> --gate <id> --content <id> --decision <allow_once|reject_once|reply> [<text>|--file <path|->] [--request-id <uuid>]",
+        "--thread THREAD --dispatch DISPATCH --run RUN --gate GATE --content CONTENT --decision reject_once",
+    ),
+    ("project list", "", ""),
+    ("mount list", "[--node <node>]", "--node local"),
+    (
+        "workspace diff",
+        "--thread <id> [--turn <id>]",
+        "--thread THREAD",
+    ),
+    ("skills get", "[topic]", "send"),
+    ("agent-context", "", "--json"),
+];
+
+pub fn options(spec: &str) -> impl Iterator<Item = &str> {
+    spec.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .filter_map(|s| s.strip_prefix("--"))
+}
+
+pub fn help(bin: &str) {
+    println!("Usage: {bin} <command> [options]\nGlobal options: {GLOBALS}");
+    for (path, params, _) in COMMANDS {
+        println!("  {bin} {path} {params}");
+    }
+}
+
+pub fn guide(bin: &str, topic: Option<&str>, bots: bool) -> Result<Value> {
+    let mut commands = Vec::new();
+    for &(path, params, example) in COMMANDS {
+        if topic.is_none_or(|t| t == path || path.starts_with(&format!("{t} "))) {
+            commands.push(json!({"path":path,"parameters":params,"options":options(params).collect::<Vec<_>>(),"example":format!("{bin} {path} {example}").trim_end()}));
+        }
+    }
+    if bin == "hitchd" {
+        for line in crate::USAGE
+            .lines()
+            .take_while(|l| !l.starts_with("Internal"))
+        {
+            let Some(line) = line.trim().strip_prefix("hitchd ") else {
+                continue;
+            };
+            let (path, params) = line
+                .split_once(" [")
+                .map_or((line, ""), |(path, _)| (path, &line[path.len() + 1..]));
+            if path != "status"
+                && topic.is_none_or(|t| path == t || path.starts_with(&format!("{t} ")))
+            {
+                commands.push(
+                    json!({"path":path,"parameters":params,"options":options(params).collect::<Vec<_>>(),"example":format!("{bin} {path}")}),
+                );
+            }
+        }
+    }
+    if commands.is_empty() {
+        return Err(usage("Unknown skills topic"));
+    }
+    Ok(
+        json!({"schema_version":1,"timeout_units":"Bare numbers are seconds for send and thread send, milliseconds elsewhere. Explicit units such as 30s work everywhere.","executable":bin,"bots_enabled":bots,"global_options":GLOBALS,"global_flags":options(GLOBALS).collect::<Vec<_>>(),
+        "commands":commands,"exit_codes":{"0":"success","1":"error","2":"usage","124":"timeout"},
+        "error_codes":["USAGE","CONFIG","DAEMON_OFFLINE","WRONG_SERVICE","AUTH_FAILED","NODE_OFFLINE","AMBIGUOUS","RPC_ERROR","CONNECTION_CLOSED","TURN_FAILED","TIMEOUT","INPUT"],
+        "guide":format!("Use {bin} hosts list --online, then {bin} mount list --node NODE. Use send --wait for the final reply. Use --file - for stdin. Bot subsystem {}.", if bots {"enabled"} else {"disabled"})}),
+    )
+}
