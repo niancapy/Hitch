@@ -361,7 +361,6 @@
   line-height: 1.55;
   max-height: 22cqh;
 }
-.room-compose select { border: 0; padding: 4px; color: var(--text-secondary); }
 .room-mentions {
   position: absolute;
   bottom: calc(100% + 5px);

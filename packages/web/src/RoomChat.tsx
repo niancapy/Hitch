@@ -1,16 +1,15 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
-import type { GroupMessageKind, GroupPostMessageParams, RoomRecord } from "@hitch/protocol";
+import type { GroupPostMessageParams, RoomRecord } from "@hitch/protocol";
 import { Button, Textarea } from "@hitch/ui-core";
 import type { Gateway } from "./Bots";
 import { requestId } from "./uuid";
 import { roomMembers } from "./RoomDialog";
 import { mentionAt, useRoomHistory } from "./roomMessages";
 
-const kinds = { message: "普通消息", question: "提问", handoff: "交接", status: "仅同步状态(不唤醒)" };
+const kinds = { question: "提问", handoff: "交接", status: "仅同步状态(不唤醒)" };
 
 export type RoomDraft = {
   text: string;
-  kind: GroupMessageKind;
   attempt?: GroupPostMessageParams;
   sending?: boolean;
   error?: string;
@@ -25,7 +24,7 @@ export function RoomChat({ room, gateway, sync, refresh, toggle, show, draft, up
   const { botsReady, client } = gateway;
   const history = useRoomHistory(gateway, group_id, sync);
   const { members } = roomMembers(gateway, room);
-  const { text = "", kind = "message", attempt, sending, error } = draft ?? {};
+  const { text = "", attempt, sending, error } = draft ?? {};
   const log = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -69,7 +68,7 @@ export function RoomChat({ room, gateway, sync, refresh, toggle, show, draft, up
     if (!mention || caret === null) return;
     const prefix = text.slice(0, mention.start) + "@" + slug + " ";
     const suffix = text.slice(caret).replace(/^[a-z0-9_-]* ?/i, "");
-    update({ text: prefix + suffix, kind });
+    update({ text: prefix + suffix });
     setCaret(null);
     input.current?.focus();
     requestAnimationFrame(() => input.current?.setSelectionRange(prefix.length, prefix.length));
@@ -78,17 +77,19 @@ export function RoomChat({ room, gateway, sync, refresh, toggle, show, draft, up
   const disabled = sending || !botsReady || !text.trim();
   async function send() {
     if (disabled) return;
-    const params = attempt ?? { group_id, message_kind: kind, body_md: text.trim(), request_id: requestId(), message_id: requestId(7) };
+    const params: GroupPostMessageParams = attempt ?? {
+      group_id, message_kind: "message", body_md: text.trim(), request_id: requestId(), message_id: requestId(7),
+    };
     setCaret(null);
     pinned.current = true;
-    update({ text, kind, attempt: params, sending: true });
+    update({ text, attempt: params, sending: true });
     try {
       const result = await client.groupPostMessage(params);
       if (result.group_id !== group_id || result.message_id !== params.message_id) throw new Error("群消息回执不匹配，请重试。");
       gateway.roomEvents.current.onGroupMessageReceived?.(result);
       update(undefined, params.request_id);
     } catch (cause) {
-      update({ text, kind, attempt: params, error: String(cause) }, params.request_id);
+      update({ text, attempt: params, error: String(cause) }, params.request_id);
     }
   }
 
@@ -143,7 +144,7 @@ export function RoomChat({ room, gateway, sync, refresh, toggle, show, draft, up
         ref={input}
         onBlur={() => setCaret(null)}
         onChange={e => {
-          update({ text: e.target.value, kind });
+          update({ text: e.target.value });
           setCaret(e.target.selectionStart);
           setIndex(0);
         }}
@@ -164,13 +165,7 @@ export function RoomChat({ room, gateway, sync, refresh, toggle, show, draft, up
             if (!e.repeat) void send();
           } else if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) setCaret(null);
         }} onClick={() => setCaret(null)} />
-      <div className="row">
-        <select aria-label="消息类型" value={kind} disabled={sending}
-          onChange={e => update({ text, kind: e.target.value as GroupMessageKind })}>
-          {Object.entries(kinds).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-        </select>
-        <Button className="primary ml-auto" disabled={disabled} onClick={send}>发送</Button>
-      </div>
+      <Button className="primary ml-auto" disabled={disabled} onClick={send}>发送</Button>
     </div>
   </section>;
 }

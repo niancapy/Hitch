@@ -3933,7 +3933,7 @@ it("Rooms manages membership and mute independently by Bot ID on the bound host"
   expect(screen.getByRole("button", { name: "添加 Author" })).toBeTruthy();
 });
 
-it("Rooms completes @slug and @all, preserves failed drafts and retries status with the same request and message IDs", async () => {
+it("Rooms sends @slug and @all as ordinary messages without a type selector and retries with the same IDs", async () => {
   const { calls, replies, push } = await mountRooms({ "group.post_message": new Error("Ambiguous bot. Candidates: bot-1") });
   await click("打开群聊 校对组");
   const input = screen.getByLabelText<HTMLTextAreaElement>("群消息");
@@ -3950,16 +3950,16 @@ it("Rooms completes @slug and @all, preserves failed drafts and retries status w
   key("ArrowUp");
   key("Enter");
   expect(input.value).toBe("你好 @scribe @all ");
-  typeIn("消息类型", "status");
+  expect(screen.queryByRole("combobox", { name: "消息类型" })).toBeNull();
   await click("发送");
-  const params = { group_id: "r", body_md: "你好 @scribe @all", message_kind: "status",
+  const params = { group_id: "r", body_md: "你好 @scribe @all", message_kind: "message",
     request_id: expect.stringMatching(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/),
     message_id: expect.stringMatching(/^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/) };
   const posts = () => calls.filter(c => c.method === "group.post_message").map(c => c.params);
   expect(posts()).toEqual([params]);
   expect(screen.getByRole("alert").textContent).toContain("Ambiguous bot");
   expect(input.value).toBe("你好 @scribe @all ");
-  const result = { ...roomMessage(1, "你好 @scribe @all"), sender_kind: "human", message_kind: "status",
+  const result = { ...roomMessage(1, "你好 @scribe @all"), sender_kind: "human",
     message_id: (posts()[0] as { message_id: string }).message_id };
   replies["group.post_message"] = result;
   await click("发送");
@@ -3967,17 +3967,29 @@ it("Rooms completes @slug and @all, preserves failed drafts and retries status w
   push("event.group_message_received", result);
   expect(input.value).toBe("");
   expect(screen.getAllByText("你好 @scribe @all")).toHaveLength(1);
-  expect(screen.getByRole("log").textContent).toContain("仅同步状态");
+  expect(screen.getByRole("log").textContent).not.toContain("普通消息");
   typeIn("群消息", "@sc");
   fireEvent.click(screen.getByRole("option", { name: /@scribe/ }));
   expect(input.value).toBe("@scribe ");
-  typeIn("消息类型", "handoff");
   replies["group.post_message"] = new Error("Unknown or non-member bot");
   await click("发送");
-  expect(posts()[2]).toMatchObject({ message_kind: "handoff", body_md: "@scribe" });
+  expect(posts()[2]).toMatchObject({ message_kind: "message", body_md: "@scribe" });
   expect(posts()[2]).not.toMatchObject({ request_id: (posts()[0] as { request_id: string }).request_id });
   expect(screen.getByRole("alert").textContent).toContain("Unknown or non-member");
   expect(input.value).toBe("@scribe ");
+});
+
+it("Rooms keeps type labels on Bot and CLI history", async () => {
+  await mountRooms({ "group.list_messages": [
+    { ...roomMessage(1, "构建已完成"), message_kind: "status" },
+    { ...roomMessage(2, "可以发布吗？"), message_kind: "question", sender_kind: "human", sender_id: "owner" },
+    { ...roomMessage(3, "请继续核对"), message_kind: "handoff" },
+  ] });
+  await click("打开群聊 校对组");
+  const log = within(screen.getByRole("log"));
+  expect(log.getByText("构建已完成").closest("article")?.textContent).toContain("仅同步状态(不唤醒)");
+  expect(log.getByText("可以发布吗？").closest("article")?.textContent).toContain("提问");
+  expect(log.getByText("请继续核对").closest("article")?.textContent).toContain("交接");
 });
 
 it("Rooms reconciles Lagged and reconnect with paged history, live events and deletion", async () => {
@@ -4149,11 +4161,10 @@ it("Rooms keeps an in-flight failure with its original group and leaves the next
     "group.get": ({ group_id }: { group_id: string }) => group_id === "r" ? room : otherRoom,
     "group.post_message": new Promise(resolve => { rejectPost = resolve; }) });
   await click("打开群聊 校对组");
-  typeIn("消息类型", "question");
   typeIn("群消息", "请求复核");
   await act(async () => fireEvent.keyDown(screen.getByLabelText("群消息"), { key: "Enter" }));
   expect(calls.find(c => c.method === "group.post_message")?.params).toMatchObject({
-    group_id: "r", message_kind: "question", body_md: "请求复核",
+    group_id: "r", message_kind: "message", body_md: "请求复核",
   });
   await click("打开群聊 讨论组");
   typeIn("群消息", "另一个群的草稿");
