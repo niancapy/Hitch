@@ -146,7 +146,7 @@ impl Client {
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut body = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        if let Some(key) = key {
+        if let Some(key) = &key {
             body["request_id"] = json!(key);
         }
         self.ws
@@ -162,7 +162,7 @@ impl Client {
                 JsonRpcResponse::Success(reply) => Ok(reply.result),
                 JsonRpcResponse::Failure(reply) => {
                     let err = reply.error;
-                    Err(match err.code {
+                    let mut error = match err.code {
                         408 => Error::timeout(),
                         403 => Error::new("FORBIDDEN", err.message),
                         429 | 502 | 503 | -32001 => Error::new("UNAVAILABLE", err.message),
@@ -172,7 +172,13 @@ impl Client {
                             "RPC_ERROR",
                             format!("{method} ({}): {}", err.code, err.message),
                         ),
-                    })
+                    };
+                    // A settled write replays this failure for the same ID. Transport failures
+                    // before a reply can still be retried without changing the ID.
+                    if key.is_some() {
+                        error.retryable = false;
+                    }
+                    Err(error)
                 }
             };
         }

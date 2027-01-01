@@ -3220,3 +3220,51 @@ async fn bot_dispatch_rejects_mixed_actions() {
     assert_eq!(error["code"], 403, "{error}");
     assert_eq!(error["message"], "Ambiguous bot dispatch");
 }
+
+#[tokio::test]
+async fn cli_settled_write_failure_is_not_retryable_after_reconnect() {
+    use hitchd_acp::process_cage::{ManagedCommandSpec, spawn_and_capture};
+    let (caller, peer) = (node().await, node().await);
+    let mut ws = caller.connect().await;
+    let (thread, _) = mount_remote_chat(&caller, &mut ws, &peer).await;
+    let dir = peer.shutdown().await;
+    wait_until(|| async {
+        let hosts = call(&mut caller.connect().await, "hosts.list", json!({})).await;
+        hosts["result"]["servers"][0]["online"] == false
+    })
+    .await;
+    let attempt = async |key: &str| {
+        let command = ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+            .env("HITCH_HOME", caller.dir.path())
+            .args([
+                "thread",
+                "delete",
+                &thread.thread_id.0,
+                "--request-id",
+                key,
+                "--json",
+            ]);
+        let output = spawn_and_capture(command, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["request_id"], key);
+        assert_eq!(result["error"]["code"], "NODE_OFFLINE", "{result}");
+        result
+    };
+    let key = uuid::Uuid::new_v4().to_string();
+    let failure = attempt(&key).await;
+    let state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    let peer = Server::bind(dir, state).await;
+    pair(&mut ws, &peer).await;
+    assert_eq!(attempt(&key).await, failure);
+    assert!(
+        peer.hub
+            .storage
+            .get_thread(&thread.thread_id)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(failure["error"]["retryable"], false);
+}

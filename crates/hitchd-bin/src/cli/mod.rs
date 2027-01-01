@@ -18,6 +18,7 @@ type Result<T> = std::result::Result<T, Error>;
 pub struct Error {
     code: &'static str,
     message: String,
+    retryable: bool,
 }
 
 impl std::fmt::Display for Error {
@@ -32,6 +33,10 @@ impl Error {
         Self {
             code,
             message: message.into(),
+            retryable: matches!(
+                code,
+                "TIMEOUT" | "CONNECTION_CLOSED" | "UNAVAILABLE" | "DAEMON_OFFLINE" | "NODE_OFFLINE"
+            ),
         }
     }
     pub fn auth() -> Self {
@@ -61,11 +66,8 @@ impl Error {
         };
         let step = format!("{bin} {next}");
         if json {
-            let retryable = matches!(
-                self.code,
-                "TIMEOUT" | "CONNECTION_CLOSED" | "UNAVAILABLE" | "DAEMON_OFFLINE" | "NODE_OFFLINE"
-            );
-            let mut output = json!({"ok":false,"error":{"code":self.code,"message":self.message,"retryable":retryable,"nextSteps":[step]}});
+            let mut output = json!({"ok":false,"error":{"code":self.code,"message":self.message,
+                "retryable":self.retryable,"nextSteps":[step]}});
             if let Some(id) = request_id {
                 output["request_id"] = json!(id);
             }

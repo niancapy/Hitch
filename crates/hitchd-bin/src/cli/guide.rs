@@ -206,6 +206,6 @@ pub fn guide(bin: &str, topic: Option<&str>, bots: bool) -> Result<Value> {
         json!({"schema_version":1,"timeout_units":"Bare numbers are seconds for send and thread send, milliseconds elsewhere. Explicit units such as 30s work everywhere.","executable":bin,"bots_enabled":bots,"global_options":GLOBALS,"global_flags":options(GLOBALS).collect::<Vec<_>>(),
         "commands":commands,"exit_codes":{"0":"success","1":"error","2":"usage","124":"timeout"},
         "error_codes":["USAGE","FORBIDDEN","UNAVAILABLE","CONFIG","DAEMON_OFFLINE","WRONG_SERVICE","AUTH_FAILED","NODE_OFFLINE","AMBIGUOUS","RPC_ERROR","CONNECTION_CLOSED","TURN_FAILED","TIMEOUT","INPUT"],
-        "guide":format!("Use {bin} hosts list --online, then {bin} mount list --node NODE. Use send --wait for the final reply. Use --file - for stdin. Writes return request_id. Retry with the same ID and parameters. Lease renew, verify and release require --epoch. Interactive PTY attach/resize/detach are deferred. Bot subsystem {}.", if bots {"enabled"} else {"disabled"})}),
+        "guide":format!("Use {bin} hosts list --online, then {bin} mount list --node NODE. Use send --wait for the final reply. Use --file - for stdin. Writes return request_id. Only retry when error.retryable is true, with the same ID and parameters. Lease renew, verify and release require --epoch. Interactive PTY attach/resize/detach are deferred. Bot subsystem {}.", if bots {"enabled"} else {"disabled"})}),
     )
 }
