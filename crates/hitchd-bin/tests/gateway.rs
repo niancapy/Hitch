@@ -1878,3 +1878,6 @@ async fn pty_receipt_follows_parse_and_replays_unmounted_service() {
         assert_eq!(response["error"]["code"], expected, "{response}");
     }
 }
+
+#[path = "gateway/bot_owner.rs"]
+mod bot_owner;

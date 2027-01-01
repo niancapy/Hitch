@@ -289,13 +289,22 @@ impl BotToolRouter {
                         Ok(json!({"bots":bots}))
                     }
                     ("bot_factory", "propose_bot_draft") => {
-                        let mut draft: BotProposeDraftParams = serde_json::from_value(payload).map_err(|_| INVALID)?;
+                        let mut draft: BotProposeDraftParams =
+                            if payload.get("host_node_id").is_some() {
+                                serde_json::from_value(payload).map_err(|_| INVALID)?
+                            } else {
+                                state
+                                    .prepare_bot_draft(
+                                        serde_json::from_value(payload).map_err(|_| INVALID)?,
+                                    )
+                                    .map_err(|_| INVALID)?
+                            };
                         state.validate_draft(&mut draft)?;
                         state.propose(InboxItem::BotDraftConfirm {
                             proposal_id: ProposalId(uuid::Uuid::now_v7().to_string()),
                             proposer_bot_id: Some(id.clone()),
                             thread_id: thread_id.clone(),
-                            draft,
+                            draft: Box::new(draft),
                             created_at_ms: super::now_ms(),
                         })
                     }
@@ -494,11 +503,14 @@ impl BotToolRouter {
         let guide = match pack {
             "bot_factory" => {
                 actions = json!({"hosts_summary":empty,"bots_summary":empty});
-                let binding = object(json!({
-                    "node_id":string, "local_path":string,
-                    "workspace_strategy":{"enum":["git_worktree","read_only","in_place_exclusive"]}
-                }), &["node_id", "local_path"]);
-                actions["propose_bot_draft"] = object(
+                let binding = object(
+                    json!({
+                        "node_id":string, "local_path":string,
+                        "workspace_strategy":{"enum":["git_worktree","read_only","in_place_exclusive"]}
+                    }),
+                    &["node_id", "local_path"],
+                );
+                let full = object(
                     json!({
                         "name": string, "host_node_id": string, "default_profile": string,
                         "suggested_bot_id":string, "project_id":string, "project_name":string,
@@ -508,7 +520,16 @@ impl BotToolRouter {
                     }),
                     &["name", "host_node_id", "default_profile", "bindings", "soul_md"],
                 );
-                "Query hosts_summary with {}. Propose a bot on this host with paired device paths. Supply project_id or a new project_name. Wait for owner confirmation."
+                let compact = object(
+                    json!({
+                        "name":string,"description":string,"slug":string,"soul":string,
+                        "adapter":full["properties"]["default_adapter"], "model":string,"effort":string,
+                        "project_id":string, "mount_id":string, "visible_nodes":{"type":"array","items":string}
+                    }),
+                    &["name"],
+                );
+                actions["propose_bot_draft"] = json!({"oneOf":[full,compact]});
+                "Propose a bot on this host with a name or a full draft. Creation always requires owner confirmation."
             }
             "takeover" => {
                 actions["inspect_candidate"] =

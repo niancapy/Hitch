@@ -499,3 +499,30 @@ fn worker_gate_expiry_is_a_safe_integer_in_both_directions() {
         assert!(to_value(gate).is_err());
     }
 }
+
+#[test]
+fn owner_bot_routes_survive_wire_roundtrip() {
+    for (method, params) in [
+        ("bot.list", json!({"target_node_id":"B"})),
+        (
+            "bot.create",
+            json!({"name":"Code","target_node_id":"B","adapter":{"slot":"codex"},"offer":true}),
+        ),
+        ("bot.update", json!({"bot":"@code","description":"reviews"})),
+        (
+            "bot.send",
+            json!({"bot":"code","mode":"consult","text":"check","request_id":"r"}),
+        ),
+        ("bot.memory_search", json!({"bot":"b","query":"topic"})),
+        (
+            "bot.memory_forget",
+            json!({"bot":"b","fact_or_topic":"topic"}),
+        ),
+    ] {
+        let value = json!({"method":method,"params":params});
+        assert_eq!(
+            to_value(from_value::<RpcCall>(value.clone()).unwrap()).unwrap(),
+            value
+        );
+    }
+}

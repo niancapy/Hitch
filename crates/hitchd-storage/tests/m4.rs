@@ -121,12 +121,19 @@ fn upgrade_v2_preserves_costs_and_replays_migration_safely() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        15
+        16
     );
     db.execute_batch(include_str!("../migrations/0003_m4_orchestrator_arena.sql"))
         .unwrap();
     db.execute_batch(
-        "DROP VIEW idle_worker_parents;
+        "DROP TABLE bot_send_requests;
+         DROP INDEX idx_active_bot_slug;
+         ALTER TABLE bots DROP COLUMN slug;
+         ALTER TABLE bots DROP COLUMN description;
+         ALTER TABLE bots DROP COLUMN default_adapter;
+         ALTER TABLE bots DROP COLUMN default_model;
+         ALTER TABLE bots DROP COLUMN default_effort;
+         DROP VIEW idle_worker_parents;
          DROP TRIGGER accept_worker_feedback;
          DROP TRIGGER protect_worker_fence;
          DROP TABLE worker_feedback_outbox;
@@ -151,7 +158,7 @@ fn upgrade_v2_preserves_costs_and_replays_migration_safely() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        15
+        16
     );
 }
 

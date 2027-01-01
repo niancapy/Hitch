@@ -70,6 +70,8 @@ Pi 在 `get_state` 后按模型、思考级别的顺序应用，报告了 `think
 
 ## CLI 验收
 
+[Bot 命令](../../../crates/hitchd-bin/src/cli/bots.rs) 通过 `hitch skills get bots` 和 `hitch agent-context --json` 共用命令目录。可用 `hitch bot create --name Scout --node local` 创建，再用 `hitch bot ask @scout --file -` 从标准输入提问。`bot send` 默认返回投递回执，带 `--wait` 时与 `bot ask`、`bot consult` 一样按轮次等待终态。长等待每 15 秒向 stderr 输出 `_keepalive`，超时退出 124。推荐带单位的 `--timeout 30s`。
+
 [hitchd-bin](../../../crates/hitchd-bin/src/main.rs) 提供 `hitchd --version`、`hitchd self-test` 与 `hitchd probe [--home <dir>] [--json]`。自检使用独立临时目录，核对 WAL、锁冲突、关闭重开后的脱敏事件、配置版本冲突和磁盘与热加载结果的一致性。
 
 `hitchd probe` 按 `--home`、`HITCH_HOME`、`~/.hitch` 的顺序选择目录，只读加载 `node.local.toml`。首次探测若缺少配置，仅在内存中使用默认值，不写入 `~/.hitch/node.local.toml` 或指定目录下的配置文件。

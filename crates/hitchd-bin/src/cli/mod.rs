@@ -1,4 +1,5 @@
 mod args;
+mod bots;
 mod client;
 mod guide;
 mod hosts;
@@ -278,6 +279,7 @@ async fn execute(bin: &str, args: &Args) -> Result<Option<Value>> {
         .connect(&local.health().await?, args.get("request-id"))
         .await?;
     let result = match args.path.split_whitespace().next().unwrap() {
+        "bot" => bots::run(&mut client, args).await?,
         "hosts" => hosts::run(&mut client, args).await?,
         "thread" | "send" => return threads::run(&mut client, args).await,
         _ => workspace::run(&mut client, args).await?,

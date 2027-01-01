@@ -23,7 +23,7 @@ use tokio::{
 pub(super) const MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;
 const MAX_REQUEST_SIZE: usize = 4 * 1024 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
-const PAGE_SIZE: usize = 100;
+pub(super) const PAGE_SIZE: usize = 100;
 const BULK_THRESHOLD: usize = 128 * 1024;
 
 fn encode_frame(value: &impl serde::Serialize) -> Result<String, ()> {
@@ -521,6 +521,9 @@ pub(super) async fn history(
     thread: &ThreadId,
     cursor: u64,
 ) -> RpcResult<Vec<ThreadEvent>> {
+    if thread.0.starts_with("consult_") {
+        return state.consult_history(thread, cursor);
+    }
     let id = thread.clone();
     let hub = state.hub.clone();
     tokio::task::spawn_blocking(move || hub.history(&id, cursor, PAGE_SIZE))
@@ -564,10 +567,17 @@ async fn subscribe(
 ) -> Result<(), ()> {
     let thread = params.thread_id;
     let mut cursor = params.after_seq;
-    let owner = state.chat_owner(&thread);
+    let owner = match state.chat_owner(&thread) {
+        Some(node) => Some(node),
+        None => match state.remote_bot_thread(&thread) {
+            Ok(node) => node,
+            Err(e) => return out.reply(id, Err(e)).await,
+        },
+    };
     let mut changes = state.mesh.chat_changes.subscribe();
     let mut live = state.hub.subscribe(&thread);
     if owner.is_none()
+        && !thread.0.starts_with("consult_")
         && let Err(e) = state.thread(&thread)
     {
         return out.reply(id, Err(e)).await;
@@ -589,9 +599,15 @@ async fn subscribe(
         cursor = event.seq;
         initial.push(value);
     }
-    replay.drain(..initial.len());
     out.reply(id, Ok(Value::Array(initial))).await?;
     loop {
+        let consult_done = thread.0.starts_with("consult_")
+            && replay.last().is_some_and(|e| {
+                matches!(
+                    e.event_kind,
+                    ThreadEventKind::TurnCompleted | ThreadEventKind::TurnFailed
+                )
+            });
         for event in replay.drain(..) {
             if event.seq <= cursor {
                 continue;
@@ -604,6 +620,9 @@ async fn subscribe(
                 .await
                 .map_err(|_| ())?;
             cursor = seq;
+        }
+        if consult_done {
+            return Ok(());
         }
         if more {
             match page(&state, &thread, owner.as_ref(), cursor).await {
@@ -621,12 +640,20 @@ async fn subscribe(
                 }
                 // The initial RPC has already replied. Retry from the same cursor on
                 // the next hint or poll without closing unrelated subscriptions.
+                Err(e) if e.code == 403 || thread.0.starts_with("consult_") && e.code == 404 => {
+                    return Ok(());
+                }
                 Err(e) if owner.is_some() => {
                     eprintln!("Remote chat replay unavailable ({})", e.code);
                     more = false;
                 }
                 Err(_) => return Err(()),
             }
+            continue;
+        }
+        if thread.0.starts_with("consult_") || (owner.is_some() && !thread.0.starts_with("chat_")) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            more = true;
             continue;
         }
         if let Some(owner) = &owner {

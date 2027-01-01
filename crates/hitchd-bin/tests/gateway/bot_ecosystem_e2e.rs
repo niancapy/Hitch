@@ -448,7 +448,7 @@ async fn scaffold_owner_approval_upgrade_silence_and_cutoff() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bot_dm_remote_and_local_share_depth_and_reject_self() {
-    let ([mut a, mut b, _c], _) = team(
+    let ([mut a, mut b, mut c], _) = team(
         "dm",
         [("alpha", "Alpha"), ("beta", "Beta"), ("gamma", "Gamma")],
     )
@@ -487,27 +487,23 @@ async fn bot_dm_remote_and_local_share_depth_and_reject_self() {
                 .is_some_and(|s| s.contains("private [REDACTED]")))
     );
     local_turn.finish.send(()).unwrap();
-    for (host, target, body) in [
-        (&mut b, "alpha", "private [REDACTED]"),
-        (&mut a, "beta", "reply-2"),
-    ] {
-        let t = host.turn(body).await;
-        let (_proxy, mut tools) = t.tools();
-        let text = if target == "alpha" {
-            "reply-2"
-        } else {
-            "reply-3"
-        };
-        let r = tools
-            .tool(
-                "msg_send",
-                json!({"text":text,"targets":[{"channel":"bot_dm","id":target}]}),
-            )
-            .await;
-        assert_eq!(r["all_ok"], true, "{r}");
-        t.finish.send(()).unwrap();
-    }
-    let t = b.turn("reply-3").await;
+    let t = b.turn("private [REDACTED]").await;
+    let (_proxy, mut tools) = t.tools();
+    let r = tools
+        .tool(
+            "msg_send",
+            json!({"text":"reply-2","targets":[
+        {"channel":"bot_dm","id":"alpha"},{"channel":"bot_dm","id":"gamma"}]}),
+        )
+        .await;
+    assert_eq!(r["receipts"][0]["ok"], false, "{r}");
+    assert_eq!(r["receipts"][1]["ok"], true, "{r}");
+    t.finish.send(()).unwrap();
+    let t = c.turn("reply-2").await;
+    assert!(c.events().iter().any(
+        |e| e.payload["delegation_chain"] == json!(["alpha", "beta"])
+            && e.payload["chain_depth"] == 2
+    ));
     let (_proxy, mut tools) = t.tools();
     let r = tools
         .tool(
@@ -515,13 +511,71 @@ async fn bot_dm_remote_and_local_share_depth_and_reject_self() {
             json!({"text":"last","targets":[{"channel":"bot_dm","id":"alpha"}]}),
         )
         .await;
-    assert_eq!(r["all_ok"], true);
+    assert_eq!(r["all_ok"], false);
     t.finish.send(()).unwrap();
-    assert!(
-        a.events()
-            .iter()
-            .any(|e| e.payload["chain_depth"] == 4 && e.payload["text"] == "last")
+    assert!(!a.events().iter().any(|e| e.payload["channel"] == "bot_dm"));
+    a.completed(1).await;
+    b.completed(1).await;
+    c.completed(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bot_owner_delete_stops_active_home_and_keeps_history() {
+    let mut host = Host::new("host").await;
+    let mut ws = host.server.connect().await;
+    let bot = rpc(
+        &mut ws,
+        "bot.create",
+        json!({"name":"Busy","soul":"Keep this soul","adapter":{"slot":"codex"}}),
+    )
+    .await;
+    host.thread = serde_json::from_value(bot["home_thread_id"].clone()).unwrap();
+    let accepted = rpc(
+        &mut ws,
+        "bot.send",
+        json!({"bot":"@busy","text":"hello","mode":"send"}),
+    )
+    .await;
+    let t = host.turn("hello").await;
+    assert!(t.prompt.contains("Keep this soul"));
+    assert_eq!(
+        rpc(&mut ws, "bot.delete", json!({"bot_id":"busy"})).await["deleted"],
+        true
     );
-    a.completed(2).await;
-    b.completed(2).await;
+    assert!(t.finish.is_closed());
+    assert!(
+        host.events()
+            .iter()
+            .any(|e| e.event_kind == ThreadEventKind::TurnCancelled
+                && e.turn_id.0 == accepted["turn_id"])
+    );
+    let id = bot["bot_id"].as_str().unwrap();
+    assert!(
+        !host
+            .server
+            .state
+            .bots()
+            .has_frozen_session(&BotId(id.into()))
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            host.server
+                .dir
+                .path()
+                .join("mind/bots")
+                .join(id)
+                .join("SOUL.md")
+        )
+        .unwrap(),
+        "Keep this soul"
+    );
+    assert_eq!(
+        call(
+            &mut ws,
+            "thread.prompt",
+            json!({"thread_id":host.thread,"text":"again"})
+        )
+        .await["error"]["code"],
+        404
+    );
 }

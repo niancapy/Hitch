@@ -6,12 +6,9 @@ use super::{
     tool_router::Target,
 };
 use async_trait::async_trait;
-use hitchd_orchestrator::{
-    channels::{
-        ChannelRegistry, DeliveryContext, DeliveryReceipt, OutboundChannelAdapter,
-        OutboundChannelKind as Channel, OutboundMessage, OutboundTarget,
-    },
-    group_chat::MAX_GROUP_BOT_CHAIN,
+use hitchd_orchestrator::channels::{
+    ChannelRegistry, DeliveryContext, DeliveryReceipt, OutboundChannelAdapter,
+    OutboundChannelKind as Channel, OutboundMessage, OutboundTarget,
 };
 use hitchd_protocol::*;
 use serde::{Deserialize, Serialize};
@@ -27,6 +24,25 @@ pub(super) struct BotDm {
     recipient: BotId,
     text: String,
     chain_depth: u8,
+    delegation_chain: Vec<String>,
+}
+
+impl BotDm {
+    fn validate_chain(&self, sender: &BotId) -> RpcResult<()> {
+        let chain = &self.delegation_chain;
+        if self.chain_depth > 3
+            || chain.len() != usize::from(self.chain_depth)
+            || chain.last() != Some(&sender.0)
+            || chain.contains(&self.recipient.0)
+            || chain
+                .iter()
+                .enumerate()
+                .any(|(i, id)| id.is_empty() || chain[..i].contains(id))
+        {
+            return Err(error(403, "Invalid or recursive bot delegation"));
+        }
+        Ok(())
+    }
 }
 
 struct Builtin {
@@ -187,11 +203,21 @@ impl GatewayState {
             .get_bot(&recipient)
             .map_err(|_| invalid())?
             .ok_or_else(|| error(404, "Unknown bot"))?;
+        let mut delegation_chain = self
+            .group_turns
+            .lock()
+            .unwrap()
+            .get(turn)
+            .map(|c| c.delegation_chain.clone())
+            .unwrap_or_default();
+        delegation_chain.push(sender.0.clone());
         let dm = BotDm {
+            delegation_chain,
             recipient,
             text: text.into(),
             chain_depth: self.next_bot_depth(turn)?,
         };
+        dm.validate_chain(sender)?;
         let local = self.mesh.identity.node_id();
         let reply = if &target.host_node_id == local {
             self.receive_bot_dm(local, sender, dm)?
@@ -216,12 +242,10 @@ impl GatewayState {
         dm: BotDm,
     ) -> RpcResult<Value> {
         self.require_bots()?;
-        if dm.text.trim().is_empty()
-            || dm.text.len() > MAX_TEXT_BYTES
-            || !(1..=MAX_GROUP_BOT_CHAIN).contains(&dm.chain_depth)
-        {
+        if dm.text.trim().is_empty() || dm.text.len() > MAX_TEXT_BYTES {
             return Err(invalid());
         }
+        dm.validate_chain(sender)?;
         let denied = || error(403, "Invalid Bot DM scope");
         let source = self
             .bots
@@ -250,11 +274,37 @@ impl GatewayState {
         }
         let turn = TurnId(Uuid::new_v4().to_string());
         let event = self.hub.append(&thread_id,&turn,ThreadEventKind::UserMessage,
-            &json!({"channel":"bot_dm","sender_id":sender,"chain_depth":dm.chain_depth,"text":self.redactor.redact_str(&dm.text)}))
+            &json!({"channel":"bot_dm","sender_id":sender,"chain_depth":dm.chain_depth,"delegation_chain":dm.delegation_chain,"text":self.redactor.redact_str(&dm.text)}))
             .map_err(internal)?;
-        if dm.chain_depth < MAX_GROUP_BOT_CHAIN {
-            self.schedule_bot_wake(dm.recipient, BotWake::Direct(event, dm.chain_depth));
-        }
+        self.schedule_bot_wake(
+            dm.recipient,
+            BotWake::Direct(event, dm.chain_depth, dm.delegation_chain),
+        );
         Ok(json!(turn))
+    }
+}
+
+#[test]
+fn delegation_chain_has_exact_depth_and_authenticated_tail() {
+    let sender = BotId("c".into());
+    let check = |chain: &[&str], depth, target: &str| {
+        BotDm {
+            recipient: BotId(target.into()),
+            text: "question".into(),
+            chain_depth: depth,
+            delegation_chain: chain.iter().map(|s| s.to_string()).collect(),
+        }
+        .validate_chain(&sender)
+    };
+    check(&["a", "b", "c"], 3, "d").unwrap();
+    for (chain, depth, target) in [
+        (&["x", "a", "b", "c"][..], 4, "d"),
+        (&["b", "c"], 3, "d"),
+        (&["b", "b", "c"], 3, "d"),
+        (&["a", "b", "c"], 3, "a"),
+        (&["a", "b"], 2, "d"),
+        (&[], 0, "d"),
+    ] {
+        assert_eq!(check(chain, depth, target).unwrap_err().code, 403);
     }
 }

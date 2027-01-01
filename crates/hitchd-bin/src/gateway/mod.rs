@@ -34,6 +34,8 @@
 //! Standalone terminal diffs require a live session or an exit within the configured retention.
 pub mod acp_pool;
 mod bot_factory;
+mod bot_owner;
+mod consult;
 mod discovery;
 mod groups;
 mod handoff;
@@ -120,6 +122,7 @@ pub struct GatewayState {
     workspaces: runtime::ActiveWorkspaces,
     mesh: mesh::Mesh,
     requests: requests::Requests,
+    consultations: Mutex<HashMap<ThreadId, consult::Consultation>>,
     bots_enabled: bool,
     bots: hitchd_orchestrator::bot_host::BotHostManager,
     tool_mind: Arc<hitchd_orchestrator::bot_mind::BotMindStore>,
@@ -185,6 +188,7 @@ impl GatewayState {
             ssh_bridge: Arc::new(ManagedChild::spawn),
             mesh: mesh::Mesh::open(&home, &hub, redactor.clone())?,
             requests: Default::default(),
+            consultations: Mutex::default(),
             bots_enabled: registry.config().bots_enabled(),
             bots,
             tool_mind,

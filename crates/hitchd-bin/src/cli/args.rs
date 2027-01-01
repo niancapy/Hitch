@@ -52,7 +52,7 @@ impl Args {
                 continue;
             };
             let value = match key {
-                "json" | "full" | "wait" | "force" | "online" | "to-chat" | "to-tui" => {
+                "offer" | "json" | "full" | "wait" | "force" | "online" | "to-chat" | "to-tui" => {
                     String::new()
                 }
                 _ => args
@@ -80,6 +80,7 @@ impl Args {
                             .filter(|&group| words == [group])
                     }
                 })
+                .or_else(|| words.is_empty().then_some(""))
                 .ok_or_else(|| usage("Unknown command"))?;
             return Ok(Self {
                 path,
@@ -153,6 +154,26 @@ impl Args {
                 "allow_once" | "reject_once" => n == 0 && !file,
                 _ => false,
             },
+            "bot create" => n == 0 && a.has("name") && !(a.has("soul") && a.has("soul-file")),
+            "bot list" => n == 0,
+            "bot send" | "bot ask" | "bot consult" | "bot soul set" | "bot memory set" => {
+                n + usize::from(file) == 2
+            }
+            "bot memory search" | "bot memory forget" => n == 2,
+            "bot update" => {
+                n == 1
+                    && [
+                        "name",
+                        "description",
+                        "adapter",
+                        "model",
+                        "effort",
+                        "visible-nodes",
+                    ]
+                    .iter()
+                    .any(|key| a.has(key))
+            }
+            path if path.starts_with("bot ") => n == 1,
             "skills get" => n <= 1,
             _ => n == 0,
         };
@@ -233,11 +254,15 @@ impl Args {
 
     pub fn timeout(&self) -> Result<Duration> {
         let Some(s) = self.get("timeout") else {
-            return Ok(if self.path == "thread watch" || self.has("wait") {
-                Duration::from_secs(3600)
-            } else {
-                Duration::from_secs(30)
-            });
+            return Ok(
+                if matches!(self.path, "thread watch" | "bot ask" | "bot consult")
+                    || self.has("wait")
+                {
+                    Duration::from_secs(3600)
+                } else {
+                    Duration::from_secs(30)
+                },
+            );
         };
         let d = if let Ok(n) = s.parse::<u64>() {
             if matches!(self.path, "send" | "thread send") {
@@ -256,7 +281,10 @@ impl Args {
 
     pub async fn text(&self) -> Result<String> {
         use std::io::Read;
-        let path = self.get("file").or_else(|| self.get("brief-file"));
+        let path = self
+            .get("file")
+            .or_else(|| self.get("brief-file"))
+            .or_else(|| self.get("soul-file"));
         let Some(path) = path else {
             return self
                 .words

@@ -839,6 +839,30 @@ impl GatewayState {
                 mode_override = Some(parse_permission_mode_str(&pm)?);
             }
         }
+        if thread.thread_kind == ThreadKind::BotHome
+            && let Some(bot) = &thread.bot_id
+        {
+            if let Some(details) = self
+                .hub
+                .storage
+                .bot_details(Some(bot))
+                .map_err(internal)?
+                .pop()
+            {
+                if details.default_adapter.as_ref() == Some(&adapter) {
+                    model = model.or(details.default_model);
+                    effort = effort.or(details.default_effort);
+                }
+            } else if self
+                .hub
+                .storage
+                .get_bot_including_deleted(bot)
+                .map_err(internal)?
+                .is_some()
+            {
+                return Err(error(404, "Deleted bot"));
+            }
+        }
         let mut budget = hitchd_orchestrator::TurnBudget::new(max_turn_budget_usd)
             .map_err(super::orchestration::orchestration_error)?;
         let handoff = match &prompt {
@@ -1386,6 +1410,23 @@ impl GatewayState {
 
     pub(super) fn admit_thread(&self, id: &ThreadId) -> RpcResult<OwnedRwLockReadGuard<()>> {
         self.session(&self.thread(id)?).admit()
+    }
+
+    pub(super) async fn stop_bot_home(
+        &self,
+        thread: &ThreadSummary,
+    ) -> RpcResult<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        let session = self.session(thread);
+        let admission = session
+            .admission
+            .clone()
+            .try_write_owned()
+            .map_err(|_| error(409, "BotHome busy"))?;
+        self.cancel_pending_continuations(&thread.thread_id, "thread_deleted")?;
+        self.release_for_handoff(thread, self.active_turn(thread))
+            .await?;
+        self.release_idle_endpoint(&thread.thread_id);
+        Ok(admission)
     }
 
     pub(super) async fn delete_thread(

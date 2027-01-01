@@ -2994,6 +2994,20 @@ async fn pty_remove_and_thread_delete_reject_valid_bot_dispatch() {
             "pty.export_excerpt",
             json!({"target_node_id":node,"pty_id":"target"}),
         ),
+        rpc(
+            "bot.create",
+            json!({"name":"illegal","target_node_id":node}),
+        ),
+        rpc("bot.update", json!({"bot":"bot","name":"illegal"})),
+        rpc(
+            "bot.send",
+            json!({"bot":"bot","mode":"ask","text":"illegal"}),
+        ),
+        rpc("bot.memory_search", json!({"bot":"bot","query":"illegal"})),
+        rpc(
+            "bot.memory_forget",
+            json!({"bot":"bot","fact_or_topic":"illegal"}),
+        ),
         rpc("hosts.relay_configure", json!({"enabled":false})),
         rpc("hosts.advertise_link_create", json!({"bind_addr":""})),
         rpc("hosts.ssh_scan_config", json!({})),

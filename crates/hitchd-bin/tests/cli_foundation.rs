@@ -229,6 +229,18 @@ async fn cli_alias_uses_invoked_name_and_validates_before_connecting() {
         .await;
         assert_eq!(error["ok"], false);
         assert_eq!(error["error"]["nextSteps"][0], "hitch skills get");
+        let json_help = spawn_and_capture(cmd().args(["--json", "--help"]), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(json_help.status.success());
+        let catalog: Value = serde_json::from_slice(&json_help.stdout).unwrap();
+        assert!(
+            catalog["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["path"] == "bot ask")
+        );
         let help = spawn_and_capture(cmd().arg("--help"), Duration::from_secs(5))
             .await
             .unwrap();
@@ -366,4 +378,49 @@ async fn cli_help_and_json_boundaries() {
         assert!(!text.contains("thread delete"));
     }
     assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn bot_owner_global_help_and_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let help = spawn_and_capture(
+        cli(dir.path(), &["--json", "--help"]),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(help.status.success(), "{:?}", help.stdout);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("bot create"));
+    let catalog = result(cli(dir.path(), &["agent-context"]), 0).await;
+    let skill = result(cli(dir.path(), &["skills", "get", "bots"]), 0).await;
+    for sub in [
+        "list",
+        "create",
+        "show",
+        "update",
+        "delete",
+        "wake",
+        "sleep",
+        "send",
+        "ask",
+        "consult",
+        "soul get",
+        "soul set",
+        "memory get",
+        "memory set",
+        "memory search",
+        "memory forget",
+        "memory history",
+    ] {
+        for value in [&catalog, &skill] {
+            assert!(
+                value["commands"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["path"] == format!("bot {sub}")),
+                "{sub}"
+            );
+        }
+    }
 }

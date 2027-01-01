@@ -105,10 +105,24 @@ async fn prompt(c: &mut Client, a: &Args, thread: Value, text: String) -> Result
     } else {
         thread["last_seq"].as_u64().unwrap_or(0)
     };
-    let mut rows = subscribe(c, id, after).await?;
+    wait_turn(c, a, result, after).await
+}
+
+pub(super) async fn wait_turn(
+    c: &mut Client,
+    a: &Args,
+    mut result: Value,
+    after: u64,
+) -> Result<Value> {
+    let id = result["thread_id"]
+        .as_str()
+        .ok_or_else(|| Error::new("RPC_ERROR", "Missing thread id"))?
+        .to_owned();
+    let turn = result["turn_id"].clone();
+    let mut rows = subscribe(c, &id, after).await?;
     let mut text = String::new();
     loop {
-        let row = event(c, id, &mut rows).await?;
+        let row = event(c, &id, &mut rows).await?;
         if row["turn_id"] != turn {
             continue;
         }

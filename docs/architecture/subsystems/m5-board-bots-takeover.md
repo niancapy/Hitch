@@ -57,6 +57,18 @@ applies_to:
 - 卡片标记 `done` 后自动检查下游 `blocked` 卡片，排除已熔断项，前置全部完成者自动解锁为 `todo` 并广播 `event.board_updated`。
 - `is_steer: true` 的评论通过 `BoardSteerSink` 向绑定该 `issue_id` 的本机活跃线程注入纠偏指令并记录 `UserMessage` 事件；删除卡片同样广播带 `deleted: true` 的 `event.board_updated`。
 
+## 主人创建、寻址与私聊
+
+[主人 RPC](../../../crates/hitchd-bin/src/gateway/bot_owner.rs) 从本机控制面进入，跨机只允许经认证的配对节点直达宿主。接收方复核来源、目标与记录归属，不继续转发。关闭 `bots_enabled` 时返回 `-32004`。主人方法均不进入 `bot_dispatch`。
+
+- `bot.create` 默认在本机执行，也可用 `target_node_id` 选定宿主。宿主选择显式指定或首个已启用引擎，校验配额、可见节点、挂载与初始心智。迁移 0016 保留旧 Bot 的空句柄，每台宿主的有效记录独占小写 slug，由字母或数字起始，允许数字、字母、短横线和下划线，最多 64 字节。
+- [创建事务](../../../crates/hitchd-bin/src/gateway/bot_factory.rs) 复用 Bot 工厂。缺省新建独立项目和主挂载，也可指定无在任 owner 的项目或宿主已有挂载。BotHome、主绑定、受监督的 owner 接管及 Mesh 操作共同提交，事务失败撤回新建心智。指定挂载在审批和提交时复核身份。模型与思考强度存于宿主，`bot.update` 更改后供新会话使用。删除先阻止新轮次、取消在途轮次并释放端点，再软删 Bot、停用接管并保留心智与历史。
+- `offer: true` 只在目标宿主写入待审批提案，主人在该宿主的收件箱批准后才创建。Bot 工具只可提案。主人直接发起的提案没有来源线程，重复决议复用原回执。
+- `bot.list` 可限定节点，缺省汇总在线宿主。解析时优先使用记录 ID，显式 `@slug` 按句柄查找。跨机同名返回 409 和候选 ID，已知宿主不可用时拒绝按句柄猜测目标。远端失败不在本机创建替代记录。
+- `bot.send` 的 `send` 和 `ask` 共用持久化 BotHome。`request_id` 按来源节点和 UUID 去重，宿主只保存请求摘要与回执，冲突或未决时返回 409。控制端使用回执中的线程和轮次，通过 `thread.subscribe` 按序号回放并跟踪终态。跨机仅允许读取宿主确认绑定的 BotHome 或本请求端发起的咨询。
+- [只读咨询](../../../crates/hitchd-bin/src/gateway/consult.rs) 在临时目录启动独立 ACP 会话，仅注入冷启动上下文与只读约束，不连接 Bot 工具代理，权限申请统一返回 `reject_once`。咨询正文及事件不写入 BotHome，回复上限 1 MiB，运行上限 10 分钟，终态后保留 5 分钟内存回放。
+- `msg_send` 私聊由网关从当前轮次继承 `delegation_chain` 并追加发送者。收发两端复核链尾身份、长度与深度一致、无重复且不含目标 Bot，最多委托三跳。群聊沿用独立的唤醒上限。
+
 ## 常驻 Bot、L0/L1/L2 与 SHA-256 防重注入
 
 [BotHostManager](../../../crates/hitchd-orchestrator/src/bot_host.rs) 与 [BotMindStore](../../../crates/hitchd-orchestrator/src/bot_mind.rs) 管理跨会话常驻智能体：

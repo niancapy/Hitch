@@ -709,6 +709,26 @@ export class HitchRpcClient implements RpcClient {
     return this.call("mount.lease_verify", params);
   }
 
+  botCreate(params: Params<"bot.create">) {
+    return this.call("bot.create", params);
+  }
+
+  botUpdate(params: Params<"bot.update">) {
+    return this.call("bot.update", params);
+  }
+
+  botSend(params: Params<"bot.send">) {
+    return this.call("bot.send", params);
+  }
+
+  botMemorySearch(params: Params<"bot.memory_search">) {
+    return this.call("bot.memory_search", params);
+  }
+
+  botMemoryForget(params: Params<"bot.memory_forget">) {
+    return this.call("bot.memory_forget", params);
+  }
+
   botList(params: Params<"bot.list"> = {}) {
     return this.call("bot.list", params);
   }

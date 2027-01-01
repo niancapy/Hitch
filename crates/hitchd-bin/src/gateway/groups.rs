@@ -22,13 +22,14 @@ const PAGE: u32 = 64;
 
 pub(super) struct BotChain {
     pub depth: u8,
+    pub delegation_chain: Vec<String>,
     pub is_group: bool,
     pub decision: Option<ProposalId>,
 }
 
 pub(super) enum BotWake {
     Group(BotGroupMessage),
-    Direct(ThreadEvent, u8),
+    Direct(ThreadEvent, u8, Vec<String>),
 }
 pub(super) type SyncCursors = std::collections::HashMap<
     (NodeId, GroupId),
@@ -395,7 +396,7 @@ impl GatewayState {
                     !decide_local_group_wakeups(local, &self.group(&msg.group_id)?.members, msg)
                         .contains(&id)
                 }
-                BotWake::Direct(event, _) => event.thread_id != thread_id,
+                BotWake::Direct(event, ..) => event.thread_id != thread_id,
             }
         {
             return Ok(());
@@ -417,7 +418,7 @@ impl GatewayState {
                     BotMindAccessMode::ReadOnly
                 },
             ),
-            BotWake::Direct(event, depth) => (
+            BotWake::Direct(event, depth, _) => (
                 event.turn_id.clone(),
                 *depth,
                 Prompt::StoredBotDm(format!("Bot direct message: {}", event.payload)),
@@ -433,6 +434,10 @@ impl GatewayState {
             turn.clone(),
             BotChain {
                 depth,
+                delegation_chain: match &wake {
+                    BotWake::Group(_) => Vec::new(),
+                    BotWake::Direct(_, _, chain) => chain.clone(),
+                },
                 is_group: matches!(wake, BotWake::Group(_)),
                 decision: None,
             },

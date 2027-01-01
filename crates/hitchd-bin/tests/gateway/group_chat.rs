@@ -131,6 +131,14 @@ async fn disabled_gateway_preserves_sleeping_bots_without_resuming_their_turns()
     let mut ws = server.connect().await;
     for (method, params) in [
         ("bot.list", json!({})),
+        ("bot.create", json!({"name":"B"})),
+        ("bot.update", json!({"bot":"alpha","name":"A"})),
+        ("bot.send", json!({"bot":"alpha","text":"Hi","mode":"ask"})),
+        ("bot.memory_search", json!({"bot":"alpha","query":"Hi"})),
+        (
+            "bot.memory_forget",
+            json!({"bot":"alpha","fact_or_topic":"Hi"}),
+        ),
         ("bot.wake", json!({"bot_id":"alpha"})),
         ("bot.mind_history", json!({"bot_id":"alpha"})),
         ("group.list", json!({})),

@@ -345,6 +345,15 @@ impl GatewayState {
     ) -> RpcResult<Value> {
         self.local(&route.target_node_id)?;
         self.check_bot_call(&call)?;
+        if super::bot_owner::handles(&call) {
+            if !(route.is_direct() || route.is_origin_verified()) {
+                return Err(error(403, "Unverified bot controller"));
+            }
+            self.require_bot_peer(&route.origin_node_id)?;
+            return self
+                .dispatch_owner_bot(call, Some(&route.origin_node_id))
+                .await;
+        }
         // Only a read-only, origin-scoped page may cross the group RPC boundary.
         if let RpcCall::GroupSyncSince(p) = call {
             if !(route.is_direct() || route.is_origin_verified()) {
@@ -403,27 +412,7 @@ impl GatewayState {
             }
             RpcCall::MountLeaseAcquire(_)
             | RpcCall::MountLeaseRenew(_)
-            | RpcCall::MountLeaseRelease(_) => {
-                self.dispatch_mount_lease(call, Some(&route)).await
-            }
-            // External / cross-subject requests may inspect mind documents & Git history,
-            // but are physically restricted to `BotMindAccessMode::ReadOnly` for any mutation.
-            RpcCall::BotMindGet(p) => {
-                encode(self.bots.get_mind(&p.bot_id).map_err(super::lody::lody_bot_error)?)
-            }
-            RpcCall::BotMindHistory(p) => encode(self.lody_bot_mind_history(p).await?),
-            RpcCall::BotMindPut(p) => {
-                encode(
-                    self.lody_bot_mind_put_with_access(p, BotMindAccessMode::ReadOnly)
-                        .await?,
-                )
-            }
-            RpcCall::BotMindRollback(p) => {
-                encode(
-                    self.lody_bot_mind_rollback_with_access(p, BotMindAccessMode::ReadOnly)
-                        .await?,
-                )
-            }
+            | RpcCall::MountLeaseRelease(_) => self.dispatch_mount_lease(call, Some(&route)).await,
             _ => self.dispatch(call).await,
         }
     }

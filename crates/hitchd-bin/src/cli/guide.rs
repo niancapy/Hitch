@@ -4,6 +4,55 @@ pub const GLOBALS: &str = "--home <dir> --listen <addr> --json --full --timeout 
 
 // The parser and the two discovery commands share this list.
 pub const COMMANDS: &[(&str, &str, &str)] = &[
+    ("bot list", "[--node <node>]", "--node local"),
+    ("bot show", "<bot>", "@scout"),
+    (
+        "bot create",
+        "--name <name> [--slug <slug>] [--node <node>] [--description <desc>] [--adapter <slot>] [--model <m>] [--effort <e>] [--visible-nodes <csv>] [--soul <text>|--soul-file <path|->] [--offer]",
+        "--name Scout --slug scout",
+    ),
+    (
+        "bot update",
+        "<bot> [--name <name>] [--description <desc>] [--adapter <slot>] [--model <m>] [--effort <e>] [--visible-nodes <csv>]",
+        "@scout --description Reviewer",
+    ),
+    ("bot delete", "<bot>", "@scout"),
+    ("bot wake", "<bot>", "@scout"),
+    ("bot sleep", "<bot>", "@scout"),
+    ("bot soul get", "<bot>", "@scout"),
+    ("bot memory get", "<bot>", "@scout"),
+    ("bot memory history", "<bot>", "@scout"),
+    (
+        "bot soul set",
+        "<bot> (<text>|--file <path|->)",
+        "@scout --file -",
+    ),
+    (
+        "bot memory set",
+        "<bot> (<text>|--file <path|->)",
+        "@scout --file -",
+    ),
+    (
+        "bot send",
+        "<bot> [--wait] [--timeout <dur>] (<text>|--file <path|->) [--request-id <uuid>]",
+        "@scout --file -",
+    ),
+    (
+        "bot ask",
+        "<bot> [--timeout <dur>] (<text>|--file <path|->) [--request-id <uuid>]",
+        "@scout --file -",
+    ),
+    (
+        "bot consult",
+        "<bot> [--timeout <dur>] (<text>|--file <path|->) [--request-id <uuid>]",
+        "@scout --file -",
+    ),
+    ("bot memory search", "<bot> <query>", "@scout Rust"),
+    (
+        "bot memory forget",
+        "<bot> <fact_or_topic>",
+        "@scout obsolete",
+    ),
     ("status", "", ""),
     ("doctor", "", ""),
     ("hosts list", "[--online]", "--online"),
@@ -149,7 +198,8 @@ fn entry(bin: &str, path: &str, params: &str, example: &str) -> Value {
 
 pub fn topic_help(bin: &str, topic: &str, json: bool) {
     let commands = COMMANDS.iter().filter(|(name, _, _)| {
-        *name == topic
+        topic.is_empty()
+            || *name == topic
             || name
                 .split_once(' ')
                 .is_some_and(|(prefix, _)| prefix == topic)
@@ -175,8 +225,12 @@ pub fn help(bin: &str) {
 }
 
 pub fn guide(bin: &str, topic: Option<&str>, bots: bool) -> Result<Value> {
+    let topic = topic.map(|t| if t == "bots" { "bot" } else { t });
     let mut commands = Vec::new();
     for &(path, params, example) in COMMANDS {
+        if path.starts_with("bot ") && (!bots || crate::restricted()) && topic.is_none() {
+            continue;
+        }
         if topic.is_none_or(|t| t == path || path.starts_with(&format!("{t} "))) {
             commands.push(entry(bin, path, params, example));
         }

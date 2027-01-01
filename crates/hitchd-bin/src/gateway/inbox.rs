@@ -187,6 +187,16 @@ impl GatewayState {
             let mut receipt = None;
             reply = Some(storage.resolve_proposal(params, now, |tx, item| {
                 let (outcome, text) = apply(tx, item)?;
+                if matches!(
+                    item,
+                    InboxItem::BotDraftConfirm {
+                        proposer_bot_id: None,
+                        ..
+                    }
+                ) && thread.0.is_empty()
+                {
+                    return Ok(outcome);
+                }
                 let payload = json!({
                     "source": "system", "tool_name": "needs_you", "text": text,
                     "proposal_id": params.proposal_id, "action": params.action,
@@ -358,7 +368,7 @@ impl GatewayState {
                         .suggested_bot_id
                         .clone()
                         .unwrap_or_else(|| BotId(format!("bot_{}", uuid::Uuid::now_v7())));
-                    bootstrap = Some((bot, &*draft));
+                    bootstrap = Some((bot, &**draft));
                 }
                 thread_id.clone()
             }

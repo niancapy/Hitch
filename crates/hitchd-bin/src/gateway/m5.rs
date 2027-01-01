@@ -619,13 +619,6 @@ impl GatewayState {
                 })
             }
 
-            RpcCall::BotList(_) => encode(self.bots.list_bots().map_err(bot_error)?),
-            RpcCall::BotGet(p) => encode(
-                self.bots
-                    .get_bot(&p.bot_id)
-                    .map_err(bot_error)?
-                    .ok_or_else(|| error(404, "Unknown bot"))?,
-            ),
             RpcCall::BotUpsert(p) => {
                 let prev = self.hub.storage.get_bot(&p.bot_id).map_err(internal)?;
                 let bot = self.bots.upsert_bot(p, now_ms()).map_err(bot_error)?;

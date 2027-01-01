@@ -1488,6 +1488,10 @@ pub(super) fn lody_bot_error(err: OrchestratorError) -> JsonRpcError {
         OrchestratorError::BotMind(BotMindError::CommitNotFound(oid)) => {
             error(404, &format!("Unknown bot mind commit: {oid}"))
         }
+        OrchestratorError::BotMind(BotMindError::SecretDetected) => error(-32602, "SecretDetected"),
+        OrchestratorError::BotMind(BotMindError::ForgottenFactBlocked { .. }) => {
+            error(409, "ForgottenFactBlocked")
+        }
         OrchestratorError::BotMind(BotMindError::Invalid(msg)) => error(-32602, msg),
         OrchestratorError::Invalid(msg) if msg.contains("not found") || msg.contains("unknown") => {
             error(404, msg)
