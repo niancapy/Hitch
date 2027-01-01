@@ -184,7 +184,7 @@ impl GatewayState {
         Ok(())
     }
 
-    pub(super) async fn incoming_chat(
+    pub(in crate::gateway) async fn incoming_chat(
         self: &Arc<Self>,
         route: Route,
         call: RpcCall,

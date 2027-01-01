@@ -8,7 +8,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-fn init_git_repo(root: &Path) {
+pub(super) fn init_git_repo(root: &Path) {
     fs::create_dir_all(root).unwrap();
     let repo = git2::Repository::init(root).unwrap();
     repo.config()
@@ -899,6 +899,18 @@ async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_onl
     assert!(denied.error_summary.unwrap().contains("3B delivery protection"));
     assert_eq!(spawner.count.load(Ordering::SeqCst),0);
     assert!(!repo_b.join("wt_change.txt").exists());
+
+    let implicit = orchestrator.worker_spawn(&scope, WorkerSpawnRequest {
+        prompt: "implicit worktree".into(),
+        node_id: Some(NodeId(b.node.clone())),
+        target_mount_id: Some(MountId("mnt-b-git".into())),
+        adapter: Some(AdapterKind::Codex),
+        ..Default::default()
+    }).await.unwrap();
+    let denied = orchestrator.worker_wait(&scope, &[implicit.run_id], 10_000).await.unwrap().remove(0);
+    assert_eq!(denied.status, WorkerRunStatus::Failed);
+    assert!(denied.error_summary.unwrap().contains("3B delivery protection"));
+    assert_eq!(spawner.count.load(Ordering::SeqCst), 0);
 
     let local = b.state.orchestrator();
     let wt_run = local.worker_spawn(&scope, WorkerSpawnRequest {

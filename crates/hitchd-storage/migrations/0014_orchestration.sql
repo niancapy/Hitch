@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS worker_dispatches (
     explicit_report TEXT,
     mount_id TEXT,
     lease_epoch INTEGER,
+    tree_identity TEXT,
     retry_at INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(controller_node_id,dispatch_id)
 );
@@ -97,7 +98,8 @@ END;
 CREATE TRIGGER IF NOT EXISTS protect_worker_fence BEFORE UPDATE ON mount_exclusive_leases
 WHEN (NEW.holder_run_id<>OLD.holder_run_id OR NEW.lease_epoch<>OLD.lease_epoch)
 AND EXISTS(SELECT 1 FROM worker_dispatches WHERE mount_id=OLD.mount_id
-    AND 'worker-'||run_id=OLD.holder_run_id AND state IN ('running','unverifiable','stopping'))
+    AND 'worker-'||run_id=OLD.holder_run_id AND lease_epoch=OLD.lease_epoch
+    AND state IN ('running','unverifiable','stopping','suspending'))
 BEGIN
     SELECT RAISE(ABORT,'worker exit unverified');
 END;

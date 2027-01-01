@@ -242,24 +242,18 @@ impl GatewayState {
             .await
     }
 
-    pub(super) async fn wake_parents(self: &Arc<Self>, now: i64, window: i64) -> RpcResult<()> {
-        let parents = self.db(|tx| {
+    pub(super) fn due_parents(&self, now: i64, window: i64) -> RpcResult<Vec<ThreadId>> {
+        self.db(|tx| {
             Ok(tx
                 .prepare("SELECT i.parent_thread_id FROM worker_feedback_inbox i JOIN parent_wakeup_batches b
             ON b.parent_thread_id=i.parent_thread_id AND b.batch_id='' WHERE b.hold=0 AND i.owed=1
             GROUP BY i.parent_thread_id HAVING min(i.received_at)<=?1")?
                 .query_map([now - window], |r| Ok(ThreadId(r.get(0)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?)
-        })?;
-        stream::iter(parents)
-            .for_each_concurrent(8, |parent| async move {
-                let _ = self.wake_parent(parent).await;
-            })
-            .await;
-        Ok(())
+        })
     }
 
-    async fn wake_parent(self: &Arc<Self>, parent: ThreadId) -> RpcResult<()> {
+    pub(super) async fn wake_parent(self: &Arc<Self>, parent: ThreadId) -> RpcResult<()> {
         let thread = self.authorize_parent(&parent)?;
         if matches!(
             thread.status,

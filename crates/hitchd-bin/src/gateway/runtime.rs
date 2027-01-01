@@ -635,13 +635,13 @@ impl GatewayState {
         if let Some((tools, _)) = &broker {
             attach_proxy(&mut config, tools, "hitch")?;
         }
-        // A standby has already captured an empty MCP configuration.
         *endpoint = Some(
-            if broker.is_none()
+            if !matches!(broker, Some((_, Some(_))))
                 && let Some(standby) = self.take_standby(&config)?
             {
                 Box::new(
                     standby
+                        .with_session_tools(config.mcp_servers)
                         .open_session(session.handler.clone(), config.model, config.effort)
                         .await
                         .map_err(|err| self.diagnostic("ACP session handshake", err))?,
@@ -1167,7 +1167,7 @@ impl GatewayState {
                 && completed
                 && endpoint.is_some()
                 && !state.remote(&target)
-                && session.tool_broker.lock().unwrap().is_none();
+                && !matches!(*session.tool_broker.lock().unwrap(), Some((_, Some(_))));
             if prewarm {
                 state.prewarm_stdio(&adapter, workspace::root(&thread).unwrap(), effective_mode);
             }

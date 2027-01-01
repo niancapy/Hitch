@@ -148,6 +148,14 @@ async fn matrix(remote_source: bool, remote_target: bool) {
     let thread = call(&mut ws, "thread.create", create).await;
     let thread_id = &thread["result"]["thread_id"];
     assert!(thread_id.is_string(), "{thread}");
+    if remote_source {
+        let hold=call(&mut ws,"orchestrator.hold_set",json!({"parent_thread_id":thread_id,"hold":true})).await;
+        assert_eq!(hold["result"]["hold"],true,"{hold}");
+        let list=call(&mut ws,"orchestrator.tasks_list",json!({"parent_thread_id":thread_id})).await;
+        assert_eq!(list["result"]["hold"],true,"{list}");
+        let clear=call(&mut ws,"orchestrator.hold_set",json!({"parent_thread_id":thread_id,"hold":false})).await;
+        assert_eq!(clear["result"]["hold"],false,"{clear}");
+    }
     let chat = json!({"kind":"chat","thread_id":thread_id});
     let start = call(
         &mut ws,

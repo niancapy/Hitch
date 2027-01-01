@@ -568,6 +568,12 @@ impl StdioAcpEndpoint {
         Ok(self.child.try_wait()?.is_none())
     }
 
+    /// A standby has no session-scoped broker during initialize.
+    pub fn with_session_tools(mut self, servers: Vec<Value>) -> Self {
+        self.quirks.config.mcp_servers = servers;
+        self
+    }
+
     pub async fn open_session(
         mut self,
         permissions: Arc<dyn AcpPermissionHandler>,

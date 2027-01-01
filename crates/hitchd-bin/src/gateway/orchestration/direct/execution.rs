@@ -90,7 +90,7 @@ impl BotToolHandler for Reporter {
                     params![
                         order.id(),
                         self.turn,
-                        if ask { "waiting_reply" } else { "running" },
+                        if ask { "suspending" } else { "running" },
                         serde_json::to_string(&report)?
                     ],
                 )? == 1,
@@ -128,7 +128,7 @@ impl GatewayState {
         })
     }
 
-    pub(super) fn resume_dispatch(
+    pub(super) async fn resume_dispatch(
         self: &Arc<Self>,
         peer: &NodeId,
         id: &str,
@@ -138,14 +138,27 @@ impl GatewayState {
         if reply.trim().is_empty() || reply.len() > 8192 {
             return Err(invalid());
         }
-        let (o, turn, _) = self.bound_dispatch(peer, id)?;
+        let (o, turn, state) = self.bound_dispatch(peer, id)?;
+        if state == "suspending" {
+            self.orchestrator()
+                .wait_for_dispatch_exit(&o.run())
+                .await
+                .map_err(orchestration_error)?;
+        }
         let reply = self.redactor.redact_str(reply);
-        self.db(|tx| {
+        let accepted = self.db(|tx| {
+            if scheduler::queue_full(tx)? {
+                return Ok(false);
+            }
             validate(tx.execute("UPDATE worker_mailbox SET reply=?3,replied_at_ms=?4 WHERE question_id=?1 AND run_id=?2 AND reply IS NULL", params![q, o.run().0, reply, now_ms()])? == 1)?;
             validate(tx.execute("UPDATE worker_dispatches SET state='queued',turn=turn+1,explicit_report=NULL,retry_at=0
                 WHERE dispatch_id=?1 AND state='waiting_reply' AND turn=?2", params![id, turn])? == 1)?;
-            record(tx, &o, turn, o.report(WorkerRunStatus::Queued), false)
+            record(tx, &o, turn, o.report(WorkerRunStatus::Queued), false)?;
+            Ok(true)
         })?;
+        if !accepted {
+            return Err(scheduler::backoff());
+        }
         self.dispatch.notify.notify_one();
         self.orchestrator().notify_change();
         Ok(json!({"replied":true}))
@@ -195,7 +208,7 @@ impl GatewayState {
                     [id],
                 )?;
                 record(tx, &o, turn, o.report(WorkerRunStatus::Cancelled), false)?;
-            } else if status == "running" {
+            } else if matches!(status.as_str(), "running" | "suspending") {
                 tx.execute(
                     "UPDATE worker_dispatches SET state='stopping' WHERE dispatch_id=?1",
                     [id],
@@ -203,7 +216,7 @@ impl GatewayState {
             }
             Ok(status)
         })?;
-        if matches!(status.as_str(), "running" | "waiting_reply") {
+        if matches!(status.as_str(), "running" | "suspending") {
             let scope = CallerScope {
                 parent_thread_id: (o.spec.node == o.spec.parent_host)
                     .then_some(o.spec.parent.clone()),
@@ -328,6 +341,9 @@ impl GatewayState {
             .map(str::to_owned);
         let fallback = sanitize_task_report(fallback, &self.redactor);
         self.db(|tx| {
+            if tx.execute("UPDATE worker_dispatches SET state='waiting_reply',lease_epoch=NULL WHERE dispatch_id=?1 AND turn=?2 AND state='suspending'",params![id,turn])? == 1 {
+                return Ok(());
+            }
             let Some((state, explicit)) = tx
                 .query_row("SELECT state,explicit_report FROM worker_dispatches WHERE dispatch_id=?1 AND turn=?2 AND state IN ('running','stopping')", params![id, turn], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
@@ -339,7 +355,7 @@ impl GatewayState {
             let report = if state == "stopping" {
                 o.report(WorkerRunStatus::Cancelled)
             } else if let Some(raw) = explicit
-                && status != ThreadStatus::Failed
+                && status == ThreadStatus::Completed
             {
                 serde_json::from_str(&raw)?
             } else {
@@ -372,7 +388,9 @@ impl GatewayState {
         self.validate_worker_target(s)?;
         self.registry.ensure_enabled(&s.adapter).map_err(disabled)?;
         self.check_quota(&s.adapter)?;
+        let resume_tree = turn > 1 && s.strategy == Some(WorkspaceStrategyKind::GitWorktree);
         let mut mounted = match &s.mount {
+            _ if resume_tree => None,
             Some(m) => Some(
                 remote::PreparedMountWorkspace::prepare(
                     self,
@@ -385,10 +403,41 @@ impl GatewayState {
             ),
             None => None,
         };
-        let root = mounted
-            .as_ref()
-            .map(|m| m.path().to_path_buf())
-            .unwrap_or_else(|| PathBuf::from(&self.registry.config().worktree_root).join(o.id()));
+        let base = PathBuf::from(&self.registry.config().worktree_root);
+        let root = if let Some(m) = &mut mounted {
+            m.retain_for_delivery();
+            m.path().to_path_buf()
+        } else if resume_tree {
+            base.join(format!("worker-{}", o.run().0))
+        } else {
+            base.join(o.id())
+        };
+        if s.strategy == Some(WorkspaceStrategyKind::GitWorktree) {
+            let mount = self
+                .hub
+                .storage
+                .get_mount(s.mount.as_ref().ok_or_else(invalid)?)
+                .map_err(internal)?
+                .ok_or_else(invalid)?;
+            let source = Path::new(&mount.local_path)
+                .canonicalize()
+                .map_err(internal)?;
+            let tree = root.canonicalize().map_err(internal)?;
+            let git = tree.join(".git");
+            let meta = git.symlink_metadata().map_err(internal)?;
+            if tree
+                != base
+                    .canonicalize()
+                    .map_err(internal)?
+                    .join(format!("worker-{}", o.run().0))
+                || !meta.is_file()
+                || meta.len() > 8192
+            {
+                return Err(error(403, "Invalid worker tree"));
+            }
+            let identity = digest((source, tree, std::fs::read(git).map_err(internal)?));
+            self.db(|tx| validate(tx.execute("UPDATE worker_dispatches SET tree_identity=?2 WHERE dispatch_id=?1 AND state='running' AND (turn=1 OR tree_identity=?2)", params![o.id(),identity])? == 1))?;
+        }
         let mut text = s.prompt.clone();
         if turn > 1 {
             let answers = self.db(|tx| {

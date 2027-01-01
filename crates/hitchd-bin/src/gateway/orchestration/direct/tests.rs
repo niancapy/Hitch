@@ -116,35 +116,37 @@ fn worker_gap_duplicate_ack_and_concurrent_unlock() {
 
 #[test]
 fn worker_restart_freezes_unverified_dispatch_and_lease() {
-    let (tmp, s, o) = fixture();
-    s.submit(o.clone(), vec![]).unwrap();
-    s.claim_orders(0).unwrap();
-    s.admit_order(&o).unwrap();
-    s.db(|tx| {
-        tx.execute(
-            "UPDATE worker_dispatches SET state='running',mount_id='m',lease_epoch=2",
-            [],
-        )?;
-        tx.execute(
-            "INSERT INTO mount_exclusive_leases VALUES('m',?1,'local',2,1)",
-            [format!("worker-{}", o.run().0)],
-        )?;
-        Ok(())
-    })
-    .unwrap();
-    drop(s);
-    let state = Arc::new(GatewayState::open(HitchHomePaths::new(tmp.path())).unwrap());
-    assert!(state.claim_orders(now_ms()).unwrap().is_empty());
-    let again = state.admit_order(&o).unwrap();
-    assert_eq!(again["state"], "unverifiable");
-    assert_eq!(again["run_id"], o.run().0);
-    let transfer = state.hub.storage.transaction(|tx| {
-        Ok(tx.execute(
-            "UPDATE mount_exclusive_leases SET lease_epoch=3,holder_run_id='other'",
-            [],
-        )?)
-    });
-    assert!(transfer.is_err());
+    for prior in ["running", "suspending", "stopping"] {
+        let (tmp, s, o) = fixture();
+        s.submit(o.clone(), vec![]).unwrap();
+        s.claim_orders(0).unwrap();
+        s.admit_order(&o).unwrap();
+        s.db(|tx| {
+            tx.execute(
+                "UPDATE worker_dispatches SET state=?1,mount_id='m',lease_epoch=2",
+                [prior],
+            )?;
+            tx.execute(
+                "INSERT INTO mount_exclusive_leases VALUES('m',?1,'local',2,1)",
+                [format!("worker-{}", o.run().0)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        drop(s);
+        let state = Arc::new(GatewayState::open(HitchHomePaths::new(tmp.path())).unwrap());
+        assert!(state.claim_orders(now_ms()).unwrap().is_empty());
+        let again = state.admit_order(&o).unwrap();
+        assert_eq!(again["state"], "unverifiable");
+        assert_eq!(again["run_id"], o.run().0);
+        let transfer = state.hub.storage.transaction(|tx| {
+            Ok(tx.execute(
+                "UPDATE mount_exclusive_leases SET lease_epoch=3,holder_run_id='other'",
+                [],
+            )?)
+        });
+        assert!(transfer.is_err());
+    }
 }
 
 #[test]
@@ -204,8 +206,8 @@ fn worker_batch_accepts_only_included_watermarks() {
     assert_eq!(owed(), 1);
 }
 
-#[tokio::test]
-async fn worker_hold_window_queue_and_utf8_boundaries() {
+#[test]
+fn worker_hold_window_queue_and_utf8_boundaries() {
     let (_tmp, s, o) = fixture();
     let p = &o.spec.parent;
     s.submit(o.clone(), vec![]).unwrap();
@@ -223,7 +225,11 @@ async fn worker_hold_window_queue_and_utf8_boundaries() {
             )
         })
         .unwrap();
-    s.wake_parents(arrived + 4999, 5000).await.unwrap();
+    assert!(s.due_parents(arrived + 4999, 5000).unwrap().is_empty());
+    assert_eq!(
+        s.due_parents(arrived + 5000, 5000).unwrap(),
+        vec![p.clone()]
+    );
     assert_eq!(s.thread(p).unwrap().last_seq, 0);
     s.db(|tx| {
         tx.execute(
@@ -296,4 +302,156 @@ fn worker_finished_cannot_be_reopened_by_late_packet() {
             .status,
         OrchestrationTaskStatus::Failed
     );
+}
+
+#[tokio::test]
+async fn worker_queue_backpressure_preserves_unanswered_question_and_restart_replays() {
+    let (tmp, s, o) = fixture();
+    s.submit(o.clone(), vec![]).unwrap();
+    s.claim_orders(0).unwrap();
+    s.admit_order(&o).unwrap();
+    let mut ask = o.report(WorkerRunStatus::WaitingReply);
+    ask.pending_question = Some(WorkerQuestion {
+        question_id: "pending".into(),
+        prompt: "keep?".into(),
+        created_at_ms: 1,
+    });
+    s.db(|tx| {
+        tx.execute("UPDATE worker_dispatches SET state='waiting_reply'", [])?;
+        feedback::record(tx, &o, 1, ask, false)
+    })
+    .unwrap();
+    s.orchestration_snapshot(&o.spec.parent, Some(true))
+        .unwrap();
+    for i in 0..scheduler::QUEUE_LIMIT {
+        let mut next = o.clone();
+        next.spec.task_id = i.to_string();
+        s.submit(next.clone(), vec![]).unwrap();
+        s.admit_order(&next).unwrap();
+    }
+    let err = s
+        .resume_dispatch(&o.spec.node, &o.id(), "pending", "yes")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, 429);
+    assert_eq!(err.data.unwrap()["accepted"], false);
+    drop(s);
+    let s = Arc::new(GatewayState::open(HitchHomePaths::new(tmp.path())).unwrap());
+    assert!(s.orchestration_snapshot(&o.spec.parent, None).unwrap().hold);
+    assert!(s.db(scheduler::queue_full).unwrap());
+    let pending = s.unsent(now_ms()).unwrap();
+    assert_eq!(pending.len(), 1);
+    s.push_feedback(pending).await;
+    assert!(s.unsent(i64::MAX - 5000).unwrap().is_empty());
+    assert!(s.due_parents(now_ms() + 5000, 5000).unwrap().is_empty());
+    s.orchestration_snapshot(&o.spec.parent, Some(false))
+        .unwrap();
+    assert_eq!(
+        s.due_parents(now_ms() + 5000, 5000).unwrap(),
+        vec![o.spec.parent.clone()]
+    );
+    s.db(|tx| Ok(tx.execute("UPDATE worker_dispatches SET state='cancelled' WHERE rowid=(SELECT min(rowid) FROM worker_dispatches WHERE state='queued')",[])?)).unwrap();
+    assert_eq!(
+        s.resume_dispatch(&o.spec.node, &o.id(), "pending", "yes")
+            .await
+            .unwrap()["replied"],
+        true
+    );
+    assert!(s.db(scheduler::queue_full).unwrap());
+}
+
+#[test]
+fn worker_wire_uses_phase_two_method_and_forbids_unknown_controls() {
+    use crate::gateway::handoff::{mesh_call, worker_step};
+    let commands = [
+        mesh_call(RpcCall::OrchestratorTasksList(
+            OrchestratorTasksListParams {
+                parent_thread_id: ThreadId("p".into()),
+                target_node_id: None,
+            },
+        ))
+        .unwrap(),
+        mesh_call(RpcCall::OrchestratorHoldSet(OrchestratorHoldSetParams {
+            parent_thread_id: ThreadId("p".into()),
+            target_node_id: None,
+            hold: true,
+        }))
+        .unwrap(),
+        worker_step(json!({"op":"status","dispatch_id":"x"})).unwrap(),
+    ];
+    for command in commands {
+        assert_eq!(json!(command)["method"], "mesh.handoff");
+    }
+    assert!(
+        serde_json::from_value::<scheduler::Command>(
+            json!({"op":"status","dispatch_id":"x","bot_id":"forged"})
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn worker_slow_handshake_does_not_block_other_parent() {
+    use hitchd_acp::{AcpError, AcpSessionConfig, endpoint::AcpEndpoint};
+    use tokio::sync::mpsc;
+
+    struct Slow(mpsc::UnboundedSender<PathBuf>);
+    #[async_trait]
+    impl runtime::EndpointSpawner for Slow {
+        async fn spawn(
+            &self,
+            _: &NodeAgentRegistry,
+            config: AcpSessionConfig,
+            _: Arc<dyn AcpPermissionHandler>,
+        ) -> Result<Box<dyn AcpEndpoint>, AcpError> {
+            self.0.send(config.workspace_root).unwrap();
+            std::future::pending().await
+        }
+    }
+
+    let (_tmp, mut state, mut order) = fixture();
+    let other = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    Arc::get_mut(&mut state).unwrap().spawner = Arc::new(Slow(tx));
+    let mut thread = state.thread(&order.spec.parent).unwrap();
+    let runner = state.clone();
+    let job = tokio::spawn(async move { runner.schedule_workers().await });
+    for idx in 0..2 {
+        if idx == 1 {
+            thread.thread_id = ThreadId("other".into());
+            let root = other.path().join("other");
+            std::fs::create_dir(&root).unwrap();
+            thread.workspace_path = Some(root.display().to_string());
+            state.hub.storage.create_thread(&thread).unwrap();
+            order.spec.parent = thread.thread_id.clone();
+        }
+        state
+            .orchestration_snapshot(&thread.thread_id, Some(true))
+            .unwrap();
+        state.submit(order.clone(), vec![]).unwrap();
+        state.db(|tx| Ok(tx.execute("UPDATE orchestration_tasks SET status='dispatched',retry_at=?1 WHERE parent_thread_id=?2",params![i64::MAX,thread.thread_id.0])?)).unwrap();
+        state
+            .receive_feedback(
+                &order.spec.node,
+                &order.id(),
+                1,
+                order.report(WorkerRunStatus::Completed),
+                false,
+            )
+            .unwrap();
+        state
+            .db(|tx| Ok(tx.execute("UPDATE worker_feedback_inbox SET received_at=0", [])?))
+            .unwrap();
+        state
+            .orchestration_snapshot(&thread.thread_id, Some(false))
+            .unwrap();
+        let started = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(started, Path::new(thread.workspace_path.as_ref().unwrap()));
+    }
+    assert!(rx.try_recv().is_err());
+    job.abort();
+    assert!(job.await.unwrap_err().is_cancelled());
 }

@@ -130,7 +130,7 @@ impl Mesh {
         let req = JsonRpcRequest {
             jsonrpc: JsonRpcVersion::V2,
             id,
-            call,
+            call: super::handoff::mesh_call(call)?,
         };
         match self
             .router
@@ -341,9 +341,6 @@ impl GatewayState {
         }
         if matches!(call, RpcCall::InboxListProposals(_) | RpcCall::InboxResolveProposal(_)) {
             return Err(error(403, "Local owner decisions only"));
-        }
-        if let RpcCall::MeshWorker(value) = call {
-            return self.receive_direct_worker(route, value).await;
         }
         if let RpcCall::MeshHandoff(value) = call {
             return self.incoming_handoff(route,value).await;

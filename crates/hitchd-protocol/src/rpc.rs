@@ -143,9 +143,6 @@ macro_rules! methods {
             #[serde(rename = "mesh.handoff")]
             #[ts(skip)]
             MeshHandoff(Value),
-            #[serde(rename = "mesh.worker")]
-            #[ts(skip)]
-            MeshWorker(Value),
         }
 
         #[derive(TS)]

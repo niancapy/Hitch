@@ -446,6 +446,13 @@ impl PreparedMountWorkspace {
         }
     }
 
+    // A Direct task can resume on another turn. Its tree belongs to the Run until delivery.
+    pub(super) fn retain_for_delivery(&mut self) {
+        if let Self::Worktree(tree) = self {
+            tree.cleaned = true;
+        }
+    }
+
     pub(super) fn path(&self) -> &Path {
         match self {
             Self::Worktree(wt) => &wt.wt_path,
@@ -502,7 +509,7 @@ impl GatewayState {
     ) -> RpcResult<(AcpTurnResult, AttemptReport)> {
         if workspace_target
             .as_ref()
-            .is_some_and(|m| m.workspace_strategy == Some(WorkspaceStrategyKind::GitWorktree))
+            .is_some_and(|m| matches!(m.workspace_strategy, None | Some(WorkspaceStrategyKind::GitWorktree)))
         {
             return Err(delivery_required());
         }
@@ -686,10 +693,10 @@ impl GatewayState {
                 .ok()
                 .flatten()
                 .is_none()
-            || value.get("dispatch_id").is_some()
-            || value
-                .get("worker")
-                .is_some_and(|w| w.get("dispatch_id").is_some())
+            || ["dispatch_id", "parent_thread_id", "parent_host", "controller_node_id", "run_id", "depth"].iter()
+                .any(|key| value.get(*key).is_some() || value["worker"].get(*key).is_some())
+            || ["bot_id", "bot_token", "requested_profile"].iter()
+                .any(|key| value["worker"].get(*key).is_some())
         {
             return;
         }

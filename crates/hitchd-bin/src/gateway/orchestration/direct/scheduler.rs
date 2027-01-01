@@ -1,5 +1,5 @@
 use super::*;
-use hitchd_mesh::relay::Route;
+use crate::gateway::handoff::worker_step;
 use tokio::sync::{Notify, Semaphore};
 
 pub(super) const QUEUE_LIMIT: i64 = 32;
@@ -48,21 +48,29 @@ pub(super) enum Command {
     },
 }
 
+pub(super) fn queue_full(tx: &Transaction) -> DbResult<bool> {
+    Ok(tx.query_row(
+        "SELECT count(*)>=?1 FROM worker_dispatches WHERE state='queued'",
+        [QUEUE_LIMIT],
+        |r| r.get(0),
+    )?)
+}
+
+pub(super) fn backoff() -> JsonRpcError {
+    let mut e = error(429, "Worker queue full");
+    e.data = Some(json!({"accepted":false,"retry_after_ms":1000}));
+    e
+}
+
 impl GatewayState {
     pub(in crate::gateway) async fn receive_direct_worker(
         self: &Arc<Self>,
-        route: Route,
+        peer: &NodeId,
         value: Value,
     ) -> RpcResult<Value> {
-        if !(route.is_direct() || route.is_origin_verified()) {
-            return Err(error(403, "Unverified dispatch"));
-        }
-        self.trusted(&route.origin_node_id)?;
-        self.handle_worker_command(
-            &route.origin_node_id,
-            serde_json::from_value(value).map_err(|_| invalid())?,
-        )
-        .await
+        self.trusted(peer)?;
+        self.handle_worker_command(peer, serde_json::from_value(value).map_err(|_| invalid())?)
+            .await
     }
 
     pub(super) async fn worker_request(
@@ -79,7 +87,7 @@ impl GatewayState {
             .request_with_timeout(
                 peer,
                 transfer,
-                RpcCall::MeshWorker(encode(cmd)?),
+                worker_step(encode(cmd)?)?,
                 Duration::from_secs(4),
             )
             .await
@@ -100,7 +108,7 @@ impl GatewayState {
                 .request_with_timeout(
                     &s.parent_host,
                     JsonRpcId::String(Uuid::new_v4().to_string()),
-                    RpcCall::MeshWorker(encode(check)?),
+                    worker_step(encode(check)?)?,
                     Duration::from_secs(2),
                 )
                 .await?
@@ -185,7 +193,10 @@ impl GatewayState {
                 dispatch_id,
                 question_id,
                 reply,
-            } => self.resume_dispatch(peer, &dispatch_id, &question_id, &reply),
+            } => {
+                self.resume_dispatch(peer, &dispatch_id, &question_id, &reply)
+                    .await
+            }
             Command::Cancel { dispatch_id } => self.cancel_dispatch(peer, &dispatch_id).await,
             Command::Feedback {
                 dispatch_id,
@@ -240,7 +251,7 @@ impl GatewayState {
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM worker_dispatches WHERE dispatch_id=?1)", [&id], |r| r.get(0))? {
                 return Ok(true);
             }
-            if tx.query_row("SELECT count(*) FROM worker_dispatches WHERE state='queued'", [], |r| r.get::<_, i64>(0))? >= QUEUE_LIMIT {
+            if queue_full(tx)? {
                 return Ok(false);
             }
             if s.parent_host != s.node {
@@ -261,9 +272,7 @@ impl GatewayState {
             Ok(true)
         })?;
         if !admitted {
-            let mut e = error(429, "Worker queue full");
-            e.data = Some(json!({"accepted":false,"retry_after_ms":1000}));
-            return Err(e);
+            return Err(backoff());
         }
         self.dispatch.notify.notify_one();
         self.dispatch_status(&s.parent_host, &id, Some(&hash))?
@@ -360,11 +369,6 @@ impl GatewayState {
         })
     }
 
-    fn wakeup_due(&self, now: i64) -> RpcResult<bool> {
-        self.db(|tx| Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM worker_feedback_inbox i JOIN parent_wakeup_batches b
-            ON b.parent_thread_id=i.parent_thread_id AND b.batch_id='' WHERE b.hold=0 AND i.owed=1 AND i.received_at<=?1)", [now - 5000], |r| r.get(0))?))
-    }
-
     // Sleeping questions and accepted remote runs have no timer. A reply or a link change wakes them.
     fn worker_deadline(&self) -> RpcResult<Option<i64>> {
         self.db(|tx| Ok(tx.query_row("SELECT min(due) FROM (
@@ -380,7 +384,8 @@ impl GatewayState {
     pub(in crate::gateway) async fn schedule_workers(self: &Arc<Self>) {
         let mut links = self.mesh.router.link_changes();
         let mut transfers = tokio::task::JoinSet::new();
-        let mut waking = false;
+        let mut wakeups = tokio::task::JoinSet::<RpcResult<()>>::new();
+        let mut waking = std::collections::HashMap::new();
         let mut delay = Some(Duration::ZERO);
         loop {
             let changed = tokio::select! {
@@ -388,18 +393,28 @@ impl GatewayState {
                 _=tokio::time::sleep(delay.unwrap_or_default()), if delay.is_some()=>false,
                 _=self.dispatch.notify.notified()=>false,
                 Some(done)=transfers.join_next(), if !transfers.is_empty()=>{
-                    if let Ok(true)=done {waking=false;continue;}
+                    if !matches!(done,Ok(Ok(()))) {eprintln!("Worker transfer failed");}
                     false
+                }
+                Some(done)=wakeups.join_next_with_id(), if !wakeups.is_empty()=>{
+                    let id = match done {
+                        Ok((id,result)) => {
+                            if let Err(err) = result && !matches!(err.code,409|423|429) {
+                                eprintln!("Worker wakeup deferred ({})",err.code);
+                            }
+                            id
+                        }
+                        Err(err) => { eprintln!("Worker wakeup interrupted"); err.id() }
+                    };
+                    waking.remove(&id);
+                    continue;
                 }
             };
             let now = now_ms();
             if let Ok(due) = self.reconcile_orders(now, changed) {
                 for (o, accepted) in due {
                     let state = self.clone();
-                    transfers.spawn(async move {
-                        let _ = state.send_order(o, true, accepted).await;
-                        false
-                    });
+                    transfers.spawn(async move { state.send_order(o, true, accepted).await });
                 }
             }
             if transfers.len() < 32
@@ -407,10 +422,7 @@ impl GatewayState {
             {
                 for o in due {
                     let state = self.clone();
-                    transfers.spawn(async move {
-                        let _ = state.send_order(o, false, false).await;
-                        false
-                    });
+                    transfers.spawn(async move { state.send_order(o, false, false).await });
                 }
             }
             if transfers.len() < 48
@@ -420,17 +432,25 @@ impl GatewayState {
                 let state = self.clone();
                 transfers.spawn(async move {
                     state.push_feedback(batch).await;
-                    false
+                    Ok(())
                 });
             }
-            let _ = self.start_queued(now).await;
-            if !waking && self.wakeup_due(now).unwrap_or(false) {
-                waking = true;
-                let state = self.clone();
-                transfers.spawn(async move {
-                    let _ = state.wake_parents(now, 5000).await;
-                    true
-                });
+            if let Err(err) = self.start_queued(now).await {
+                eprintln!("Worker dequeue failed ({})", err.code);
+            }
+            match self.due_parents(now, 5000) {
+                Ok(parents) => {
+                    for parent in parents {
+                        if waking.values().any(|id| id == &parent) {
+                            continue;
+                        }
+                        let state = self.clone();
+                        let target = parent.clone();
+                        let handle = wakeups.spawn(async move { state.wake_parent(target).await });
+                        waking.insert(handle.id(), parent);
+                    }
+                }
+                Err(err) => eprintln!("Worker wakeup scan failed ({})", err.code),
             }
             delay = self
                 .worker_deadline()

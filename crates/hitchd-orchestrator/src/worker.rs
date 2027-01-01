@@ -394,8 +394,11 @@ impl WorkerOrchestrator {
                 request.adapter = binding.preferred_adapter;
             }
         } else if let Some(mount_id) = &request.target_mount_id
-            && request.node_id.is_none()
             && let Some(mount) = self.storage.get_mount(mount_id)?
+            && request
+                .node_id
+                .as_ref()
+                .is_none_or(|node| node == &mount.node_id)
         {
             request.node_id = Some(mount.node_id);
             request.workspace_strategy = request.workspace_strategy.or(Some(mount.strategy_kind));
@@ -762,20 +765,24 @@ impl WorkerOrchestrator {
         persisted
     }
 
+    pub async fn wait_for_dispatch_exit(&self, id: &WorkerRunId) -> Result<()> {
+        let mut changes = self.changes.subscribe();
+        while self.active.lock().await.contains_key(id) {
+            changes
+                .changed()
+                .await
+                .map_err(|_| OrchestratorError::Invalid("dispatch closed"))?;
+        }
+        Ok(())
+    }
+
     pub async fn worker_release(&self, scope: &CallerScope, id: &WorkerRunId) -> Result<()> {
         let mut active = self.active.lock().await;
         let mut run = self.authorized(scope, id)?;
         if let Some(stop) = active.get_mut(id).and_then(|entry| entry.stop.take()) {
             let _ = stop.send(());
-            let mut changes = self.changes.subscribe();
             drop(active);
-            while self.active.lock().await.contains_key(id) {
-                changes
-                    .changed()
-                    .await
-                    .map_err(|_| OrchestratorError::Invalid("dispatch closed"))?;
-            }
-            return Ok(());
+            return self.wait_for_dispatch_exit(id).await;
         }
         if !matches!(
             run.status,

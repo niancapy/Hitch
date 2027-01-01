@@ -30,6 +30,7 @@ const usage = input => update({sessionUpdate:"usage_update", input, cost:{amount
 let advertised = false;
 require("node:readline").createInterface({input:process.stdin}).on("line", async line => {
     const {method, id, params} = JSON.parse(line);
+    if (method === "session/new") params.mcpServers = params.mcpServers.map(({name}) => name);
     if (["initialize","session/new","session/set_model"].includes(method))
         fs.appendFileSync(log + ".rpc", JSON.stringify({sessionId,method,params}) + "\n");
     if (method === "session/set_model" && params.modelId === "invalid")
@@ -586,6 +587,7 @@ async fn wave1_hot_turn_prewarms_only_initialize_and_reuses_pid() {
     assert_eq!(calls.len(), 4);
     assert_eq!(calls[3]["method"], "session/new");
     assert_eq!(calls[3]["sessionId"], calls[2]["sessionId"]);
+    assert_eq!(calls[3]["params"]["mcpServers"], json!(["hitch"]));
 }
 
 #[tokio::test]

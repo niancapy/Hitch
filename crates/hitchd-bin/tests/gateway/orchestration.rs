@@ -63,9 +63,10 @@ struct Turn {
     tools: Value,
     prompt: String,
     finish: oneshot::Sender<()>,
+    root: std::path::PathBuf,
 }
 struct Capture(mpsc::UnboundedSender<Turn>);
-struct Agent(mpsc::UnboundedSender<Turn>, Value);
+struct Agent(mpsc::UnboundedSender<Turn>, Value, std::path::PathBuf);
 
 #[async_trait]
 impl EndpointSpawner for Capture {
@@ -91,6 +92,7 @@ impl EndpointSpawner for Capture {
         Ok(Box::new(Agent(
             self.0.clone(),
             config.mcp_servers.into_iter().next().unwrap_or_default(),
+            config.workspace_root,
         )))
     }
 }
@@ -113,6 +115,7 @@ impl AcpEndpoint for Agent {
             self.0
                 .send(Turn {
                     tools: self.1.clone(),
+                    root: self.2.clone(),
                     prompt: text.to_owned(),
                     finish
                 })
@@ -120,7 +123,11 @@ impl AcpEndpoint for Agent {
         );
         let _ = rx.await;
         Ok(AcpTurnResult {
-            stop_reason: AcpStopReason::EndTurn,
+            stop_reason: if text == "abort" {
+                AcpStopReason::Cancelled
+            } else {
+                AcpStopReason::EndTurn
+            },
             final_text: "fallback".into(),
         })
     }
@@ -385,6 +392,9 @@ async fn worker_remote_reconnect_replays_only_receipts() {
             .unwrap();
         storage.upsert_mount(&serde_json::from_value(json!({"mount_id":"remote","project_id":"project","node_id":peer.node,"role":"primary-dev","local_path":mount,"strategy_kind":"git_worktree"})).unwrap()).unwrap();
     }
+    for state in [&server, &peer] {
+        state.hub.storage.upsert_mount(&serde_json::from_value(json!({"mount_id":"exclusive","project_id":"project","node_id":peer.node,"role":"primary-dev","local_path":mount,"strategy_kind":"in_place_exclusive"})).unwrap()).unwrap();
+    }
     let (id, root) = root(&server, &mut rx, &mut ws).await;
     let (proxy, mut tools) = Mcp::connect(&root.tools);
     let mut request = task("remote-task");
@@ -397,8 +407,8 @@ async fn worker_remote_reconnect_replays_only_receipts() {
         )
         .await;
     request["workspace_strategy"] = json!("read_only");
-    let mut other = request.clone();
-    other["task_id"] = json!("ask-then-cancel");
+    let mut other = task("ask-then-cancel");
+    other["target_mount_id"] = json!("exclusive");
     let asking = tools.tool("worker_spawn", other).await;
     let pending = turn(&mut remote).await;
     let (_answer_proxy, mut answer) = Mcp::connect(&pending.tools);
@@ -518,4 +528,60 @@ async fn worker_cancel_is_scoped_and_confirmed_even_on_hold() {
     status(&mut ws, &id, "running", "cancelled").await;
     status(&mut ws, &id, "held", "cancelled").await;
     assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn worker_explicit_success_needs_completed_turn() {
+    let (server, mut rx) = node(m4::fixture(false)).await;
+    let mut ws = server.connect().await;
+    let (id, root) = root(&server, &mut rx, &mut ws).await;
+    let (_proxy, mut tools) = Mcp::connect(&root.tools);
+    for name in ["abort", "timeout"] {
+        tools.tool("worker_spawn", task(name)).await;
+        let child = turn(&mut rx).await;
+        let (_proxy, mut report) = Mcp::connect(&child.tools);
+        report
+            .tool("worker_done", json!({"summary":"not yet verified"}))
+            .await;
+        if name == "abort" {
+            child.finish.send(()).unwrap();
+        }
+        status(&mut ws, &id, name, "cancelled").await;
+    }
+}
+
+#[tokio::test]
+async fn worker_local_worktree_preserved_through_question_and_terminal() {
+    let (server, mut rx) = node(m4::fixture(false)).await;
+    let repo = server.dir.path().join("git-source");
+    bot_bindings::init_git_repo(&repo);
+    server
+        .hub
+        .storage
+        .upsert_project(
+            &serde_json::from_value(json!({"project_id":"project","name":"App"})).unwrap(),
+        )
+        .unwrap();
+    server.hub.storage.upsert_mount(&serde_json::from_value(json!({"mount_id":"tree","project_id":"project","node_id":server.node,"role":"primary-dev","local_path":repo,"strategy_kind":"git_worktree"})).unwrap()).unwrap();
+    let mut ws = server.connect().await;
+    let (id, root) = root(&server, &mut rx, &mut ws).await;
+    let (_proxy, mut tools) = Mcp::connect(&root.tools);
+    let mut request = task("edit");
+    request["target_mount_id"] = json!("tree");
+    let run = tools.tool("worker_spawn", request).await;
+    let child = turn(&mut rx).await;
+    let file = child.root.join("untracked.txt");
+    std::fs::write(&file, "keep").unwrap();
+    let (_proxy, mut report) = Mcp::connect(&child.tools);
+    report.tool("worker_ask", json!({"prompt":"keep?"})).await;
+    let question = tools
+        .tool("worker_inspect", json!({"run_id":run["run_id"]}))
+        .await;
+    tools.tool("worker_reply",json!({"run_id":run["run_id"],"question_id":question["pending_question"]["question_id"],"reply":"yes"})).await;
+    let resumed = turn(&mut rx).await;
+    assert_eq!(child.root, resumed.root);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+    resumed.finish.send(()).unwrap();
+    status(&mut ws, &id, "edit", "succeeded").await;
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "keep");
 }

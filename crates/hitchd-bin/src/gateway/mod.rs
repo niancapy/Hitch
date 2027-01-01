@@ -153,7 +153,7 @@ impl GatewayState {
         storage.transaction(|tx| {
             tx.execute_batch(include_str!("../../../hitchd-storage/migrations/0014_orchestration.sql"))?;
             // A process handle cannot survive the gateway. Never reclaim a possibly live writer.
-            tx.execute_batch("UPDATE worker_dispatches SET state='unverifiable' WHERE state IN ('running','stopping');
+            tx.execute_batch("UPDATE worker_dispatches SET state='unverifiable' WHERE state IN ('running','stopping','suspending');
                               UPDATE orchestration_tasks SET reachability='unreachable',retry_at=0 WHERE status='dispatched';")?;
             Ok(())
         })?;

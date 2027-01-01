@@ -45,8 +45,23 @@ struct Target {
     fallbacks: Vec<ProfileFallbackStep>,
 }
 
+// Unknown RpcCall variants close older transports. An unknown Step returns invalid params.
+pub(super) fn mesh_call(call: RpcCall) -> RpcResult<RpcCall> {
+    match call {
+        RpcCall::OrchestratorTasksList(_) | RpcCall::OrchestratorHoldSet(_) =>
+            Ok(RpcCall::MeshHandoff(encode(Step::ParentV1(encode(call)?))?)),
+        _ => Ok(call),
+    }
+}
+
+pub(super) fn worker_step(value: Value) -> RpcResult<RpcCall> {
+    Ok(RpcCall::MeshHandoff(encode(Step::WorkerV1(value))?))
+}
+
 #[derive(Serialize, Deserialize)]
 enum Step {
+    WorkerV1(Value),
+    ParentV1(Value),
     Prepare(WorkspaceHandoffParams),
     Check {
         source: Prepared,
@@ -672,6 +687,14 @@ impl GatewayState {
             return Err(error(403, "Invalid handoff controller"));
         }
         match serde_json::from_value(value).map_err(|_| invalid())? {
+            Step::ParentV1(command) => {
+                let call = serde_json::from_value(command).map_err(|_| invalid())?;
+                if !matches!(call, RpcCall::OrchestratorTasksList(_) | RpcCall::OrchestratorHoldSet(_)) {
+                    return Err(invalid());
+                }
+                self.incoming_chat(route, call).await
+            }
+            Step::WorkerV1(command) => self.receive_direct_worker(peer, command).await,
             Step::Link { id, receipt } => {
                 self.local(&receipt.from)?;
                 if matches!(
