@@ -65,7 +65,7 @@ pub async fn run(c: &mut Client, a: &Args, home: &HitchHomePaths) -> Result<Opti
             p["body_md"] = json!(a.text().await?);
             p["request_id"] = json!(a.need("request-id")?);
             if let Some(v) = a.get("mention") {
-                p["mentions"] = json!(v.split(',').collect::<Vec<_>>())
+                p["mentions"] = json!(v.split(',').map(str::trim).collect::<Vec<_>>())
             }
             if let Some(v) = a.get("reply-to") {
                 p["reply_to_id"] = json!(v)

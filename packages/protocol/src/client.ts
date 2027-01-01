@@ -234,7 +234,7 @@ export class HitchRpcClient implements RpcClient {
           return;
         case "event.group_resync":
           this.options.onGroupResync?.();
-          break;
+          return;
         case "event.group_updated":
           this.options.onGroupUpdated?.(frame.params);
           return;

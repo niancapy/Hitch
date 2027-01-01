@@ -126,9 +126,20 @@ impl Host {
             .unwrap()
     }
 
+    fn bot_events(&self, home: &ThreadId) -> Vec<ThreadEvent> {
+        let db = &self.server.hub.storage;
+        let bot = db.get_thread(home).unwrap().unwrap().bot_id.unwrap();
+        db.list_threads()
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.bot_id.as_ref() == Some(&bot))
+            .flat_map(|t| db.query_events_after(&t.thread_id, 0, None).unwrap())
+            .collect()
+    }
+
     async fn completed(&self, count: usize) {
         until(|| {
-            self.events()
+            self.bot_events(&self.thread)
                 .iter()
                 .filter(|e| e.event_kind == ThreadEventKind::TurnCompleted)
                 .count()
@@ -136,7 +147,7 @@ impl Host {
         })
         .await;
         assert_eq!(
-            self.events()
+            self.bot_events(&self.thread)
                 .iter()
                 .filter(|e| e.event_kind == ThreadEventKind::TurnStarted)
                 .count(),
@@ -291,6 +302,12 @@ async fn oss_broadcast_targeted_private_log_and_removed_member() {
     let c = cli.turn("换协议").await;
     let (_proxy, mut tools) = a.tools();
     gate(&mut tools, &hitch).await;
+    assert!(hitch.events().is_empty(), "room approval leaked to Home");
+    assert!(hitch.bot_events(&hitch.thread).iter().any(|event| {
+        event.event_kind == ThreadEventKind::ToolResult
+            && event.payload["tool_name"] == "needs_you"
+            && event.payload["text"].as_str().unwrap().contains("批准发版")
+    }));
     let dual = tools
         .tool(
             "msg_send",
@@ -341,6 +358,12 @@ async fn oss_broadcast_targeted_private_log_and_removed_member() {
         .find(|frame| frame["method"] == "event.thread_event")
         .unwrap();
     assert_eq!(delivered["params"]["event"]["thread_id"], json!(cli.thread));
+    assert!(
+        !delivered["params"]["event"]["turn_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("room_")
+    );
     assert_eq!(
         delivered["params"]["event"]["event_kind"],
         "assistant_delta"
@@ -646,10 +669,14 @@ async fn mixed_group_dm_preserves_ancestry_and_three_hop_limit() {
     assert_eq!(report["receipts"][1]["ok"], false, "{report}");
     t.finish.send(()).unwrap();
     let t = c.turn("private question").await;
-    assert!(c.events().iter().any(
-        |e| e.payload["delegation_chain"] == json!(["alpha", "beta"])
-            && e.payload["chain_depth"] == 2
-    ));
+    assert!(
+        c.bot_events(&c.thread)
+            .iter()
+            .any(
+                |e| e.payload["delegation_chain"] == json!(["alpha", "beta"])
+                    && e.payload["chain_depth"] == 2
+            )
+    );
     let (_proxy, mut tools) = t.tools();
     let report = tools
         .tool(
@@ -668,14 +695,7 @@ async fn mixed_group_dm_preserves_ancestry_and_three_hop_limit() {
         )
         .await;
     assert_eq!(report["all_ok"], false, "{report}");
-    assert!(
-        c.server
-            .hub
-            .storage
-            .query_events_after(&fifth, 0, None)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(c.bot_events(&fifth).is_empty());
     t.finish.send(()).unwrap();
     a.completed(1).await;
     b.completed(1).await;
@@ -719,11 +739,7 @@ async fn mixed_group_dm_preserves_ancestry_and_three_hop_limit() {
     t.finish.send(()).unwrap();
     let t = c.turn("last hop").await;
     assert!(
-        c.server
-            .hub
-            .storage
-            .query_events_after(&fourth, 0, None)
-            .unwrap()
+        c.bot_events(&fourth)
             .iter()
             .any(|e| e.payload["text"] == "last hop"
                 && e.payload["delegation_chain"] == json!(["alpha", "beta", "gamma"])
@@ -881,4 +897,141 @@ async fn rooms_cross_room_handoff_preserves_source_budget_and_hold() {
     )
     .await;
     assert!(forwarded.finish.is_closed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rooms_review_group_and_rooted_dm_never_enter_home_history() {
+    let ([mut a, mut b, _c], group) = team(
+        "seats",
+        [("alpha", "Alpha"), ("beta", "Beta"), ("gamma", "Gamma")],
+    )
+    .await;
+    let mut ws = a.server.connect().await;
+    rpc(
+        &mut ws,
+        "group.post_message",
+        json!({"group_id":group,"body_md":"seat question","mentions":["alpha"]}),
+    )
+    .await;
+    let t = a.turn("seat question").await;
+    // Mesh can start delivering while the startup recovery scan is in progress.
+    a.server
+        .state
+        .recover_interrupted_turns_on_startup()
+        .unwrap();
+    assert!(
+        !a.bot_events(&a.thread)
+            .iter()
+            .any(|e| e.event_kind == ThreadEventKind::TurnFailed)
+    );
+    let (_proxy, mut tools) = t.tools();
+    let result = tools
+        .tool(
+            "msg_send",
+            json!({"text":"seat handoff","targets":[{"channel":"bot_dm","id":"beta"}]}),
+        )
+        .await;
+    assert_eq!(result["all_ok"], true, "{result}");
+    t.finish.send(()).unwrap();
+    b.turn("seat handoff").await.finish.send(()).unwrap();
+    for (host, prefix) in [(&a, "room_"), (&b, "room_dm-")] {
+        host.completed(1).await;
+        let mut ws = host.server.connect().await;
+        assert!(host.events().is_empty(), "{prefix} leaked to BotHome");
+        assert!(subscribe(&mut ws, &host.thread, 0).await.is_empty());
+        assert_eq!(
+            cli_workspace::cli(&host.server, &["thread", "show", &host.thread.0]).await,
+            json!([])
+        );
+        let storage = &host.server.hub.storage;
+        let threads = storage.list_threads().unwrap();
+        assert_eq!(threads.len(), 2);
+        let seat = threads.iter().find(|t| t.thread_id != host.thread).unwrap();
+        assert!(
+            storage
+                .query_events_after(&seat.thread_id, 0, None)
+                .unwrap()
+                .iter()
+                .all(|e| e.turn_id.0.starts_with(prefix))
+        );
+        let diff = call(
+            &mut ws,
+            "workspace.diff",
+            json!({"thread_id":seat.thread_id,"turn_id":"unknown"}),
+        )
+        .await;
+        let bind = call(&mut ws,"bot.upsert",json!({"bot_id":seat.bot_id,"name":"Rebound","host_node_id":host.server.node,
+            "visible_nodes":[host.server.node],"default_profile":"profile","home_thread_id":seat.thread_id})).await;
+        assert_eq!(diff["error"]["code"], 404);
+        assert_eq!(bind["error"]["code"], 404);
+        let public = rpc(&mut ws, "thread.list", json!({})).await;
+        assert_eq!(public.as_array().unwrap().len(), 1);
+        assert_eq!(public[0]["thread_id"], json!(host.thread));
+        assert_eq!(
+            call(
+                &mut ws,
+                "thread.subscribe",
+                json!({"thread_id":seat.thread_id,"after_seq":0})
+            )
+            .await["error"]["code"],
+            404
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rooms_held_while_waiting_for_home_does_not_wake_sleeping_recipient() {
+    let ([mut a, mut b, _c], group) = team("wait", [("a", "A"), ("b", "B"), ("c", "C")]).await;
+    let busy = b.start().await;
+    let mut ws = b.server.connect().await;
+    let sleeping = rpc(&mut ws, "bot.sleep", json!({"bot_id":"b"})).await;
+    assert_eq!(sleeping["sleep_status"], "sleeping");
+    rpc(
+        &mut a.server.connect().await,
+        "group.post_message",
+        json!({"group_id":group,"body_md":"relay","mentions":["a"]}),
+    )
+    .await;
+    let first = a.turn("relay").await;
+    let (_proxy, mut tools) = first.tools();
+    let report = tools
+        .tool(
+            "msg_send",
+            json!({"text":"queued","targets":[{"channel":"bot_dm","id":"b"}]}),
+        )
+        .await;
+    assert_eq!(report["all_ok"], true, "{report}");
+    first.finish.send(()).unwrap();
+    let db = rusqlite::Connection::open(a.server.dir.path().join("state.sqlite")).unwrap();
+    let reserved = || {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_group_reservations WHERE bot_id='b' AND active=1)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    until(reserved).await;
+    rpc(
+        &mut ws,
+        "group.update",
+        json!({"group_id":group,"paused":true}),
+    )
+    .await;
+    assert!(reserved());
+    busy.finish.send(()).unwrap();
+    until(|| !reserved()).await;
+    let saved = b
+        .server
+        .hub
+        .storage
+        .get_bot(&BotId("b".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.sleep_status, BotSleepStatus::Sleeping);
+    assert_eq!(
+        saved.last_hlc_key,
+        sleeping["last_hlc_key"].as_str().unwrap()
+    );
+    b.completed(1).await;
 }

@@ -702,6 +702,12 @@ async fn rooms_slug_code_and_ambiguity() {
         json!({"group_id":id,"bot_id":second["bot_id"]}),
     )
     .await;
+    let mixed =
+        json!({"group_id":id, "body_md":"review", "mentions":["ReViEw"],"message_kind":"status"});
+    assert_eq!(
+        call(&mut ws, "group.post_message", mixed).await["error"]["code"],
+        409
+    );
     let err = call(&mut ws, "group.post_message", post).await;
     assert_eq!(err["error"]["code"], 409, "{err}");
     for bot in [&first, &second] {
@@ -877,25 +883,38 @@ async fn rooms_modes_context_isolation_and_retry_after_restart() {
     assert!(prompts[0].contains("room-one"));
     assert!(prompts[1].contains("room-two"));
     assert!(!prompts[1].contains("room-one"));
-    let thread = host
-        .hub
-        .storage
+    let storage = &host.hub.storage;
+    let thread = storage
+        .get_bot(&BotId("alpha".into()))
+        .unwrap()
+        .unwrap()
+        .home_thread_id
+        .unwrap();
+    let seats: Vec<_> = storage
         .list_threads()
         .unwrap()
-        .pop()
-        .unwrap()
-        .thread_id;
+        .into_iter()
+        .filter(|t| t.thread_id != thread)
+        .collect();
+    assert_eq!(seats.len(), 2);
     until(|| {
-        host.hub
-            .storage
-            .query_events_after(&thread, 0, None)
-            .unwrap()
-            .iter()
-            .filter(|e| e.event_kind == ThreadEventKind::TurnCompleted)
-            .count()
-            == 2
+        seats.iter().all(|seat| {
+            storage
+                .query_events_after(&seat.thread_id, 0, None)
+                .unwrap()
+                .iter()
+                .filter(|e| e.event_kind == ThreadEventKind::TurnCompleted)
+                .count()
+                == 1
+        })
     })
     .await;
+    assert!(
+        storage
+            .query_events_after(&thread, 0, None)
+            .unwrap()
+            .is_empty()
+    );
     rpc(&mut ws, "bot.sleep", json!({"bot_id":"alpha"})).await;
     rpc(
         &mut ws,
@@ -1158,4 +1177,98 @@ async fn rooms_confirmed_hold_reclaims_lost_release() {
         })
         .unwrap();
     assert_eq!(row, (1, false));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rooms_review_explicit_mentions() {
+    let a = handoff::node_with_tui().await;
+    let mut ws = a.connect().await;
+    let mut ids = vec![];
+    for slug in ["scout", "alpha"] {
+        let bot = rpc(
+            &mut ws,
+            "bot.create",
+            json!({"name":slug,"slug":slug,"adapter":{"slot":"codex"}}),
+        )
+        .await;
+        ids.push(bot["bot_id"].clone());
+    }
+    let g = rpc(
+        &mut ws,
+        "group.create",
+        json!({"name":"Team","members":["scout","alpha"]}),
+    )
+    .await;
+    let post = cli_workspace::cli(
+        &a,
+        &[
+            "room",
+            "post",
+            "Team",
+            "--mention",
+            "Scout",
+            "--mention",
+            "scout, alpha",
+            "--kind",
+            "status",
+            "check",
+        ],
+    )
+    .await;
+    assert_eq!(post["mentions"], json!(ids));
+    let post = |key: &str| json!({"group_id":g["group_id"], "mentions":[key], "body_md":"check", "message_kind":"status"});
+    for key in ["@All", "@Everyone"] {
+        assert_eq!(
+            rpc(&mut ws, "group.post_message", post(key)).await["mentions"],
+            json!(["all"])
+        );
+    }
+    assert_eq!(
+        call(&mut ws, "group.post_message", post("  ")).await["error"]["code"],
+        -32602
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rooms_review_hold_after_concurrent_default_removal() {
+    let a = node("alpha", &Recorder::default()).await;
+    let mut ws = a.connect().await;
+    let g = rpc(&mut ws,"group.create",json!({"name":"Team","members":["alpha"],"default_bot_id":"alpha","reply_mode":"default_bot"})).await;
+    let id = g["group_id"].as_str().unwrap();
+    // Independent LWW keys can leave a member tombstone ahead of the room metadata.
+    a.hub
+        .storage
+        .transaction(|tx| {
+            assert_eq!(
+                tx.execute(
+                    "UPDATE bot_group_members SET deleted=1 WHERE group_id=? AND member_id='alpha'",
+                    [id]
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    let stale = rpc(&mut ws, "group.get", json!({"group_id":id})).await;
+    assert_eq!(stale["members"], json!([]));
+    assert_eq!(stale["default_bot_id"], "alpha");
+    for p in [
+        json!({"group_id":id,"reply_mode":"default_bot"}),
+        json!({"group_id":id,"default_bot_id":"alpha"}),
+    ] {
+        assert_eq!(call(&mut ws, "group.update", p).await["error"]["code"], 404);
+    }
+    let held = rpc(
+        &mut ws,
+        "group.update",
+        json!({"group_id":id,"paused":true}),
+    )
+    .await;
+    assert_eq!(held["paused"], true);
+    assert!(held["default_bot_id"].is_null());
+    assert_eq!(held["reply_mode"], "mentions");
+    assert_eq!(
+        rpc(&mut ws, "group.get", json!({"group_id":id})).await,
+        held
+    );
 }

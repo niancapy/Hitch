@@ -573,6 +573,9 @@ async fn subscribe(
     params: ThreadSubscribeParams,
 ) -> Result<(), ()> {
     let thread = params.thread_id;
+    if let Err(e) = super::events::require_public_thread(&thread) {
+        return out.reply(id, Err(e)).await;
+    }
     let mut cursor = params.after_seq;
     let owner = match state.chat_owner(&thread) {
         Some(node) => Some(node),

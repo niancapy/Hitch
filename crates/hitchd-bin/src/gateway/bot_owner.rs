@@ -177,6 +177,9 @@ impl GatewayState {
             RpcCall::BotCreate(p) => p.target_node_id.clone().unwrap_or_else(|| host.clone()),
             RpcCall::BotList(p) => p.target_node_id.clone().unwrap_or_else(|| host.clone()),
             RpcCall::BotUpsert(p) => {
+                if let Some(home) = &p.home_thread_id {
+                    super::events::require_public_thread(home)?;
+                }
                 if let Some(old) = self
                     .hub
                     .storage

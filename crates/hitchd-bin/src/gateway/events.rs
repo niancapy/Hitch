@@ -1,5 +1,7 @@
 use super::now_ms;
-use hitchd_protocol::{ThreadEvent, ThreadEventKind, ThreadId, ThreadStatus, TurnId};
+use hitchd_protocol::{
+    ThreadEvent, ThreadEventKind, ThreadId, ThreadStatus, ThreadSummary, TraceId, TurnId,
+};
 use hitchd_storage::{Result, Storage};
 use serde_json::Value;
 use std::{
@@ -7,6 +9,28 @@ use std::{
     sync::{Arc, Mutex, RwLock, Weak},
 };
 use tokio::sync::broadcast;
+
+const ROOM_SEAT: &str = "room_seat_";
+
+pub(super) fn is_room_seat(id: &ThreadId) -> bool {
+    id.0.starts_with(ROOM_SEAT)
+}
+
+pub(super) fn require_public_thread(id: &ThreadId) -> super::RpcResult<()> {
+    if is_room_seat(id) {
+        return Err(super::rpc::error(404, "Unknown thread"));
+    }
+    Ok(())
+}
+
+pub(super) fn turn_thread_id(home: &ThreadSummary, turn: &TurnId) -> ThreadId {
+    let Some(scope) = super::groups::room_scope(turn) else {
+        return home.thread_id.clone();
+    };
+    // A replacement Home must not inherit the former binding's private history.
+    let key = super::orchestration::direct::digest((&home.thread_id, &home.bot_id, scope));
+    ThreadId(format!("{ROOM_SEAT}{key}"))
+}
 
 pub struct ThreadEventHub {
     pub storage: Arc<Storage>,
@@ -25,6 +49,28 @@ impl ThreadEventHub {
             writers: Mutex::default(),
             streams: Mutex::default(),
         }
+    }
+
+    pub(super) fn turn_thread(&self, home: &ThreadSummary, turn: &TurnId) -> Result<ThreadId> {
+        let id = turn_thread_id(home, turn);
+        if id != home.thread_id {
+            // Inbound DMs are persisted before the Home session lock is taken.
+            let writer = self.writer(&id);
+            let _ordered = writer.lock().unwrap();
+            if self.storage.get_thread(&id)?.is_none() {
+                let now = now_ms();
+                self.storage.create_thread(&ThreadSummary {
+                    thread_id: id.clone(),
+                    trace_id: TraceId(uuid::Uuid::new_v4().to_string()),
+                    status: ThreadStatus::Idle,
+                    last_seq: 0,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    ..home.clone()
+                })?;
+            }
+        }
+        Ok(id)
     }
 
     pub fn append(

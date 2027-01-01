@@ -56,7 +56,7 @@ pub fn room_mentions(body: &str) -> Vec<&str> {
         let bytes = text.as_bytes();
         if let Some(&mark @ (b'~' | b'`')) = bytes.first() {
             let width = bytes.iter().take_while(|&&b| b == mark).count();
-            if width >= 3 {
+            if width >= 3 && !(mark == b'`' && text[width..].contains('`')) {
                 match fence {
                     None => {
                         fence = Some((mark, width));
@@ -158,6 +158,18 @@ mod tests {
         assert_eq!(group_reply("  "), None);
         assert_eq!(group_reply("example\nNO_REPLY"), Some("example\nNO_REPLY"));
     }
+    #[test]
+    fn room_leading_inline_triples() {
+        assert_eq!(
+            room_mentions("```code``` @scout 请核查 @all\n@everyone"),
+            ["scout", "all", "everyone"]
+        );
+        assert_eq!(
+            room_mentions("```@hidden``` @scout 请核查\n@all"),
+            ["scout", "all"]
+        );
+    }
+
     #[test]
     fn room_markdown_mentions() {
         assert_eq!(

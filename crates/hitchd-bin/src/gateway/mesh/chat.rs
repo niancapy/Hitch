@@ -146,6 +146,7 @@ impl GatewayState {
             .storage
             .list_threads_by_mount(p.mount_id.as_ref())
             .map_err(internal)?;
+        rows.retain(|t| !crate::gateway::events::is_room_seat(&t.thread_id));
         if let Some(project) = &p.project_id {
             rows.retain(|t| t.project_id.as_ref() == Some(project));
         }

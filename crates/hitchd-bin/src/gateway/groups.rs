@@ -517,15 +517,12 @@ impl GatewayState {
                 BotWake::Group(d) => !self
                     .wake_targets(&self.group(&d.room.message.group_id)?, d)
                     .contains(&id),
-                BotWake::Direct(event, ..) => event.thread_id != thread_id,
+                BotWake::Direct(event, ..) => {
+                    event.thread_id != super::events::turn_thread_id(&thread, &event.turn_id)
+                }
             }
         {
             return Ok(());
-        }
-        if current.sleep_status == BotSleepStatus::Sleeping {
-            let awake = self.bots.wake_bot(&id, now_ms()).map_err(internal)?.bot;
-            self.record_and_broadcast_op("bot", &id.0, "upsert", json!(awake))?;
-            self.bots.publish_update(awake);
         }
         let session = locked.0.clone();
         let (turn, depth, prompt, mind_access_mode) = match &wake {
@@ -575,6 +572,11 @@ impl GatewayState {
         {
             return Ok(());
         }
+        if current.sleep_status == BotSleepStatus::Sleeping {
+            let awake = self.bots.wake_bot(&id, now_ms()).map_err(internal)?.bot;
+            self.record_and_broadcast_op("bot", &id.0, "upsert", json!(awake))?;
+            self.bots.publish_update(awake);
+        }
         let started = self
             .prompt_with_locked_overrides(thread_id.clone(), prompt, overrides, Some(locked))
             .await;
@@ -600,7 +602,7 @@ impl GatewayState {
             let Some(text) = self
                 .hub
                 .storage
-                .group_turn_reply(&thread_id, &turn)
+                .group_turn_reply(&super::events::turn_thread_id(&thread, &turn), &turn)
                 .map_err(internal)?
             else {
                 return Ok(());

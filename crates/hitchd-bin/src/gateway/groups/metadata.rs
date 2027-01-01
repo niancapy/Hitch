@@ -77,13 +77,18 @@ pub(super) fn mentions(
             .into_iter()
             .map(|s| format!("@{s}")),
     ) {
-        let id = if matches!(key.trim_start_matches('@'), "all" | "everyone") {
+        let slug = key.trim_start_matches('@');
+        if slug.trim().is_empty() {
+            return Err(invalid());
+        }
+        let id = if slug.eq_ignore_ascii_case("all") || slug.eq_ignore_ascii_case("everyone") {
             "all".to_owned()
         } else if !key.starts_with('@')
-            && !group
-                .members
-                .iter()
-                .any(|m| m.slug.as_deref() == Some(&key))
+            && !group.members.iter().any(|m| {
+                m.slug
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&key))
+            })
         {
             // Legacy clients also send opaque (possibly inactive) IDs. They cannot wake a non-member.
             key
@@ -110,6 +115,13 @@ fn member_op(
         if delete { "delete" } else { "upsert" },
         encode(m)?,
     ))
+}
+
+fn clear_default(room: &mut RoomRecord) {
+    room.default_bot_id = None;
+    if room.reply_mode == GroupReplyMode::DefaultBot {
+        room.reply_mode = GroupReplyMode::Mentions;
+    }
 }
 
 impl GatewayState {
@@ -299,6 +311,16 @@ impl GatewayState {
                 }
                 if let Some(bot) = p.default_bot_id {
                     g.default_bot_id = (!bot.is_empty()).then_some(bot)
+                } else if let Some(id) = &g.default_bot_id
+                    && !g.members.iter().any(|m| {
+                        m.member.member_kind == GroupMemberKind::Bot && m.member.member_id == *id
+                    })
+                {
+                    // A concurrent member tombstone can precede the metadata change.
+                    if p.reply_mode == Some(GroupReplyMode::DefaultBot) {
+                        return Err(error(404, "Default bot is no longer a member"));
+                    }
+                    clear_default(&mut g);
                 }
                 if let Some(n) = p.max_root_turns {
                     g.max_root_turns = n
@@ -391,10 +413,7 @@ impl GatewayState {
                 };
                 ops.push(member_op(m, true)?);
                 if g.default_bot_id.as_ref() == Some(&m.member.member_id) {
-                    g.default_bot_id = None;
-                    if g.reply_mode == GroupReplyMode::DefaultBot {
-                        g.reply_mode = GroupReplyMode::Mentions
-                    }
+                    clear_default(&mut g);
                     metadata = true;
                 }
                 g

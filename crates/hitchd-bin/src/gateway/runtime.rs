@@ -412,6 +412,7 @@ impl GatewayState {
     }
 
     pub(super) fn thread(&self, id: &ThreadId) -> RpcResult<ThreadSummary> {
+        super::events::require_public_thread(id)?;
         self.hub
             .storage
             .get_thread(id)
@@ -893,7 +894,9 @@ impl GatewayState {
                 .map_err(|err| self.diagnostic("Save thread permissions", err))?;
             *session.mode.lock().unwrap() = mode;
         }
-        let room_turn = super::groups::room_scope(&id).is_some();
+        // The Home owns the endpoint and cancellation. The seat owns the transcript.
+        let event_thread = self.hub.turn_thread(&thread, &id).map_err(internal)?;
+        let room_turn = event_thread != thread_id;
         if room_turn && endpoint.is_some() {
             self.retire_endpoint(&thread_id, &session, &mut endpoint);
         }
@@ -969,12 +972,13 @@ impl GatewayState {
         let binding = resident.then(|| (adapter.clone(), model.clone(), effort.clone()));
         let hot = !remote && replay.is_none();
         let replay = replay.filter(|_| user_message && !overrides.is_continuation);
+        let history = event_thread.clone();
         let preparing_session = session.clone();
         let (mut endpoint, workspace, id, thread, prepared) =
             tokio::task::spawn_blocking(move || {
                 let prepare = || {
                     let hub = &state.hub;
-                    let (text, has_checkpoint) = prompt.prepare(&state, &thread, &id)?;
+                    let (text, has_checkpoint) = prompt.prepare(&state, &thread, &history, &id)?;
                     if remote {
                         state
                             .redactor
@@ -999,7 +1003,7 @@ impl GatewayState {
                         Some(budget) => Some(replay::prompt(
                             &hub.storage,
                             &state.redactor,
-                            &thread.thread_id,
+                            &history,
                             super::groups::room_scope(&id),
                             budget,
                             &prefix,
@@ -1027,7 +1031,7 @@ impl GatewayState {
                         turn_started_payload.text = Some(text.clone());
                     }
                     hub.append(
-                        &thread.thread_id,
+                        &history,
                         &id,
                         Kind::TurnStarted,
                         &json!(turn_started_payload),
@@ -1044,12 +1048,12 @@ impl GatewayState {
                         if overrides.is_continuation {
                             user_payload["continuation"] = json!(true);
                         }
-                        hub.append(&thread.thread_id, &id, Kind::UserMessage, &user_payload)
+                        hub.append(&history, &id, Kind::UserMessage, &user_payload)
                             .map_err(|err| state.diagnostic("Record user message", err))?;
                     }
                     if feedback.is_none() {
                         hub.storage
-                            .update_thread_status(&thread.thread_id, ThreadStatus::Running, now_ms())
+                            .update_thread_status(&history, ThreadStatus::Running, now_ms())
                             .map_err(|err| state.diagnostic("Start turn", err))?;
                     }
                     Ok::<_, JsonRpcError>((text, wire_text, injected_mind))
@@ -1082,7 +1086,7 @@ impl GatewayState {
             let text = wire_text.unwrap_or(text);
             let mut events = TurnEvents::new(EventSink::Thread {
                 hub: hub.clone(),
-                thread: thread_id.clone(),
+                thread: event_thread.clone(),
                 turn: turn.clone(),
             });
             let result = async {
@@ -1143,7 +1147,7 @@ impl GatewayState {
                     };
                     // The timeline hides ModelChanged and joins adjacent assistant chunks.
                     if partial_reply {
-                        hub.append(&thread_id, &turn, Kind::ThoughtDelta, &json!({
+                        hub.append(&event_thread, &turn, Kind::ThoughtDelta, &json!({
                             "text": "429 · Retrying with fallback"
                         })).map_err(internal)?;
                     }
@@ -1159,7 +1163,7 @@ impl GatewayState {
                         state.spawn_session(&thread, &session, &mut endpoint, &slot, config, mind_access_mode).await?;
                     }
                     hub.storage.update_thread_target(&thread_id, &target, &adapter).map_err(internal)?;
-                    hub.append(&thread_id, &turn, Kind::ModelChanged, &json!({
+                    hub.append(&event_thread, &turn, Kind::ModelChanged, &json!({
                         "thread_id": thread_id, "origin_node_id":target, "adapter":adapter, "model":model, "effort":effort
                     })).map_err(internal)?;
                 }
@@ -1202,11 +1206,10 @@ impl GatewayState {
             if prewarm {
                 state.prewarm_stdio(&adapter, workspace::root(&thread).unwrap(), effective_mode);
             }
-            let id = thread_id.clone();
             let persisted = tokio::task::spawn_blocking(move || {
                 let mut workspace = workspace;
                 let mut waiters = None;
-                hub.finish(&id, &turn, outcome, now_ms(), || {
+                hub.finish(&event_thread, &turn, outcome, now_ms(), || {
                     // Handoff waits on the endpoint. Free the root first, then wake queued
                     // work only after the terminal broadcast and publication lock release.
                     waiters = workspace.release();

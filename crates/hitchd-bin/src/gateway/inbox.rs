@@ -116,6 +116,25 @@ impl GatewayState {
         Ok(Value::Null)
     }
 
+    pub(super) fn tool_proposal_origin(
+        &self,
+        home: &ThreadId,
+    ) -> RpcResult<(ProposalId, Option<TurnId>)> {
+        let thread = self.thread(home)?;
+        let turn = self.active_turn(&thread);
+        let id = uuid::Uuid::now_v7();
+        // Approval checks the original Home binding. The opaque ID retains the receipt
+        // destination even if approval comes after a restart or a change of room.
+        let proposal = match &turn {
+            Some(turn) if super::groups::room_scope(turn).is_some() => {
+                let seat = super::events::turn_thread_id(&thread, turn);
+                ProposalId(format!("{}:{id}", seat.0))
+            }
+            _ => ProposalId(id.to_string()),
+        };
+        Ok((proposal, turn))
+    }
+
     pub(super) fn propose(&self, item: InboxItem) -> Result<Value, &'static str> {
         self.propose_with_draft(item, None)
     }
@@ -183,6 +202,13 @@ impl GatewayState {
     ) -> hitchd_orchestrator::Result<InboxResolveProposalResult> {
         let storage = &self.hub.storage;
         let mut reply = None;
+        let seat = params
+            .proposal_id
+            .0
+            .split_once(':')
+            .map(|(id, _)| ThreadId(id.into()))
+            .filter(super::events::is_room_seat);
+        let thread = seat.as_ref().unwrap_or(thread);
         self.hub.commit(thread, || {
             let mut receipt = None;
             reply = Some(storage.resolve_proposal(params, now, |tx, item| {

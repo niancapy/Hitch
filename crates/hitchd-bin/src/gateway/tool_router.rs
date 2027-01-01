@@ -206,6 +206,7 @@ impl BotToolRouter {
         {
             return Err(DENIED);
         }
+        let proposal_origin = || state.tool_proposal_origin(thread_id).map_err(|_| DENIED);
         match tool {
             Tool::MindRead {
                 target,
@@ -303,7 +304,7 @@ impl BotToolRouter {
                             };
                         state.validate_draft(&mut draft)?;
                         state.propose(InboxItem::BotDraftConfirm {
-                            proposal_id: ProposalId(uuid::Uuid::now_v7().to_string()),
+                            proposal_id: proposal_origin()?.0,
                             proposer_bot_id: Some(id.clone()),
                             thread_id: thread_id.clone(),
                             draft: Box::new(draft),
@@ -341,6 +342,7 @@ impl BotToolRouter {
                             )
                             .map_err(|_| DENIED)?;
                         }
+                        let (proposal_id, _) = proposal_origin()?;
                         let (draft, plan) = state
                             .scan_takeover(
                                 id,
@@ -365,7 +367,7 @@ impl BotToolRouter {
                         }
                         state.propose_with_draft(
                             InboxItem::TakeoverConfirm {
-                                proposal_id: ProposalId(uuid::Uuid::now_v7().to_string()),
+                                proposal_id,
                                 bot_id: id.clone(),
                                 thread_id: thread_id.clone(),
                                 plan,
@@ -464,18 +466,16 @@ impl BotToolRouter {
                 {
                     return Err(INVALID);
                 }
-                let proposal_id = ProposalId(uuid::Uuid::now_v7().to_string());
-                let group_turn = state
-                    .active_turn(&state.thread(thread_id).map_err(|_| DENIED)?)
-                    .filter(|turn| {
-                        scope.mind_access_mode == BotMindAccessMode::ReadOnly
-                            && state
-                                .group_turns
-                                .lock()
-                                .unwrap()
-                                .get(turn)
-                                .is_some_and(|chain| chain.is_group)
-                    });
+                let (proposal_id, active) = proposal_origin()?;
+                let group_turn = active.filter(|turn| {
+                    scope.mind_access_mode == BotMindAccessMode::ReadOnly
+                        && state
+                            .group_turns
+                            .lock()
+                            .unwrap()
+                            .get(turn)
+                            .is_some_and(|chain| chain.is_group)
+                });
                 let result = state.propose(InboxItem::DecisionGate {
                     proposal_id: proposal_id.clone(),
                     bot_id: id.clone(),

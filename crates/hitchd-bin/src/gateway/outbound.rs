@@ -76,17 +76,24 @@ impl OutboundChannelAdapter for Builtin {
         let sender = BotId(ctx.sender_bot_id.clone());
         let id = || target_id.unwrap().to_owned();
         let result = match self.channel {
-            Channel::UserDm => self
-                .state
-                .hub
-                .append(
-                    &thread,
-                    &self.turn,
-                    ThreadEventKind::AssistantDelta,
-                    &json!({"text":msg.text, "channel":"user_dm"}),
-                )
-                .map(|e| e.seq.to_string())
-                .map_err(internal),
+            Channel::UserDm => {
+                // An explicit message to the owner has its own public identity.
+                let turn = if super::groups::room_scope(&self.turn).is_some() {
+                    TurnId(Uuid::new_v4().to_string())
+                } else {
+                    self.turn.clone()
+                };
+                self.state
+                    .hub
+                    .append(
+                        &thread,
+                        &turn,
+                        ThreadEventKind::AssistantDelta,
+                        &json!({"text":msg.text, "channel":"user_dm"}),
+                    )
+                    .map(|e| e.seq.to_string())
+                    .map_err(internal)
+            }
             Channel::Group => self
                 .state
                 .post_group_message(
@@ -297,7 +304,8 @@ impl GatewayState {
                 ))
             },
         );
-        let event = self.hub.append(&thread_id,&turn,ThreadEventKind::UserMessage,
+        let event_thread = self.hub.turn_thread(&thread, &turn).map_err(internal)?;
+        let event = self.hub.append(&event_thread,&turn,ThreadEventKind::UserMessage,
             &json!({"channel":"bot_dm","message_kind":dm.message_kind,"sender_id":sender,"chain_depth":dm.chain_depth,"delegation_chain":dm.delegation_chain,"text":self.redactor.redact_str(&dm.text)}))
             .map_err(internal)?;
         if dm.message_kind == GroupMessageKind::Status {
