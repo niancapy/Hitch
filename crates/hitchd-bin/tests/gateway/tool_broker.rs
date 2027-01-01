@@ -282,10 +282,7 @@ async fn daemon_holds_lock_and_serves_scoped_tools_through_real_proxy() {
         .await;
     assert_eq!(pending["status"], "pending_owner_decision");
     assert!(pending["proposal_id"].is_string());
-    for (pack, action, reason) in [
-        ("takeover", "inspect_candidate", "invalid_arguments"),
-        ("group_admin", "group_list", "not_enabled_yet"),
-    ] {
+    for (pack, action, reason) in [("takeover", "inspect_candidate", "invalid_arguments")] {
         mcp.tool("capability_load", json!({"pack":pack})).await;
         mcp.reject(
             "hitch_action",
@@ -294,6 +291,42 @@ async fn daemon_holds_lock_and_serves_scoped_tools_through_real_proxy() {
         )
         .await;
     }
+    let room = group_chat::rpc(&mut ws, "group.create", json!({"name":"Private"})).await;
+    let key = json!({"group_id":room["group_id"]});
+    let action =
+        |name: &str, payload: Value| json!({"pack":"group_admin","action":name,"payload":payload});
+    mcp.tool("capability_load", json!({"pack":"group_admin"}))
+        .await;
+    assert_eq!(
+        mcp.tool("hitch_action", action("group_list", json!({})))
+            .await["groups"],
+        json!([])
+    );
+    for name in ["group_history", "group_members"] {
+        let denied = mcp
+            .request(
+                "tools/call",
+                json!({"name":"hitch_action","arguments":action(name,key.clone())}),
+            )
+            .await;
+        assert_eq!(denied["structuredContent"]["code"], 403, "{denied}");
+        assert_eq!(denied["isError"], true);
+    }
+    let member = json!({"group_id":room["group_id"],"member_kind":"bot","member_id":"owner"});
+    group_chat::rpc(&mut ws, "group.add_member", member.clone()).await;
+    group_chat::rpc(&mut ws,"group.post_message",json!({"group_id":room["group_id"],"message_kind":"status","body_md":"ok sk-fixture123456"})).await;
+    assert_eq!(
+        mcp.tool("hitch_action", action("group_members", key.clone()))
+            .await["members"][0]["member_id"],
+        "owner"
+    );
+    let history = mcp
+        .tool("hitch_action", action("group_history", key.clone()))
+        .await;
+    assert_eq!(history["messages"][0]["body_md"], "ok [REDACTED]");
+    group_chat::rpc(&mut ws, "group.remove_member", member).await;
+    mcp.reject("hitch_action", action("group_history", key), "scope_denied")
+        .await;
     let sent = mcp
         .tool(
             "msg_send",

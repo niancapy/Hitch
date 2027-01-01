@@ -67,8 +67,17 @@ applies_to:
 - `bot.list` 可限定节点，缺省汇总在线宿主，单台宿主拒绝访问不影响其余节点。解析时优先使用记录 ID，显式 `@slug` 按句柄查找。跨机同名返回 409 和候选 ID，已知宿主不可用时拒绝按句柄猜测目标。远端失败不在本机创建替代记录。
 - `bot.send` 的 `send` 和 `ask` 共用持久化 BotHome。`request_id` 按来源节点和归一化的小写 UUID 去重，宿主只保存请求摘要与回执，冲突或未决时返回 409。控制端使用回执中的线程和轮次，通过 `thread.subscribe` 按序号回放并跟踪终态。跨机仅允许读取宿主确认绑定的 BotHome 或本请求端发起的咨询。宿主确认 Bot 已删除时，404 附带 `thread_missing`。控制端收到此标记、撤权 403 或咨询过期 404 后停止轮询并向等待方发送 `event.thread_deleted`。撤权仅终止订阅，普通离线 404 保留 BotHome 游标供重连。
 - [只读咨询](../../../crates/hitchd-bin/src/gateway/consult.rs) 在临时目录启动独立 ACP 会话，仅注入冷启动上下文与只读约束，不连接 Bot 工具代理，权限申请统一返回 `reject_once`。咨询正文及事件不写入 BotHome，回复上限 1 MiB，运行上限 10 分钟，终态后保留 5 分钟内存回放。先给 ACP 端点最多 5 秒关闭，再释放临时目录。
-- `msg_send` 在群聊与私聊间沿用同一 `delegation_chain`，网关逐跳追加发送者。两端复核长度等于深度、链尾等于认证发送者。私聊要求全链无重复且不含目标 Bot，累计最多三跳。纯群聊仍允许往返，深度 4 只投递、不唤醒。
+- `msg_send` 在群聊与私聊间沿用同一 `delegation_chain`，网关逐跳追加发送者。两端复核长度等于深度、链尾等于认证发送者。私聊要求全链无重复且不含目标 Bot，累计最多三跳。群聊跳过已在链上的 Bot，深度 4 只投递、不唤醒。
 - 群聊实时投递和断线同步共用 Mesh 内部消息，主人 RPC 和 UI 事件只返回原群消息。多跳路由随提及列表原子保存在 `mentions_json` 对象中，兼容读取旧数组。首跳可从认证发送者还原，更早版本缺少完整链的多跳历史只回放、不触发自动委派。
+
+## 跨设备 Room
+
+- [群元数据](../../../crates/hitchd-bin/src/gateway/groups/metadata.rs) 沿用 `group.*`。迁移 0017 保留旧简介和墓碑。创建、更新、删除与增删成员、静音通过同一 SQLite 事务写入 HLC 日志和投影。按 ID 或句柄选择成员，群内保留绑定的宿主和句柄。重名时用候选 ID 消歧。`group.update/delete` 可带 `expected_last_hlc_key`，版本不符返回 409。删除保留历史并从列表移除。关停 Bot 时群 RPC 返回 -32004。
+- 主人正文的 `@slug`、`@all`、`@everyone` 与显式提及合并，跳过代码。旧客户端的裸 ID 仍可存档，只有活跃未静音成员才能被唤醒。无提及时 `all` 延续原有广播行为，`mentions` 静默，`default_bot` 仅触发指定成员。Bot 发言只看显式提及。`message_kind` 缺省 `message`，可选 `question`、`handoff`、`status`。状态只归档与广播。群工具仅对调用者当前所在群开放，历史最多 50 条。
+- [投递与恢复](../../../crates/hitchd-bin/src/gateway/groups/history.rs) 按来源节点及群保存时间与消息 ID。实时消息不推进补拉游标。补拉新消息和游标同事务，单条拒收可越过，错源、错群、乱序和存储失败停页。发帖 `request_id` 与摘要随消息保存，重试复用原回执，异参返回 409。`seq` 按本机入库顺序递增，跨机按消息 ID 去重。
+- [轮次控制](../../../crates/hitchd-bin/src/gateway/groups/control.rs) 沿用已认证 Mesh 内部请求，未获得根节点预留时禁止执行。每根默认 12 轮，按触发消息、宿主和 Bot 去重计数，超限写一次系统提示。暂停和删除按轮次 ID 取消，等待本机和成员宿主确认，失联时报错，已提交的暂停和墓碑保留。恢复前重新确认。暂停期间仍收发，旧批次补拉不触发新轮。
+- 群轮次复用 BotHome 的宿主绑定与互斥锁。群 ID 写入轮次标识，ACP 端点和工具代理在群轮次边界退役，冷启动只重放同群历史。重启时中断的群轮次只退役，不走 Home 的自动续跑。普通 Direct 列表不会新增内部线程。
+- [CLI](../../../crates/hitchd-bin/src/cli/rooms.rs) 的 `room` 和 `group` 共用命令目录，详见 `hitch skills get rooms`。例如 `hitch room post Team --kind status --file -` 和 `hitch group messages Team --watch --since 0 --timeout 30s`。监听按行输出 JSON，15 秒保活写 stderr，超时退出 124。收到 `event.group_resync` 或重连时从已输出序号补拉。TS 客户端通过 `onGroupResync` 通知调用者刷新列表和消息。
 
 ## 常驻 Bot、L0/L1/L2 与 SHA-256 防重注入
 

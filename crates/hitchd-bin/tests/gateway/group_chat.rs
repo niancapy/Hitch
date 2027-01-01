@@ -142,6 +142,22 @@ async fn disabled_gateway_preserves_sleeping_bots_without_resuming_their_turns()
         ("bot.wake", json!({"bot_id":"alpha"})),
         ("bot.mind_history", json!({"bot_id":"alpha"})),
         ("group.list", json!({})),
+        ("group.create", json!({"name":"g"})),
+        ("group.get", json!({"group_id":"g"})),
+        ("group.update", json!({"group_id":"g","paused":true})),
+        ("group.delete", json!({"group_id":"g"})),
+        ("group.add_member", json!({"group_id":"g","slug":"bot"})),
+        ("group.remove_member", json!({"group_id":"g","bot_id":"b"})),
+        (
+            "group.set_member_muted",
+            json!({"group_id":"g","slug":"bot","muted":true}),
+        ),
+        (
+            "group.post_message",
+            json!({"group_id":"g","body_md":"ok","message_kind":"status"}),
+        ),
+        ("group.list_messages", json!({"group_id":"g"})),
+        ("group.sync_since", json!({"group_id":"g"})),
         ("takeover.list", json!({})),
         ("inbox.list_proposals", json!({})),
         ("thread.prompt", json!({"thread_id":id, "text":"wake"})),
@@ -275,6 +291,10 @@ async fn group_chat_three_hosts_sync_wake_redact_and_recover() {
     )
     .await;
     assert_eq!(all, json!(expected));
+    let cursor = || {
+        c.hub.storage.transaction(|tx|Ok(tx.query_row("SELECT message_id FROM bot_group_sync_cursors WHERE peer_node_id=? AND group_id=?",rusqlite::params![a.node,id.as_str().unwrap()],|row|row.get::<_,String>(0))?)).unwrap()
+    };
+    assert_eq!(cursor(), expected.last().unwrap()["message_id"]);
     assert_eq!(
         logs.each_ref().map(|log| log.0.lock().unwrap().len()),
         [1, 2, 2]
@@ -350,7 +370,11 @@ async fn group_chat_removed_sender_does_not_block_replay() {
     assert_eq!(rows.len(), 4);
     assert_eq!(rows[1], first);
     assert_eq!(rows[2], missed);
-    assert_eq!(json!(rows[3]), second);
+    let second: RoomMessage = serde_json::from_value(second).unwrap();
+    assert_eq!(rows[3], second.message);
+    assert_eq!(second.message_kind, GroupMessageKind::Message);
+    assert_eq!(second.root_id.as_ref(), Some(&rows[3].message_id));
+    assert_eq!(second.seq, 5);
     until(|| !log.0.lock().unwrap().is_empty()).await;
     let prompts = log.0.lock().unwrap();
     assert_eq!(prompts.len(), 1);
@@ -510,5 +534,506 @@ async fn cli_default_bots_and_legacy_config() {
     assert_eq!(
         call(&mut server.connect().await, "bot.list", json!({})).await["error"]["code"],
         -32004
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rooms_three_hosts_crud_mentions_and_fuse() {
+    let logs = [
+        Recorder::default(),
+        Recorder::default(),
+        Recorder::default(),
+    ];
+    let a = node("alpha", &logs[0]).await;
+    let b = node("beta", &logs[1]).await;
+    let c = node("gamma", &logs[2]).await;
+    let mut ws = a.connect().await;
+    for peer in [&b, &c] {
+        mesh::pair(&mut peer.connect().await, &a).await;
+    }
+    until(|| a.hub.storage.list_bots().unwrap().len() == 3).await;
+    let room = rpc(
+        &mut ws,
+        "group.create",
+        json!({"name":"Review","members":["alpha","beta","gamma"],"max_root_turns":1}),
+    )
+    .await;
+    assert_eq!(room["members"].as_array().unwrap().len(), 3);
+    let id = &room["group_id"];
+    let key = json!({"group_id":id});
+    rpc(
+        &mut ws,
+        "group.set_member_muted",
+        json!({"group_id":id,"bot_id":"gamma","muted":true}),
+    )
+    .await;
+    rpc(
+        &mut ws,
+        "group.update",
+        json!({"group_id":id,"name":"New","paused":true,"description":"hold"}),
+    )
+    .await;
+    for peer in [&b, &c] {
+        let mut remote = peer.connect().await;
+        timeout(Duration::from_secs(6), async {
+            loop {
+                let r = call(&mut remote, "group.get", key.clone()).await;
+                let g = &r["result"];
+                if g["paused"] == true && g["members"][2]["muted"] == true {
+                    assert_eq!(g["name"], "New");
+                    assert_eq!(g["max_root_turns"], 1);
+                    assert_eq!(g["members"][1]["bot_host_node_id"], b.node);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    rpc(
+        &mut ws,
+        "group.post_message",
+        json!({"group_id":id,"body_md":"@all held"}),
+    )
+    .await;
+    rpc(
+        &mut ws,
+        "group.update",
+        json!({"group_id":id,"paused":false}),
+    )
+    .await;
+    let s = rpc(
+        &mut ws,
+        "group.post_message",
+        json!({"group_id":id,"body_md":"@everyone quiet","message_kind":"status"}),
+    )
+    .await;
+    assert_eq!(s["mentions"], json!(["all"]));
+    assert_eq!(s["message_kind"], "status");
+    let root = rpc(
+        &mut ws,
+        "group.post_message",
+        json!({"group_id":id,"body_md":"@all go"}),
+    )
+    .await;
+    let group: GroupId = serde_json::from_value(id.clone()).unwrap();
+    until(|| {
+        messages(&a, &group).len() == 4 && logs.iter().any(|l| !l.0.lock().unwrap().is_empty())
+    })
+    .await;
+    for host in [&a, &b, &c] {
+        until(|| messages(host, &group).len() == 4).await;
+        let rows = rpc(
+            &mut host.connect().await,
+            "group.list_messages",
+            key.clone(),
+        )
+        .await;
+        let hints: Vec<_> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["sender_kind"] == "system")
+            .collect();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0]["reply_to_id"], root["message_id"]);
+    }
+    let prompts: Vec<_> = logs
+        .iter()
+        .flat_map(|l| l.0.lock().unwrap().clone())
+        .collect();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("@all go"));
+    assert_eq!(
+        rpc(&mut ws, "group.delete", key.clone()).await["deleted"],
+        true
+    );
+    for host in [&a, &b, &c] {
+        until(|| {
+            host.hub
+                .storage
+                .list_groups(Some(&group))
+                .unwrap()
+                .is_empty()
+        })
+        .await;
+        assert_eq!(
+            call(&mut host.connect().await, "group.get", key.clone()).await["error"]["code"],
+            404
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rooms_slug_code_and_ambiguity() {
+    let a = handoff::node_with_tui().await;
+    let b = handoff::node_with_tui().await;
+    let mut ws = a.connect().await;
+    let p = json!({"name":"Review","slug":"review","adapter":{"slot":"codex"}});
+    let first = rpc(&mut ws, "bot.create", p.clone()).await;
+    let second = rpc(&mut b.connect().await, "bot.create", p).await;
+    mesh::pair(&mut ws, &b).await;
+    until(|| a.hub.storage.list_bots().unwrap().len() == 2).await;
+    let room = rpc(
+        &mut ws,
+        "group.create",
+        json!({"name":"Code","members":[first["bot_id"]]}),
+    )
+    .await;
+    let id = &room["group_id"];
+    let post = json!({"group_id":id,"body_md":"你@review看 `@ghost` x@email.test\n```rust\n@unknown\n```","message_kind":"status","mentions":[first["bot_id"]]});
+    assert_eq!(
+        rpc(&mut ws, "group.post_message", post.clone()).await["mentions"],
+        json!([first["bot_id"]])
+    );
+    assert_eq!(
+        call(
+            &mut ws,
+            "group.post_message",
+            json!({"group_id":id,"body_md":"@ghost"})
+        )
+        .await["error"]["code"],
+        404
+    );
+    rpc(
+        &mut ws,
+        "group.add_member",
+        json!({"group_id":id,"bot_id":second["bot_id"]}),
+    )
+    .await;
+    let err = call(&mut ws, "group.post_message", post).await;
+    assert_eq!(err["error"]["code"], 409, "{err}");
+    for bot in [&first, &second] {
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(bot["bot_id"].as_str().unwrap())
+        );
+    }
+    assert_eq!(
+        rpc(&mut ws, "group.list_messages", json!({"group_id":id}))
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rooms_cli_and_group_alias() {
+    use cli_workspace::cli;
+    let a = handoff::node_with_tui().await;
+    cli(
+        &a,
+        &[
+            "bot",
+            "create",
+            "--name",
+            "Scout",
+            "--slug",
+            "scout",
+            "--adapter",
+            "codex",
+        ],
+    )
+    .await;
+    for cmd in ["room", "group"] {
+        let g = cli(
+            &a,
+            &[
+                cmd,
+                "create",
+                "--name",
+                "Team",
+                "--members",
+                "scout",
+                "--reply-mode",
+                "bot",
+                "--default-bot",
+                "@scout",
+                "--max-turns",
+                "3",
+            ],
+        )
+        .await;
+        assert_eq!(g["reply_mode"], "default_bot");
+        let id = g["group_id"].as_str().unwrap();
+        assert_eq!(cli(&a, &[cmd, "list"]).await[0]["group_id"], id);
+        assert_eq!(
+            cli(&a, &[cmd, "show", "Team"]).await["members"][0]["slug"],
+            "scout"
+        );
+        assert_eq!(
+            cli(
+                &a,
+                &[
+                    cmd,
+                    "update",
+                    id,
+                    "--description",
+                    "Review",
+                    "--reply-mode",
+                    "all"
+                ]
+            )
+            .await["description"],
+            "Review"
+        );
+        for (action, paused) in [("pause", true), ("resume", false)] {
+            assert_eq!(cli(&a, &[cmd, action, id]).await["paused"], paused);
+        }
+        for (action, muted) in [("mute", true), ("unmute", false)] {
+            assert_eq!(
+                cli(&a, &[cmd, "member", action, id, "@scout"]).await["members"][0]["muted"],
+                muted
+            );
+        }
+        assert_eq!(
+            cli(&a, &[cmd, "member", "remove", id, "scout"]).await["members"],
+            json!([])
+        );
+        assert_eq!(
+            cli(&a, &[cmd, "member", "add", id, "scout"]).await["members"][0]["slug"],
+            "scout"
+        );
+        let rid = uuid::Uuid::new_v4().to_string();
+        let args = [
+            cmd,
+            "post",
+            id,
+            "--mention",
+            "scout",
+            "--mention",
+            "all",
+            "--kind",
+            "status",
+            "--request-id",
+            &rid,
+            "update",
+        ];
+        let m = cli(&a, &args).await;
+        assert_eq!(cli(&a, &args).await["message_id"], m["message_id"]);
+        let rows = cli(&a, &[cmd, "messages", id, "--since", "0", "--limit", "1"]).await;
+        assert_eq!(rows[0]["message_kind"], "status");
+        assert_eq!(rows[0]["message_id"], m["message_id"]);
+        assert_eq!(cli(&a, &[cmd, "delete", id]).await["deleted"], true);
+    }
+    let skills = cli(&a, &["skills", "get", "rooms"]).await;
+    let ctx = cli(&a, &["agent-context"]).await;
+    for sub in [
+        "list",
+        "show",
+        "create",
+        "update",
+        "member add",
+        "member remove",
+        "member mute",
+        "member unmute",
+        "post",
+        "messages",
+        "pause",
+        "resume",
+        "delete",
+    ] {
+        let row = skills["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["path"] == format!("room {sub}"))
+            .unwrap();
+        assert!(ctx["commands"].as_array().unwrap().contains(row));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rooms_modes_context_isolation_and_retry_after_restart() {
+    let log = Recorder::default();
+    let host = node("alpha", &log).await;
+    let mut ws = host.connect().await;
+    let create = |name: &str, mode: &str| json!({"name":name,"reply_mode":mode,"members":["alpha"],"default_bot_id":"alpha"});
+    let one = rpc(&mut ws, "group.create", create("One", "mentions")).await;
+    let two = rpc(&mut ws, "group.create", create("Two", "default_bot")).await;
+    let post = |g: &Value, text: &str| json!({"group_id":g["group_id"],"body_md":text});
+    rpc(&mut ws, "group.post_message", post(&one, "unaddressed")).await;
+    rpc(
+        &mut ws,
+        "group.post_message",
+        post(&one, "@alpha answer-me room-one"),
+    )
+    .await;
+    let first: GroupId = serde_json::from_value(one["group_id"].clone()).unwrap();
+    until(|| messages(&host, &first).len() == 3).await;
+    rpc(&mut ws, "bot.sleep", json!({"bot_id":"alpha"})).await;
+    let mut question = post(&two, "room-two");
+    question["request_id"] = json!(uuid::Uuid::new_v4().to_string());
+    let receipt = rpc(&mut ws, "group.post_message", question.clone()).await;
+    until(|| log.0.lock().unwrap().len() == 2).await;
+    let prompts = log.0.lock().unwrap().clone();
+    assert!(prompts[0].contains("room-one"));
+    assert!(prompts[1].contains("room-two"));
+    assert!(!prompts[1].contains("room-one"));
+    let thread = host
+        .hub
+        .storage
+        .list_threads()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .thread_id;
+    until(|| {
+        host.hub
+            .storage
+            .query_events_after(&thread, 0, None)
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_kind == ThreadEventKind::TurnCompleted)
+            .count()
+            == 2
+    })
+    .await;
+    rpc(&mut ws, "bot.sleep", json!({"bot_id":"alpha"})).await;
+    rpc(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":thread,"text":"private"}),
+    )
+    .await;
+    until(|| log.0.lock().unwrap().len() == 3).await;
+    assert!(!log.0.lock().unwrap()[2].contains("room-two"));
+    drop(ws);
+    let dir = host.shutdown().await;
+    let state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    let host = Server::bind(dir, state).await;
+    let mut ws = host.connect().await;
+    assert_eq!(
+        rpc(&mut ws, "group.post_message", question.clone()).await,
+        receipt
+    );
+    question["body_md"] = json!("different");
+    assert_eq!(
+        call(&mut ws, "group.post_message", question).await["error"]["code"],
+        409
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rooms_watch_replays_then_streams_until_timeout() {
+    use hitchd_acp::process_cage::{ManagedChild, ManagedCommandSpec};
+    use tokio::io::AsyncBufReadExt;
+    let host = handoff::node_with_tui().await;
+    let mut ws = host.connect().await;
+    let g = rpc(&mut ws, "group.create", json!({"name":"Updates"})).await;
+    let id = g["group_id"].as_str().unwrap();
+    let command = || {
+        ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+            .env("HITCH_HOME", host.dir.path())
+            .cwd(host.dir.path())
+            .arg("--json")
+    };
+    let mut write = ManagedChild::spawn(
+        command().args(["room", "post", id, "--file", "-", "--kind", "status"]),
+    )
+    .unwrap();
+    write
+        .take_stdin()
+        .unwrap()
+        .write_all(b"first")
+        .await
+        .unwrap();
+    let out = write
+        .wait_with_output_timeout(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(out.status.success());
+    let first: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mut watch = ManagedChild::spawn(command().args([
+        "group",
+        "messages",
+        id,
+        "--watch",
+        "--limit",
+        "1",
+        "--timeout",
+        "2s",
+    ]))
+    .unwrap();
+    let mut lines = tokio::io::BufReader::new(watch.take_stdout().unwrap()).lines();
+    let read = |s: String| serde_json::from_str::<Value>(&s).unwrap();
+    let row = read(lines.next_line().await.unwrap().unwrap());
+    assert_eq!(row["body_md"], "first");
+    assert_eq!(row["message_id"], first["message_id"]);
+    let second = cli_workspace::cli(
+        &host,
+        &[
+            "room",
+            "post",
+            id,
+            "--kind",
+            "question",
+            "--reply-to",
+            first["message_id"].as_str().unwrap(),
+            "second",
+        ],
+    )
+    .await;
+    let row = read(lines.next_line().await.unwrap().unwrap());
+    assert_eq!(row["message_id"], second["message_id"]);
+    assert_eq!(row["reply_to_id"], first["message_id"]);
+    assert_eq!(row["seq"], 2);
+    let end = read(lines.next_line().await.unwrap().unwrap());
+    assert_eq!(end["error"]["code"], "TIMEOUT");
+    assert_eq!(watch.wait().await.unwrap().code(), Some(124));
+}
+
+#[tokio::test]
+async fn rooms_v16_upgrade_keeps_history_and_cursor_on_reopen() {
+    use hitchd_storage::{SecretRedactor, Storage};
+    #[path = "../../../hitchd-storage/migrations/mod.rs"]
+    mod migrations;
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("state.sqlite")).unwrap();
+    for sql in &migrations::MIGRATIONS[..16] {
+        db.execute_batch(sql).unwrap();
+    }
+    db.execute_batch("PRAGMA user_version=16;
+        INSERT INTO bot_groups(group_id,name,description,created_at_ms) VALUES('g','Legacy','keep',1);
+        INSERT INTO bot_group_messages(message_id,group_id,sender_kind,sender_id,sender_name,body_md,origin_node_id,created_at_ms)
+            VALUES('m','g','human','owner','Owner','legacy','remote',2);").unwrap();
+    {
+        let store = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO bot_group_sync_cursors VALUES('remote','g',2,'m')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let _store = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+            .unwrap(),
+        17
+    );
+    let row=db.query_row("SELECT description,reply_mode,max_root_turns,paused,message_kind,seq,body_md,c.message_id
+        FROM bot_groups JOIN bot_group_messages m USING(group_id) JOIN bot_group_sync_cursors c USING(group_id)",[],|r|
+        Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?,r.get::<_,bool>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?))).unwrap();
+    assert_eq!(
+        row,
+        (
+            "keep".into(),
+            "all".into(),
+            12,
+            false,
+            "message".into(),
+            1,
+            "legacy".into(),
+            "m".into()
+        )
     );
 }

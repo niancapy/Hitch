@@ -4,6 +4,35 @@ pub const GLOBALS: &str = "--home <dir> --listen <addr> --json --full --timeout 
 
 // The parser and the two discovery commands share this list.
 pub const COMMANDS: &[(&str, &str, &str)] = &[
+    ("room list", "", ""),
+    ("room show", "<room>", "Team"),
+    (
+        "room create",
+        "--name <name> [--description <desc>] [--members <csv>] [--reply-mode mentions|all|bot] [--default-bot <bot>] [--max-turns <n>]",
+        "--name Team --members scout",
+    ),
+    (
+        "room update",
+        "<room> [--name <name>] [--description <desc>] [--reply-mode mentions|all|bot] [--default-bot <bot>] [--max-turns <n>]",
+        "Team --max-turns 6",
+    ),
+    ("room pause", "<room>", "Team"),
+    ("room resume", "<room>", "Team"),
+    ("room delete", "<room>", "Team"),
+    ("room member add", "<room> <bot>", "Team scout"),
+    ("room member remove", "<room> <bot>", "Team scout"),
+    ("room member mute", "<room> <bot>", "Team scout"),
+    ("room member unmute", "<room> <bot>", "Team scout"),
+    (
+        "room post",
+        "<room> [--mention <bot|all>...] [--reply-to <msg_id>] [--kind message|question|handoff|status] [--request-id <uuid>] (<text>|--file <path|->)",
+        "Team --mention scout --file -",
+    ),
+    (
+        "room messages",
+        "<room> [--limit <n>] [--since <seq>] [--watch] [--timeout <dur>]",
+        "Team --watch --timeout 30s",
+    ),
     ("bot list", "[--node <node>]", "--node local"),
     ("bot show", "<bot>", "@scout"),
     (
@@ -225,10 +254,17 @@ pub fn help(bin: &str) {
 }
 
 pub fn guide(bin: &str, topic: Option<&str>, bots: bool) -> Result<Value> {
-    let topic = topic.map(|t| if t == "bots" { "bot" } else { t });
+    let topic = topic.map(|t| match t {
+        "bots" => "bot",
+        "rooms" | "groups" | "group" => "room",
+        _ => t,
+    });
     let mut commands = Vec::new();
     for &(path, params, example) in COMMANDS {
-        if path.starts_with("bot ") && (!bots || crate::restricted()) && topic.is_none() {
+        if (path.starts_with("bot ") || path.starts_with("room "))
+            && (!bots || crate::restricted())
+            && topic.is_none()
+        {
             continue;
         }
         if topic.is_none_or(|t| t == path || path.starts_with(&format!("{t} "))) {
@@ -258,8 +294,8 @@ pub fn guide(bin: &str, topic: Option<&str>, bots: bool) -> Result<Value> {
     }
     Ok(
         json!({"schema_version":1,"timeout_units":"Bare numbers are seconds for send and thread send, milliseconds elsewhere. Explicit units such as 30s work everywhere.","executable":bin,"bots_enabled":bots,"global_options":GLOBALS,"global_flags":options(GLOBALS).collect::<Vec<_>>(),
-        "commands":commands,"exit_codes":{"0":"success","1":"error","2":"usage","124":"timeout"},
+        "commands":commands,"aliases":{"group":"room"},"exit_codes":{"0":"success","1":"error","2":"usage","124":"timeout"},
         "error_codes":["USAGE","FORBIDDEN","UNAVAILABLE","CONFIG","DAEMON_OFFLINE","WRONG_SERVICE","AUTH_FAILED","NODE_OFFLINE","AMBIGUOUS","RPC_ERROR","CONNECTION_CLOSED","TURN_FAILED","TIMEOUT","INPUT"],
-        "guide":format!("Use {bin} hosts list --online, then {bin} mount list --node NODE. Use send --wait for the final reply. Use --file - for stdin. Writes return request_id. Only retry when error.retryable is true, with the same ID and parameters. Lease renew, verify and release require --epoch. Interactive PTY attach/resize/detach are deferred. Bot subsystem {}.", if bots {"enabled"} else {"disabled"})}),
+        "guide":format!("Use {bin} room or its alias {bin} group for rooms. Use {bin} hosts list --online, then {bin} mount list --node NODE. Use send --wait for the final reply. Use --file - for stdin. Writes return request_id. Only retry when error.retryable is true, with the same ID and parameters. Lease renew, verify and release require --epoch. Interactive PTY attach/resize/detach are deferred. Bot subsystem {}.", if bots {"enabled"} else {"disabled"})}),
     )
 }

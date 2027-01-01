@@ -38,6 +38,8 @@ enum Tool {
     },
     MindWrite(MindOperation),
     MsgSend {
+        #[serde(default)]
+        message_kind: GroupMessageKind,
         targets: Vec<Target>,
         text: String,
         #[serde(default)]
@@ -149,7 +151,7 @@ impl BotToolRouter {
             scope: Mutex::new(scope),
             loaded: Mutex::default(),
         });
-        let broker = BotToolBroker::start(depth, router.clone())
+        let broker = BotToolBroker::start(depth, Arc::new(RoomTools(router.clone())))
             .await
             .map_err(internal)?;
         Ok(Some((broker, router)))
@@ -372,8 +374,26 @@ impl BotToolRouter {
                             Some(&draft),
                         )
                     }
-                    ("group_admin", "group_list" | "group_members" | "group_history") => {
-                        Err(DISABLED)
+                    ("group_admin", "group_list") if payload == json!({}) => {
+                        state.require_bots().map_err(|_| DENIED)?;
+                        let mut groups = state.rooms(None).map_err(|_| "group_lookup_failed")?;
+                        groups.retain(|g| super::groups::member_host(g, &id.0, &bot.host_node_id));
+                        Ok(json!({"groups":groups}))
+                    }
+                    ("group_admin", "group_members" | "group_history") => {
+                        state.require_bots().map_err(|_| DENIED)?;
+                        let mut p: GroupListMessagesParams =
+                            serde_json::from_value(payload).map_err(|_| INVALID)?;
+                        let g = state.group(&p.group_id).map_err(|_| DENIED)?;
+                        if !super::groups::member_host(&g, &id.0, &bot.host_node_id) {
+                            return Err(DENIED);
+                        }
+                        if action == "group_members" {
+                            return Ok(json!({"members":g.members}));
+                        }
+                        p.limit = Some(p.limit.unwrap_or(20).clamp(1, 50));
+                        let messages = state.room_messages(p).map_err(|_| INVALID)?;
+                        Ok(json!({"messages":messages}))
                     }
                     _ => Err(INVALID),
                 }
@@ -479,11 +499,19 @@ impl BotToolRouter {
                 targets,
                 text,
                 mentions,
+                message_kind,
             } => {
                 let thread = state.thread(thread_id).map_err(|_| DENIED)?;
                 let turn = state.active_turn(&thread).ok_or("no_active_turn")?;
                 state
-                    .send_messages(&bot, thread_id, turn, targets, text, mentions)
+                    .send_messages(
+                        &bot,
+                        thread_id,
+                        turn,
+                        targets,
+                        text,
+                        (mentions, message_kind),
+                    )
                     .await
             }
         }
@@ -492,7 +520,7 @@ impl BotToolRouter {
     fn guide(pack: &str) -> ToolResult {
         let empty = json!({"type":"object","properties":{},"additionalProperties":false});
         let mut actions = json!({});
-        let mut pending = json!({});
+        let pending = json!({});
         let string = json!({"type":"string","minLength":1});
         let object = |properties: Value, required: &[&str]| {
             json!({
@@ -548,15 +576,15 @@ impl BotToolRouter {
                 "Inspect visible nodes first. Propose paths for this bot only, grouped by Git origin. Optional project_id must match the scan. Wait for owner approval."
             }
             "group_admin" => {
-                pending["group_list"] = empty;
-                pending["group_members"] = object(json!({"group_id":string}), &["group_id"]);
-                pending["group_history"] = object(
+                actions["group_list"] = empty;
+                actions["group_members"] = object(json!({"group_id":string}), &["group_id"]);
+                actions["group_history"] = object(
                     json!({
-                        "group_id":string, "after_message_id":string
+                        "group_id":string, "after_message_id":string,"limit":{"type":"integer","minimum":1,"maximum":50}
                     }),
                     &["group_id"],
                 );
-                "Group listing, membership and history are reserved for Wave 3."
+                "Read your own groups, current members and redacted message history."
             }
             _ => return Err(INVALID),
         };
@@ -656,11 +684,34 @@ impl BotToolHandler for BotToolRouter {
         };
         let result = match self.route(&state, tool).await {
             Ok(value) => value,
+            Err(DENIED) => json!({"error":DENIED,"code":403}),
             Err(DISABLED) => {
                 json!({"error":DISABLED,"message":"Reserved for a later wave. No action was taken."})
             }
             Err(code) => json!({"error":code}),
         };
         state.redactor.redact_json(&result)
+    }
+}
+
+// Extend the shared seven-tool catalog only for resident Bot sessions.
+struct RoomTools(Arc<BotToolRouter>);
+#[async_trait]
+impl BotToolHandler for RoomTools {
+    fn tools(&self) -> Value {
+        let mut catalog = self.0.tools();
+        for tool in catalog["tools"].as_array_mut().unwrap() {
+            if tool["name"] == "msg_send" {
+                tool["description"] =
+                    json!("Send text to user_dm, bot_dm or group. Group status never wakes a bot.");
+                let fields = &mut tool["inputSchema"]["properties"];
+                fields["message_kind"] = json!({"enum":["message","question","handoff","status"]});
+                fields["mentions"] = json!({"type":"array","items":{"type":"string"}});
+            }
+        }
+        catalog
+    }
+    async fn call(&self, name: &str, arguments: Value) -> Value {
+        self.0.call(name, arguments).await
     }
 }

@@ -108,9 +108,11 @@ pub enum RpcEvent {
     #[serde(rename = "event.bot_updated")]
     BotUpdated(BotRecord),
     #[serde(rename = "event.group_updated")]
-    GroupUpdated(BotGroupRecord),
+    GroupUpdated(RoomRecord),
     #[serde(rename = "event.group_message_received")]
-    GroupMessageReceived(BotGroupMessage),
+    GroupMessageReceived(RoomMessage),
+    #[serde(rename = "event.group_resync")]
+    GroupResync(GroupListParams),
     #[serde(rename = "event.takeover_updated")]
     TakeoverUpdated(ProjectTakeover),
     #[serde(rename = "event.queue_updated")]
@@ -213,13 +215,17 @@ methods! {
     MountLeaseRenew: "mount.lease_renew" (MountLeaseRenewParams) -> MountLease,
     MountLeaseRelease: "mount.lease_release" (MountLeaseReleaseParams) -> (),
     MountLeaseVerify: "mount.lease_verify" (MountLeaseVerifyParams) -> MountLeaseVerifyResult,
-    GroupCreate: "group.create" (GroupCreateParams) -> BotGroupRecord,
-    GroupList: "group.list" (GroupListParams) -> Vec<BotGroupRecord>,
-    GroupAddMember: "group.add_member" (GroupAddMemberParams) -> BotGroupRecord,
-    GroupRemoveMember: "group.remove_member" (GroupRemoveMemberParams) -> BotGroupRecord,
-    GroupPostMessage: "group.post_message" (GroupPostMessageParams) -> BotGroupMessage,
-    GroupListMessages: "group.list_messages" (GroupListMessagesParams) -> Vec<BotGroupMessage>,
-    GroupSyncSince: "group.sync_since" (GroupSyncSinceParams) -> GroupSyncSinceResult,
+    GroupGet: "group.get" (GroupGetParams) -> RoomRecord,
+    GroupUpdate: "group.update" (GroupUpdateParams) -> RoomRecord,
+    GroupDelete: "group.delete" (GroupDeleteParams) -> RoomRecord,
+    GroupSetMemberMuted: "group.set_member_muted" (GroupSetMemberMutedParams) -> RoomRecord,
+    GroupCreate: "group.create" (GroupCreateParams) -> RoomRecord,
+    GroupList: "group.list" (GroupListParams) -> Vec<RoomRecord>,
+    GroupAddMember: "group.add_member" (GroupAddMemberParams) -> RoomRecord,
+    GroupRemoveMember: "group.remove_member" (GroupRemoveMemberParams) -> RoomRecord,
+    GroupPostMessage: "group.post_message" (GroupPostMessageParams) -> RoomMessage,
+    GroupListMessages: "group.list_messages" (GroupListMessagesParams) -> Vec<RoomMessage>,
+    GroupSyncSince: "group.sync_since" (GroupSyncSinceParams) -> RoomPage,
     BotCreate: "bot.create" (BotCreateParams) -> BotCreateResult,
     BotUpdate: "bot.update" (BotUpdateParams) -> BotDetails,
     BotSend: "bot.send" (BotSendParams) -> BotSendResult,

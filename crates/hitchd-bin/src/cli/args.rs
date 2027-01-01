@@ -36,7 +36,7 @@ impl Args {
 
     pub fn parse(raw: Vec<String>) -> Result<Self> {
         let mut words = vec![];
-        let mut options = BTreeMap::new();
+        let mut options: BTreeMap<String, String> = BTreeMap::new();
         let mut args = raw.into_iter();
         while let Some(arg) = args.next() {
             if arg == "--" {
@@ -52,17 +52,26 @@ impl Args {
                 continue;
             };
             let value = match key {
-                "offer" | "json" | "full" | "wait" | "force" | "online" | "to-chat" | "to-tui" => {
-                    String::new()
-                }
+                "watch" | "offer" | "json" | "full" | "wait" | "force" | "online" | "to-chat"
+                | "to-tui" => String::new(),
                 _ => args
                     .next()
                     .filter(|s| !s.starts_with("--") && !s.is_empty())
                     .ok_or_else(|| usage(format!("Missing value for --{key}")))?,
             };
+            if key == "mention"
+                && let Some(previous) = options.get_mut(key)
+            {
+                previous.push(',');
+                previous.push_str(&value);
+                continue;
+            }
             if options.insert(key.to_owned(), value).is_some() {
                 return Err(usage(format!("Duplicate --{key}")));
             }
+        }
+        if words.first().is_some_and(|w| w == "group") {
+            words[0] = "room".into()
         }
         if options.contains_key("help") {
             let path = guide::COMMANDS
@@ -154,6 +163,23 @@ impl Args {
                 "allow_once" | "reject_once" => n == 0 && !file,
                 _ => false,
             },
+            "room list" => n == 0,
+            "room create" => n == 0 && a.has("name"),
+            "room update" => {
+                n == 1
+                    && [
+                        "name",
+                        "description",
+                        "reply-mode",
+                        "default-bot",
+                        "max-turns",
+                    ]
+                    .iter()
+                    .any(|k| a.has(k))
+            }
+            "room post" => n + usize::from(file) == 2,
+            path if path.starts_with("room member ") => n == 2,
+            path if path.starts_with("room ") => n == 1,
             "bot create" => n == 0 && a.has("name") && !(a.has("soul") && a.has("soul-file")),
             "bot list" => n == 0,
             "bot send" | "bot ask" | "bot consult" | "bot soul set" | "bot memory set" => {
@@ -257,6 +283,7 @@ impl Args {
             return Ok(
                 if matches!(self.path, "thread watch" | "bot ask" | "bot consult")
                     || self.has("wait")
+                    || self.has("watch")
                 {
                     Duration::from_secs(3600)
                 } else {

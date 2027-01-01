@@ -114,6 +114,12 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
     }
     let method =
         serde_json::from_value::<RpcMethod>(value["method"].clone()).map_err(|_| unknown())?;
+    if value["method"]
+        .as_str()
+        .is_some_and(|m| m.starts_with("group."))
+    {
+        state.require_bots()?;
+    }
     if method == RpcMethod::ThreadCreate {
         let path = serde_json::from_value(value["params"]["workspace_path"].clone())
             .map_err(|_| invalid())?;
@@ -195,6 +201,10 @@ impl GatewayState {
             RpcCall::InboxListProposals(_)
             | RpcCall::InboxResolveProposal(_)
             | RpcCall::GroupCreate(_)
+            | RpcCall::GroupGet(_)
+            | RpcCall::GroupUpdate(_)
+            | RpcCall::GroupDelete(_)
+            | RpcCall::GroupSetMemberMuted(_)
             | RpcCall::GroupList(_)
             | RpcCall::GroupAddMember(_)
             | RpcCall::GroupRemoveMember(_)
@@ -258,12 +268,16 @@ impl GatewayState {
         let profiles = WorkerProfileRegistry::new(self.hub.storage.clone());
         match call {
             RpcCall::GroupCreate(_)
+            | RpcCall::GroupGet(_)
+            | RpcCall::GroupUpdate(_)
+            | RpcCall::GroupDelete(_)
+            | RpcCall::GroupSetMemberMuted(_)
             | RpcCall::GroupList(_)
             | RpcCall::GroupAddMember(_)
             | RpcCall::GroupRemoveMember(_)
             | RpcCall::GroupPostMessage(_)
             | RpcCall::GroupListMessages(_)
-            | RpcCall::GroupSyncSince(_) => self.dispatch_group(call),
+            | RpcCall::GroupSyncSince(_) => self.dispatch_group(call).await,
             RpcCall::ProfileList(_) => encode(profiles.list().map_err(orchestration_error)?),
             RpcCall::ProfileUpsert(p) => {
                 let id = p.profile_id.clone();

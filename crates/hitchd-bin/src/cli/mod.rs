@@ -4,6 +4,7 @@ mod client;
 mod guide;
 mod hosts;
 mod projects;
+mod rooms;
 mod threads;
 mod workspace;
 
@@ -99,8 +100,10 @@ pub fn json_requested() -> bool {
 }
 
 pub fn handles(cmd: &str) -> bool {
-    cmd.strip_prefix("--")
-        .is_some_and(|name| guide::options(guide::GLOBALS).any(|k| k == name))
+    cmd == "group"
+        || cmd
+            .strip_prefix("--")
+            .is_some_and(|name| guide::options(guide::GLOBALS).any(|k| k == name))
         || guide::COMMANDS
             .iter()
             .any(|(path, _, _)| path.split_whitespace().next() == Some(cmd))
@@ -279,6 +282,7 @@ async fn execute(bin: &str, args: &Args) -> Result<Option<Value>> {
         .connect(&local.health().await?, args.get("request-id"))
         .await?;
     let result = match args.path.split_whitespace().next().unwrap() {
+        "room" => return rooms::run(&mut client, args, &local).await,
         "bot" => bots::run(&mut client, args).await?,
         "hosts" => hosts::run(&mut client, args).await?,
         "thread" | "send" => return threads::run(&mut client, args).await,

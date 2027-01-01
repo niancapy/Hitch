@@ -389,13 +389,14 @@ fn project(db: &Connection, op: &MeshOpRecord, allow_unknown_entity: bool) -> Re
         }
         let joined = group_time(obj, "joined_at_ms")?;
         let muted = opt_bool_int(obj, "muted", 0)?;
+        let slug = opt_str(obj, "slug")?;
         return Ok(db.execute(
-            "INSERT INTO bot_group_members(group_id,member_kind,member_id,bot_host_node_id,muted,joined_at_ms,last_hlc_key)
-             VALUES(?1,?2,?3,?4,?5,?6,?7)
+            "INSERT INTO bot_group_members(group_id,member_kind,member_id,bot_host_node_id,muted,joined_at_ms,last_hlc_key,slug)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
              ON CONFLICT(group_id,member_kind,member_id) DO UPDATE SET
-                bot_host_node_id=excluded.bot_host_node_id,muted=excluded.muted,joined_at_ms=excluded.joined_at_ms,
+                slug=excluded.slug,bot_host_node_id=excluded.bot_host_node_id,muted=excluded.muted,joined_at_ms=excluded.joined_at_ms,
                 last_hlc_key=excluded.last_hlc_key,deleted=0 WHERE last_hlc_key < ?7",
-            params![group,kind,member,host,muted,joined,key],
+            params![group,kind,member,host,muted,joined,key,slug],
         )? == 1);
     }
     if op.op_action == "delete" {
@@ -407,13 +408,26 @@ fn project(db: &Connection, op: &MeshOpRecord, allow_unknown_entity: bool) -> Re
             let name = req_str(obj, "name")?;
             let description = opt_str(obj, "description")?.unwrap_or_default();
             let created = group_time(obj, "created_at_ms")?;
+            let mode = opt_enum_str::<hitchd_protocol::GroupReplyMode>(obj, "reply_mode", "all")?;
+            let default = opt_str(obj, "default_bot_id")?;
+            let limit = opt_u32(obj, "max_root_turns", 12)?;
+            let paused = opt_bool_int(obj, "paused", 0)?;
+            let hold = opt_str(obj, "hold_id")?.unwrap_or_default();
+            if name.trim().is_empty()
+                || limit == 0
+                || (mode == "default_bot" && default.is_none_or(str::is_empty))
+            {
+                return Err(OplogError::InvalidOp);
+            }
             Ok(db.execute(
-                "INSERT INTO bot_groups(group_id,name,description,created_at_ms,last_hlc_key)
-                 VALUES(?1,?2,?3,?4,?5)
+                "INSERT INTO bot_groups(group_id,name,description,created_at_ms,last_hlc_key,reply_mode,default_bot_id,max_root_turns,paused,hold_id)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
                  ON CONFLICT(group_id) DO UPDATE SET name=excluded.name,description=excluded.description,
-                    created_at_ms=excluded.created_at_ms,last_hlc_key=excluded.last_hlc_key,deleted=0
-                 WHERE last_hlc_key < ?5",
-                params![op.entity_id,name,description,created,key],
+                    reply_mode=excluded.reply_mode,default_bot_id=excluded.default_bot_id,
+                    max_root_turns=excluded.max_root_turns,paused=excluded.paused,hold_id=excluded.hold_id,
+                    created_at_ms=excluded.created_at_ms,last_hlc_key=excluded.last_hlc_key
+                 WHERE deleted=0 AND last_hlc_key < ?5",
+                params![op.entity_id,name,description,created,key,mode,default,limit,paused,hold],
             )? == 1)
         }
         "project" => {

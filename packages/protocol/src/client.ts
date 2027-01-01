@@ -1,5 +1,5 @@
 import type {
-  AgentCapabilitiesRefreshResult, BotGroupMessage, BotGroupRecord, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse, NeedsYouProposal,
+  AgentCapabilitiesRefreshResult, RoomMessage, RoomRecord, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse, NeedsYouProposal,
   NodeQuotaSummary, OrchestratorUpdatedNotification, PermissionRequest, ProjectTakeover, PtyAttachResult, PtyDetachParams,
   PtyExitedNotification, PtyRemovedNotification, ThreadDeletedNotification, PtySessionId, PtyWriteInputResult, QueueUpdatedNotification,
   SshBootstrapProgressEvent, ThreadEvent, ThreadSubscribeParams, TurnContinuationUpdatedNotification,
@@ -22,8 +22,9 @@ export interface ClientOptions {
   onSshBootstrapProgress?: (event: SshBootstrapProgressEvent) => void;
   onOrchestratorUpdated?: (orchestrator: OrchestratorUpdatedNotification) => void;
   onQuotaUpdated?: (quota: NodeQuotaSummary) => void;
-  onGroupUpdated?: (group: BotGroupRecord) => void;
-  onGroupMessageReceived?: (message: BotGroupMessage) => void;
+  onGroupResync?: () => void;
+  onGroupUpdated?: (group: RoomRecord) => void;
+  onGroupMessageReceived?: (message: RoomMessage) => void;
   onBotUpdated?: (bot: BotRecord) => void;
   onTakeoverUpdated?: (takeover: ProjectTakeover) => void;
   onQueueUpdated?: (event: QueueUpdatedNotification) => void;
@@ -231,6 +232,9 @@ export class HitchRpcClient implements RpcClient {
           this.options.onQuotaUpdated?.(frame.params);
           for (const notify of this.quotaListeners) notify(frame.params);
           return;
+        case "event.group_resync":
+          this.options.onGroupResync?.();
+          break;
         case "event.group_updated":
           this.options.onGroupUpdated?.(frame.params);
           return;
@@ -707,6 +711,50 @@ export class HitchRpcClient implements RpcClient {
 
   mountLeaseVerify(params: Params<"mount.lease_verify">) {
     return this.call("mount.lease_verify", params);
+  }
+
+  groupList(params: Params<"group.list"> = {}) {
+    return this.call("group.list", params);
+  }
+
+  groupGet(params: Params<"group.get">) {
+    return this.call("group.get", params);
+  }
+
+  groupCreate(params: Params<"group.create">) {
+    return this.call("group.create", params);
+  }
+
+  groupUpdate(params: Params<"group.update">) {
+    return this.call("group.update", params);
+  }
+
+  groupDelete(params: Params<"group.delete">) {
+    return this.call("group.delete", params);
+  }
+
+  groupAddMember(params: Params<"group.add_member">) {
+    return this.call("group.add_member", params);
+  }
+
+  groupRemoveMember(params: Params<"group.remove_member">) {
+    return this.call("group.remove_member", params);
+  }
+
+  groupSetMemberMuted(params: Params<"group.set_member_muted">) {
+    return this.call("group.set_member_muted", params);
+  }
+
+  groupPostMessage(params: Params<"group.post_message">) {
+    return this.call("group.post_message", params);
+  }
+
+  groupListMessages(params: Params<"group.list_messages">) {
+    return this.call("group.list_messages", params);
+  }
+
+  groupSyncSince(params: Params<"group.sync_since">) {
+    return this.call("group.sync_since", params);
   }
 
   botCreate(params: Params<"bot.create">) {

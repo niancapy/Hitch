@@ -107,6 +107,7 @@ impl Local {
         Ok(Client {
             ws,
             node: self.config.node_id.clone(),
+            room_dirty: false,
             request_id: request_id.map(str::to_owned),
         })
     }
@@ -116,6 +117,7 @@ pub struct Client {
     ws: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
     pub node: String,
     request_id: Option<String>,
+    pub room_dirty: bool,
 }
 
 fn closed() -> Error {
@@ -156,6 +158,12 @@ impl Client {
         loop {
             let reply = self.next().await?;
             if reply["id"] != id {
+                if reply["method"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("event.group_"))
+                {
+                    self.room_dirty = true;
+                }
                 continue;
             }
             return match serde_json::from_value(reply).map_err(|_| closed())? {
@@ -216,6 +224,7 @@ mod tests {
         let mut client = Client {
             ws,
             node: "local".into(),
+            room_dirty: false,
             request_id: None,
         };
         for (id, expected) in [

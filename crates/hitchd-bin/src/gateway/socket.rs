@@ -41,6 +41,14 @@ fn outbound_limit_includes_json_encoding() {
     assert!(encode_frame(&(text + "x")).is_err());
 }
 
+fn group_notification(event: Result<RpcEvent, broadcast::error::RecvError>) -> Result<Message, ()> {
+    notification(match event {
+        Ok(event) => event,
+        Err(broadcast::error::RecvError::Lagged(_)) => RpcEvent::GroupResync(GroupListParams {}),
+        Err(broadcast::error::RecvError::Closed) => return Err(()),
+    })
+}
+
 pub(super) fn notification(event: RpcEvent) -> Result<Message, ()> {
     let mut notification = JsonRpcNotification {
         jsonrpc: JsonRpcVersion::V2,
@@ -276,11 +284,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                     continue;
                 }
                 event = group_updates.recv() => {
-                    match event {
-                        Ok(event) => out.high_priority_tx.send(Some(notification(event)?)).await.map_err(|_| ())?,
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(broadcast::error::RecvError::Closed) => return Err(()),
-                    }
+                    out.high_priority_tx.send(Some(group_notification(event)?)).await.map_err(|_| ())?;
                     continue;
                 }
                 event = bot_updates.recv() => {
@@ -687,4 +691,21 @@ async fn subscribe(
             Err(broadcast::error::RecvError::Closed) => return Ok(()),
         }
     }
+}
+
+#[tokio::test]
+async fn rooms_slow_subscriber_is_told_to_resync() {
+    let (sender, mut pending) = broadcast::channel(1);
+    for _ in 0..2 {
+        sender.send(RpcEvent::GroupUpdated(serde_json::from_value(json!({
+            "group_id":"g","name":"G","description":"","deleted":false,"members":[],"created_at_ms":1,"last_hlc_key":"a"
+        })).unwrap())).unwrap();
+    }
+    let Message::Text(text) = group_notification(pending.recv().await).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["method"],
+        "event.group_resync"
+    );
 }

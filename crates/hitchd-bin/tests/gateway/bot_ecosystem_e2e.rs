@@ -420,30 +420,63 @@ async fn scaffold_owner_approval_upgrade_silence_and_cutoff() {
         )
         .await;
     record(&mut tools, &miya, "miya").await;
-    post(&mut tools, &group, "升级通知", &["all"]).await;
+    // Four distinct senders reach the depth cap. The previous senders must not
+    // receive another turn even when explicitly included in the fan-out.
+    let mut owner = miya.server.connect().await;
+    let next_a = a.bot("validator", "Validator", &[&a.server.node]).await;
+    let next_m = miya.bot("closer", "Closer", &[&miya.server.node]).await;
+    until(|| miya.server.hub.storage.list_bots().unwrap().len() == 5).await;
+    for id in ["validator", "closer"] {
+        rpc(
+            &mut owner,
+            "group.add_member",
+            json!({"group_id":group,"bot_id":id}),
+        )
+        .await;
+    }
+    for h in [&a, &b] {
+        until(|| {
+            h.server.hub.storage.list_groups(None).unwrap()[0]
+                .members
+                .len()
+                == 5
+        })
+        .await;
+    }
+    post(
+        &mut tools,
+        &group,
+        "升级通知",
+        &["app-a", "validator", "app-b"],
+    )
+    .await;
     t.finish.send(()).unwrap();
     let ta = a.turn("升级通知").await;
     let tb = b.turn("升级通知").await;
     tb.finish.send(()).unwrap();
     b.completed(1).await;
     let (_proxy, mut tools) = ta.tools();
-    post(&mut tools, &group, "升级验证通过", &["miya"]).await;
+    post(&mut tools, &group, "升级验证通过", &["miya", "closer"]).await;
     ta.finish.send(()).unwrap();
     let t = miya.turn("升级验证通过").await;
     let (_proxy, mut tools) = t.tools();
     tools.reject("mind_write", mistake(), "ReadOnly").await;
     post(&mut tools, &group, "已关闭", &["all"]).await;
     t.finish.send(()).unwrap();
-    for (host, count) in [(&miya, 2), (&a, 2), (&b, 1)] {
+    for host in [&miya, &a, &b] {
         let rows = host.messages(&group, 4).await;
         assert_eq!(
             rows.iter()
                 .map(|m| (m.sender_id.as_str(), m.chain_depth))
                 .collect::<Vec<_>>(),
-            [("app-a", 1), ("miya", 2), ("app-a", 3), ("miya", 4)]
+            [("app-a", 1), ("miya", 2), ("validator", 3), ("closer", 4)]
         );
-        host.completed(count).await;
+        host.completed(1).await;
     }
+    a.thread = next_a;
+    miya.thread = next_m;
+    a.completed(1).await;
+    miya.completed(1).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -752,4 +785,53 @@ async fn active_remote_ask_subscription_ends_on_delete() {
     .await;
     assert_eq!(late["error"]["code"], 404, "{late}");
     assert_eq!(late["error"]["data"]["kind"], "thread_missing", "{late}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rooms_hold_cancels_remote_turn_and_status_never_wakes() {
+    let ([a, mut b, mut c], room) = team("Hold", [("a", "A"), ("b", "B"), ("c", "C")]).await;
+    let mut ws = a.server.connect().await;
+    rpc(
+        &mut ws,
+        "group.post_message",
+        json!({"group_id":room,"body_md":"start","mentions":["b"]}),
+    )
+    .await;
+    let old = b.turn("start").await;
+    let (_proxy, mut tools) = old.tools();
+    let report=tools.tool("msg_send",json!({"text":"quiet","message_kind":"status","targets":[{"channel":"group","id":room,"mentions":["c"]}]})).await;
+    assert_eq!(report["all_ok"], true);
+    c.messages(&room, 2).await;
+    rpc(
+        &mut ws,
+        "group.update",
+        json!({"group_id":room,"paused":true}),
+    )
+    .await;
+    until(|| old.finish.is_closed()).await;
+    rpc(
+        &mut ws,
+        "group.update",
+        json!({"group_id":room,"paused":false}),
+    )
+    .await;
+    rpc(
+        &mut ws,
+        "group.post_message",
+        json!({"group_id":room,"body_md":"fresh","mentions":["c"]}),
+    )
+    .await;
+    let fresh = c.turn("fresh").await;
+    assert!(old.finish.send(()).is_err());
+    fresh.finish.send(()).unwrap();
+    c.completed(1).await;
+    assert!(
+        b.server
+            .hub
+            .storage
+            .list_threads()
+            .unwrap()
+            .iter()
+            .all(|t| t.thread_kind == ThreadKind::BotHome)
+    );
 }

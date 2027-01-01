@@ -129,7 +129,7 @@ pub struct GatewayState {
     takeovers: hitchd_orchestrator::takeover::ProjectTakeoverManager,
     removals: tokio::sync::broadcast::Sender<hitchd_protocol::RpcEvent>,
     group_updates: tokio::sync::broadcast::Sender<hitchd_protocol::RpcEvent>,
-    group_sync: Mutex<groups::SyncCursors>,
+    group_sync: Mutex<groups::SyncLocks>,
     group_turns: Mutex<HashMap<hitchd_protocol::TurnId, groups::BotChain>>,
     quota_updates: tokio::sync::broadcast::Sender<hitchd_protocol::NodeQuotaSummary>,
     active_version: Mutex<String>,

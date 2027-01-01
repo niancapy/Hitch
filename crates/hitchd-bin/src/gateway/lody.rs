@@ -885,6 +885,10 @@ impl GatewayState {
                 )
                 .map_err(internal)?;
 
+            // Home recovery cannot re-authorize an interrupted Room turn.
+            if super::groups::room_scope(&interrupted_turn_id).is_some() {
+                continue;
+            }
             let record = self
                 .hub
                 .storage

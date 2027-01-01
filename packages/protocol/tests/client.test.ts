@@ -1143,3 +1143,31 @@ it("routes owner bot operations with the target and request id intact", async ()
   first.sent.forEach(({id},i) => first.receive({id,result:replies[i]}));
   await expect(Promise.all(pending)).resolves.toEqual(replies);
 });
+
+it("maps room methods to their wire names and delivers resync notifications", async () => {
+  const socket = new Socket();
+  const resync = vi.fn();
+  const client = new HitchRpcClient("ws://test/ws", { socketFactory: () => socket, onGroupResync: resync });
+  client.connect();
+  socket.onopen!();
+  const room = { group_id: "g" };
+  const create = { name: "Review", members: ["@r"], reply_mode: "mentions" } as const;
+  const add = { ...room, slug: "r" };
+  const post = { ...room, body_md: "ok", message_kind: "status" } as const;
+  const calls = [
+    client.groupList(), client.groupGet(room), client.groupCreate({ ...create, members: ["@r"] }),
+    client.groupUpdate({ ...room, paused: true }), client.groupAddMember(add),
+    client.groupSetMemberMuted({ ...add, muted: true }), client.groupPostMessage(post),
+    client.groupListMessages({ ...room, since: 2 }), client.groupRemoveMember(add), client.groupDelete(room),
+  ];
+  expect(socket.sent.map(({ method, params }) => [method, params])).toEqual([
+    ["group.list", {}], ["group.get", room], ["group.create", create], ["group.update", { ...room, paused: true }],
+    ["group.add_member", add], ["group.set_member_muted", { ...add, muted: true }], ["group.post_message", post],
+    ["group.list_messages", { ...room, since: 2 }], ["group.remove_member", add], ["group.delete", room],
+  ]);
+  for (const { id } of socket.sent) socket.receive({ id, result: room });
+  await Promise.all(calls);
+  socket.receive({ method: "event.group_resync", params: {} });
+  expect(resync).toHaveBeenCalledOnce();
+  client.disconnect();
+});

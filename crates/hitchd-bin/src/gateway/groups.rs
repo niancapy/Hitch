@@ -13,28 +13,45 @@ use hitchd_orchestrator::group_chat::{
     MAX_GROUP_BOT_CHAIN, decide_local_group_wakeups, group_prompt, group_reply,
 };
 use hitchd_protocol::*;
-use hitchd_storage::{GroupDelivery, GroupDeliveryPage, StorageError};
+mod control;
+mod history;
+mod metadata;
+pub(super) use control::Root;
+use history::{Delivery, Page};
+use hitchd_storage::StorageError;
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
 use uuid::Uuid;
 
 const PAGE: u32 = 64;
 
+// The durable turn key partitions replay even after the in-memory wake has gone.
+pub(super) fn room_turn(group: &GroupId) -> TurnId {
+    TurnId(format!("room_{}_{}", hex::encode(&group.0), Uuid::new_v4()))
+}
+pub(super) fn room_scope(turn: &TurnId) -> Option<&str> {
+    turn.0
+        .strip_prefix("room_")?
+        .split_once('_')
+        .map(|(group, _)| group)
+}
+
 pub(super) struct BotChain {
     pub depth: u8,
     pub delegation_chain: Vec<String>,
     pub is_group: bool,
+    pub root: Option<Root>,
+    pub thread: ThreadId,
+    pub stopped: bool,
     pub decision: Option<ProposalId>,
 }
 
 pub(super) enum BotWake {
-    Group(GroupDelivery),
-    Direct(ThreadEvent, u8, Vec<String>),
+    Group(Box<Delivery>),
+    Direct(Box<ThreadEvent>, u8, Vec<String>, Option<Root>),
 }
-pub(super) type SyncCursors = std::collections::HashMap<
-    (NodeId, GroupId),
-    Arc<tokio::sync::Mutex<Option<(i64, GroupMessageId)>>>,
->;
+pub(super) type SyncLocks =
+    std::collections::HashMap<(NodeId, GroupId), Arc<tokio::sync::Mutex<()>>>;
 
 fn valid_id(id: &GroupMessageId) -> bool {
     Uuid::parse_str(&id.0).is_ok_and(|u| {
@@ -44,8 +61,8 @@ fn valid_id(id: &GroupMessageId) -> bool {
     })
 }
 
-fn member_host(group: &BotGroupRecord, id: &str, host: &NodeId) -> bool {
-    group.members.iter().any(|m| {
+pub(super) fn member_host(group: &RoomRecord, id: &str, host: &NodeId) -> bool {
+    group.members.iter().map(|m| &m.member).any(|m| {
         !m.deleted
             && m.member_kind == GroupMemberKind::Bot
             && m.member_id == id
@@ -75,121 +92,11 @@ impl GatewayState {
         let mut chain = parent
             .map(|t| t.delegation_chain.clone())
             .unwrap_or_default();
+        if chain.contains(&sender.0) || parent.is_some_and(|t| t.stopped) {
+            return Err(error(409, "Room turn stopped or recursive"));
+        }
         chain.push(sender.0.clone());
         Ok((depth + 1, chain))
-    }
-
-    fn group(&self, id: &GroupId) -> RpcResult<BotGroupRecord> {
-        self.hub
-            .storage
-            .list_groups(Some(id))
-            .map_err(internal)?
-            .pop()
-            .ok_or_else(|| error(404, "Unknown group"))
-    }
-
-    pub(super) fn group_updated(&self, id: &GroupId) -> RpcResult<BotGroupRecord> {
-        let group = self.group(id)?;
-        let _ = self
-            .group_updates
-            .send(RpcEvent::GroupUpdated(group.clone()));
-        Ok(group)
-    }
-
-    pub(super) fn dispatch_group(self: &Arc<Self>, call: RpcCall) -> RpcResult<Value> {
-        match call {
-            RpcCall::GroupCreate(p) => {
-                let name = p.name.trim();
-                if name.is_empty() {
-                    return Err(invalid());
-                }
-                let id = GroupId(Uuid::now_v7().to_string());
-                self.record_and_broadcast_op("bot_group",&id.0,"upsert",json!({
-                    "name":name,"description":p.description.unwrap_or_default(),"created_at_ms":now_ms()
-                }))?;
-                encode(self.group_updated(&id)?)
-            }
-            RpcCall::GroupList(_) => encode(self.hub.storage.list_groups(None).map_err(internal)?),
-            RpcCall::GroupAddMember(p) => {
-                self.group(&p.group_id)?;
-                let host = match p.member_kind {
-                    GroupMemberKind::Bot => {
-                        let bot = self
-                            .hub
-                            .storage
-                            .get_bot(&BotId(p.member_id.clone()))
-                            .map_err(internal)?
-                            .ok_or_else(|| error(404, "Unknown bot"))?;
-                        if p.bot_host_node_id
-                            .as_ref()
-                            .is_some_and(|id| id != &bot.host_node_id)
-                        {
-                            return Err(error(409, "Bot host changed"));
-                        }
-                        Some(bot.host_node_id)
-                    }
-                    GroupMemberKind::Human
-                        if p.member_id == "owner" && p.bot_host_node_id.is_none() =>
-                    {
-                        None
-                    }
-                    _ => return Err(invalid()),
-                };
-                let key = serde_json::to_string(&(&p.group_id, p.member_kind, &p.member_id))
-                    .map_err(internal)?;
-                self.record_and_broadcast_op("bot_group_member",&key,"upsert",json!({
-                    "group_id":p.group_id,"member_kind":p.member_kind,"member_id":p.member_id,
-                    "bot_host_node_id":host,"joined_at_ms":now_ms(),"muted":p.muted.unwrap_or(false)
-                }))?;
-                encode(self.group_updated(&p.group_id)?)
-            }
-            RpcCall::GroupRemoveMember(p) => {
-                self.group(&p.group_id)?;
-                let key = serde_json::to_string(&(&p.group_id, p.member_kind, &p.member_id))
-                    .map_err(internal)?;
-                self.record_and_broadcast_op("bot_group_member", &key, "delete", json!(p))?;
-                encode(self.group_updated(&p.group_id)?)
-            }
-            RpcCall::GroupPostMessage(p) => encode(self.post_group_message(p, None)?),
-            RpcCall::GroupListMessages(p) => encode(
-                GroupSyncSinceResult::from(self.group_page(
-                    GroupSyncSinceParams {
-                        group_id: p.group_id,
-                        after_message_id: p.after_message_id,
-                        limit: p.limit,
-                    },
-                    None,
-                )?)
-                .messages,
-            ),
-            RpcCall::GroupSyncSince(p) => {
-                encode(GroupSyncSinceResult::from(self.group_page(p, None)?))
-            }
-            _ => Err(invalid()),
-        }
-    }
-
-    pub(super) fn group_page(
-        &self,
-        p: GroupSyncSinceParams,
-        peer: Option<&NodeId>,
-    ) -> RpcResult<GroupDeliveryPage> {
-        if let Some(node) = peer {
-            self.require_group_peer(node)?;
-        }
-        self.group(&p.group_id)?;
-        self.hub
-            .storage
-            .group_deliveries_since(
-                &p.group_id,
-                p.after_message_id.as_ref(),
-                p.limit.unwrap_or(PAGE),
-                peer.map(|_| self.mesh.identity.node_id()),
-            )
-            .map_err(|e| match e {
-                StorageError::InvalidGroupMessageId => invalid(),
-                other => internal(other),
-            })
     }
 
     /// The caller supplies the authenticated BotHome turn, never a model-selected depth.
@@ -197,8 +104,44 @@ impl GatewayState {
         self: &Arc<Self>,
         p: GroupPostMessageParams,
         bot: Option<(&BotId, &TurnId)>,
-    ) -> RpcResult<BotGroupMessage> {
+    ) -> RpcResult<RoomMessage> {
+        if p.body_md.len() > 64 * 1024 {
+            return Err(invalid());
+        }
         let group = self.group(&p.group_id)?;
+        let request = history::request(&p)?;
+        if let Some(req) = &request
+            && let Some(receipt) = self.receipt(req)?
+        {
+            return Ok(receipt);
+        }
+        if let Some(reply) = &p.reply_to_id
+            && !self
+                .hub
+                .storage
+                .group_message_exists(&p.group_id, reply)
+                .map_err(internal)?
+        {
+            return Err(invalid());
+        }
+        let mentions = metadata::mentions(
+            &group,
+            if bot.is_none() { &p.body_md } else { "" },
+            p.mentions.unwrap_or_default(),
+        )?;
+        let inherited = bot.and_then(|(_, turn)| {
+            self.group_turns
+                .lock()
+                .unwrap()
+                .get(turn)
+                .and_then(|t| t.root.clone())
+        });
+        if let Some(root) = &inherited
+            && !root.current(&self.group(&root.group_id)?)
+        {
+            return Err(error(409, "Room stopped"));
+        }
+
         let local = self.mesh.identity.node_id();
         let (sender_kind, sender_id, sender_name, (chain_depth, delegation_chain)) = match bot {
             None => (
@@ -238,32 +181,76 @@ impl GatewayState {
             sender_name,
             chain_depth,
             body_md: p.body_md,
-            mentions: p.mentions.unwrap_or_default(),
+            mentions,
             reply_to_id: p.reply_to_id,
             origin_node_id: local.clone(),
             created_at_ms: now_ms(),
         };
+        let root = inherited.unwrap_or_else(|| Root {
+            root_id: msg.message_id.clone(),
+            node: local.clone(),
+            group_id: group.group_id.clone(),
+            hold_id: group.hold_id.clone(),
+        });
         self.commit_group_message(
             &group,
-            GroupDelivery {
-                message: msg,
+            Delivery {
+                room: RoomMessage {
+                    message: msg,
+                    seq: 0,
+                    message_kind: p.message_kind.unwrap_or_default(),
+                    root_id: Some(root.root_id),
+                    root_node_id: Some(root.node),
+                },
                 delegation_chain,
+                hold_id: group.hold_id.clone(),
+                held: group.paused,
             },
             false,
+            request.as_ref(),
         )
+    }
+
+    fn wake_targets(&self, g: &RoomRecord, d: &Delivery) -> Vec<BotId> {
+        if g.paused
+            || g.deleted
+            || d.held
+            || g.hold_id != d.hold_id
+            || d.room.message_kind == GroupMessageKind::Status
+        {
+            return vec![];
+        }
+        let m = &d.room.message;
+        let members = g
+            .members
+            .iter()
+            .map(|m| m.member.clone())
+            .collect::<Vec<_>>();
+        let mut ids = decide_local_group_wakeups(self.mesh.identity.node_id(), &members, m);
+        ids.retain(|id| {
+            !d.delegation_chain.contains(&id.0)
+                && (!m.mentions.is_empty()
+                    || match g.reply_mode {
+                        GroupReplyMode::Mentions => false,
+                        GroupReplyMode::All => true,
+                        GroupReplyMode::DefaultBot => g.default_bot_id.as_ref() == Some(&id.0),
+                    })
+        });
+        ids
     }
 
     fn commit_group_message(
         self: &Arc<Self>,
-        group: &BotGroupRecord,
-        mut delivery: GroupDelivery,
+        group: &RoomRecord,
+        mut delivery: Delivery,
         replay: bool,
-    ) -> RpcResult<BotGroupMessage> {
+        request: Option<&history::Request>,
+    ) -> RpcResult<RoomMessage> {
         let local = self.mesh.identity.node_id();
         if serde_json::to_vec(&delivery).map_err(internal)?.len() > 64 * 1024 {
             return Err(invalid());
         }
-        let msg = &mut delivery.message;
+        let msg = &mut delivery.room.message;
         let chain = &mut delivery.delegation_chain;
         if !valid_id(&msg.message_id)
             || msg.group_id != group.group_id
@@ -274,7 +261,30 @@ impl GatewayState {
             return Err(invalid());
         }
         let inactive_sender = match msg.sender_kind {
-            GroupSenderKind::Human if msg.sender_id == "owner" && msg.chain_depth == 0 => false,
+            GroupSenderKind::System
+                if msg.sender_id == "system"
+                    && msg.chain_depth == 0
+                    && delivery.room.message_kind == GroupMessageKind::Status
+                    && delivery.room.root_node_id.as_ref() == Some(&msg.origin_node_id) =>
+            {
+                false
+            }
+            GroupSenderKind::Human if msg.sender_id == "owner" && msg.chain_depth == 0 => {
+                if delivery
+                    .room
+                    .root_id
+                    .as_ref()
+                    .is_some_and(|id| id != &msg.message_id)
+                    || delivery
+                        .room
+                        .root_node_id
+                        .as_ref()
+                        .is_some_and(|n| n != &msg.origin_node_id)
+                {
+                    return Err(invalid());
+                }
+                false
+            }
             GroupSenderKind::Bot if (1..=MAX_GROUP_BOT_CHAIN).contains(&msg.chain_depth) => {
                 !member_host(group, &msg.sender_id, &msg.origin_node_id)
             }
@@ -288,7 +298,10 @@ impl GatewayState {
         if !legacy
             && (chain.len() != usize::from(msg.chain_depth)
                 || (msg.chain_depth > 0 && chain.last() != Some(&msg.sender_id))
-                || chain.iter().any(String::is_empty))
+                || chain
+                    .iter()
+                    .enumerate()
+                    .any(|(i, id)| id.is_empty() || chain[..i].contains(id)))
         {
             return Err(error(403, "Invalid group delegation"));
         }
@@ -307,28 +320,41 @@ impl GatewayState {
         } else {
             None
         };
-        let inserted = self
-            .hub
-            .storage
-            .insert_group_delivery(msg, chain)
-            .map_err(|e| match e {
-                StorageError::InvalidGroupMessageId | StorageError::SensitiveIdentifier => {
-                    invalid()
-                }
-                other => internal(other),
-            })?;
-        if !inserted || inactive_sender {
-            return Ok(delivery.message);
+        if delivery
+            .room
+            .root_id
+            .as_ref()
+            .is_some_and(|id| !valid_id(id))
+            || delivery.room.root_node_id.is_some() != delivery.room.root_id.is_some()
+            || delivery
+                .room
+                .root_node_id
+                .as_ref()
+                .is_some_and(|n| self.redactor.redact_str(&n.0) != n.0)
+            || (!delivery.hold_id.is_empty() && Uuid::parse_str(&delivery.hold_id).is_err())
+        {
+            return Err(invalid());
+        }
+        if !self.save_delivery(&mut delivery, replay, request)? {
+            if let Some(req) = request {
+                return self
+                    .receipt(req)?
+                    .ok_or_else(|| error(409, "Message ID conflict"));
+            }
+            return self.existing(&group.group_id, &delivery.room.message.message_id);
+        }
+        if inactive_sender {
+            return Ok(delivery.room);
         }
         let _ = self
             .group_updates
-            .send(RpcEvent::GroupMessageReceived(msg.clone()));
+            .send(RpcEvent::GroupMessageReceived(delivery.room.clone()));
         if let Some(peers) = peers {
             let payload = json!({"group_msg":delivery});
             let destinations: HashSet<_> = group
                 .members
                 .iter()
-                .filter_map(|m| m.bot_host_node_id.as_ref())
+                .filter_map(|m| m.member.bot_host_node_id.as_ref())
                 .chain(peers.iter().map(|p| &p.peer_node_id))
                 .collect();
             for peer in destinations.into_iter().filter(|peer| *peer != local) {
@@ -344,11 +370,11 @@ impl GatewayState {
         }
         // Legacy multi-hop history is readable but cannot prove a complete chain.
         if !legacy {
-            for bot in decide_local_group_wakeups(local, &group.members, &delivery.message) {
-                self.schedule_bot_wake(bot, BotWake::Group(delivery.clone()));
+            for bot in self.wake_targets(group, &delivery) {
+                self.schedule_bot_wake(bot, BotWake::Group(Box::new(delivery.clone())));
             }
         }
-        Ok(delivery.message)
+        Ok(delivery.room)
     }
 
     pub(super) fn receive_group_message(
@@ -360,12 +386,17 @@ impl GatewayState {
         if !(route.is_direct() || route.is_origin_verified()) {
             return Err(error(403, "Unverified group origin"));
         }
-        let delivery: GroupDelivery = serde_json::from_value(value).map_err(|_| invalid())?;
-        if delivery.message.origin_node_id != route.origin_node_id {
+        let delivery: Delivery = serde_json::from_value(value).map_err(|_| invalid())?;
+        if delivery.room.message.origin_node_id != route.origin_node_id {
             return Err(error(403, "Group origin mismatch"));
         }
         self.require_group_peer(&route.origin_node_id)?;
-        self.commit_group_message(&self.group(&delivery.message.group_id)?, delivery, false)?;
+        self.commit_group_message(
+            &self.group(&delivery.room.message.group_id)?,
+            delivery,
+            false,
+            None,
+        )?;
         Ok(())
     }
 
@@ -400,6 +431,36 @@ impl GatewayState {
         {
             return Err(error(403, "Invalid BotHome host"));
         }
+        let (root, trigger) = match &wake {
+            BotWake::Group(d) => {
+                let msg = &d.room.message;
+                (
+                    Some(Root {
+                        group_id: msg.group_id.clone(),
+                        root_id: d
+                            .room
+                            .root_id
+                            .clone()
+                            .unwrap_or_else(|| msg.message_id.clone()),
+                        node: d
+                            .room
+                            .root_node_id
+                            .clone()
+                            .unwrap_or_else(|| msg.origin_node_id.clone()),
+                        hold_id: d.hold_id.clone(),
+                    }),
+                    msg.message_id.clone(),
+                )
+            }
+            BotWake::Direct(_, _, _, root) => {
+                (root.clone(), GroupMessageId(Uuid::now_v7().to_string()))
+            }
+        };
+        if let Some(root) = &root
+            && !self.reserve_wake(root, &trigger, &id).await?
+        {
+            return Ok(());
+        }
         // A burst or a replay can deliver several messages for the same busy BotHome.
         let locked = loop {
             match self.try_lock_session_and_workspace(&thread, false) {
@@ -425,10 +486,9 @@ impl GatewayState {
         if current.host_node_id != *local
             || current.home_thread_id.as_ref() != Some(&thread_id)
             || match &wake {
-                BotWake::Group(GroupDelivery { message: msg, .. }) => {
-                    !decide_local_group_wakeups(local, &self.group(&msg.group_id)?.members, msg)
-                        .contains(&id)
-                }
+                BotWake::Group(d) => !self
+                    .wake_targets(&self.group(&d.room.message.group_id)?, d)
+                    .contains(&id),
                 BotWake::Direct(event, ..) => event.thread_id != thread_id,
             }
         {
@@ -441,17 +501,20 @@ impl GatewayState {
         }
         let session = locked.0.clone();
         let (turn, depth, prompt, mind_access_mode) = match &wake {
-            BotWake::Group(GroupDelivery { message: msg, .. }) => (
-                TurnId(Uuid::new_v4().to_string()),
-                msg.chain_depth,
-                Prompt::Text(group_prompt(msg)),
-                if &msg.origin_node_id == local {
-                    BotMindAccessMode::ReadWrite
-                } else {
-                    BotMindAccessMode::ReadOnly
-                },
-            ),
-            BotWake::Direct(event, depth, _) => (
+            BotWake::Group(d) => {
+                let msg = &d.room.message;
+                (
+                    room_turn(&msg.group_id),
+                    msg.chain_depth,
+                    Prompt::Text(group_prompt(msg)),
+                    if &msg.origin_node_id == local {
+                        BotMindAccessMode::ReadWrite
+                    } else {
+                        BotMindAccessMode::ReadOnly
+                    },
+                )
+            }
+            BotWake::Direct(event, depth, ..) => (
                 event.turn_id.clone(),
                 *depth,
                 Prompt::StoredBotDm(format!("Bot direct message: {}", event.payload)),
@@ -469,23 +532,43 @@ impl GatewayState {
                 depth,
                 delegation_chain: match &wake {
                     BotWake::Group(delivery) => delivery.delegation_chain.clone(),
-                    BotWake::Direct(_, _, chain) => chain.clone(),
+                    BotWake::Direct(_, _, chain, _) => chain.clone(),
                 },
                 is_group: matches!(wake, BotWake::Group(_)),
                 decision: None,
+                root: root.clone(),
+                thread: thread_id.clone(),
+                stopped: false,
             },
         );
+        let guard = TurnGuard(self, turn.clone());
+        if let Some(root) = &root
+            && !root.current(&self.group(&root.group_id)?)
+        {
+            return Ok(());
+        }
         let started = self
             .prompt_with_locked_overrides(thread_id.clone(), prompt, overrides, Some(locked))
             .await;
         if started.is_ok() {
+            if self.group_turns.lock().unwrap()[&turn].stopped {
+                let _ = self.cancel(ThreadTurnParams {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn.clone(),
+                    target_node_id: None,
+                });
+            }
             // The runtime releases this guard only after persisting the terminal event.
             drop(session.endpoint.lock().await);
         }
         let result = started.and_then(|_| {
-            let BotWake::Group(GroupDelivery { message: msg, .. }) = wake else {
+            let BotWake::Group(d) = wake else {
                 return Ok(());
             };
+            let msg = d.room.message;
+            if self.group_turns.lock().unwrap()[&turn].stopped {
+                return Ok(());
+            }
             let Some(text) = self
                 .hub
                 .storage
@@ -499,6 +582,8 @@ impl GatewayState {
                     GroupPostMessageParams {
                         group_id: msg.group_id,
                         message_id: None,
+                        message_kind: None,
+                        request_id: None,
                         body_md: body.into(),
                         mentions: None,
                         reply_to_id: Some(msg.message_id),
@@ -508,12 +593,12 @@ impl GatewayState {
             }
             Ok(())
         });
-        self.group_turns.lock().unwrap().remove(&turn);
+        drop(guard);
         result
     }
 
     pub(super) fn sync_groups(self: &Arc<Self>) {
-        let Ok(groups) = self.hub.storage.list_groups(None) else {
+        let Ok(groups) = self.rooms(None) else {
             eprintln!("Failed to load groups for sync");
             return;
         };
@@ -538,14 +623,15 @@ impl GatewayState {
                     .entry(key)
                     .or_default()
                     .clone();
-                let Ok(mut cursor) = cursor.try_lock_owned() else {
+                let Ok(lock) = cursor.try_lock_owned() else {
                     continue;
                 };
                 let state = self.clone();
                 let peer = peer.clone();
                 let id = group.group_id.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = state.pull_group(&peer, &id, &mut cursor).await {
+                    let _lock = lock;
+                    if let Err(err) = state.pull_group(&peer, &id).await {
                         eprintln!("Group sync deferred ({})", err.code);
                     }
                 });
@@ -553,12 +639,8 @@ impl GatewayState {
         }
     }
 
-    async fn pull_group(
-        self: &Arc<Self>,
-        peer: &NodeId,
-        id: &GroupId,
-        after: &mut Option<(i64, GroupMessageId)>,
-    ) -> RpcResult<()> {
+    async fn pull_group(self: &Arc<Self>, peer: &NodeId, id: &GroupId) -> RpcResult<()> {
+        let mut after = self.cursor(peer, id)?;
         // Only ordered page receipts advance the cursor. A newer live event
         // must never move it past a gap from an earlier disconnect.
         loop {
@@ -571,14 +653,13 @@ impl GatewayState {
                 .mesh
                 .request(peer, JsonRpcId::Null, RpcCall::GroupSyncSince(p))
                 .await?;
-            let page: GroupDeliveryPage =
-                serde_json::from_value(response).map_err(|_| invalid())?;
+            let page: Page = serde_json::from_value(response).map_err(|_| invalid())?;
             if page.messages.len() > PAGE as usize || (page.has_more && page.messages.is_empty()) {
                 return Err(invalid());
             }
             let group = self.group(id)?;
             for delivery in page.messages {
-                let msg = &delivery.message;
+                let msg = &delivery.room.message;
                 let position = (msg.created_at_ms, msg.message_id.clone());
                 if &msg.origin_node_id != peer
                     || &msg.group_id != id
@@ -587,24 +668,33 @@ impl GatewayState {
                     return Err(invalid());
                 }
                 // Replays can predate a membership change. Only a new row needs authorization.
-                if !self
+                if self
                     .hub
                     .storage
                     .group_message_exists(id, &msg.message_id)
                     .map_err(internal)?
-                    && let Err(err) = self.commit_group_message(&group, delivery, true)
                 {
+                    self.advance_cursor(peer, id, &position)?;
+                } else if let Err(err) = self.commit_group_message(&group, delivery, true, None) {
                     if !matches!(err.code, 403 | -32602) {
                         return Err(err);
                     }
                     eprintln!("Skipping rejected group history entry ({})", err.code);
+                    self.advance_cursor(peer, id, &position)?;
                 }
-                *after = Some(position);
+                after = Some(position);
             }
             if !page.has_more {
                 return Ok(());
             }
         }
+    }
+}
+
+struct TurnGuard<'a>(&'a GatewayState, TurnId);
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        self.0.group_turns.lock().unwrap().remove(&self.1);
     }
 }
 
@@ -695,8 +785,8 @@ mod tests {
         assert_eq!(denied.code, -32601);
         let original = a.post_group_message(params.clone(), None).unwrap();
         let mut spoof = original.clone();
-        spoof.origin_node_id = b.mesh.identity.node_id().clone();
-        spoof.message_id = GroupMessageId(Uuid::now_v7().to_string());
+        spoof.message.origin_node_id = b.mesh.identity.node_id().clone();
+        spoof.message.message_id = GroupMessageId(Uuid::now_v7().to_string());
         for msg in [&original, &spoof] {
             a.mesh
                 .router

@@ -526,3 +526,33 @@ fn owner_bot_routes_survive_wire_roundtrip() {
         );
     }
 }
+
+#[test]
+fn rooms_legacy_params_and_safe_sequence() {
+    let member: GroupAddMemberParams =
+        from_value(json!({"group_id":"g","member_kind":"bot","member_id":"a"})).unwrap();
+    assert_eq!(member.member_id.as_deref(), Some("a"));
+    assert_eq!(member.slug, None);
+    let m = json!({"message_id":"m","group_id":"g","sender_kind":"human","sender_id":"owner","sender_name":"Owner","body_md":"hi","mentions":[],"chain_depth":0,"origin_node_id":"here","created_at_ms":1});
+    let mut row: RoomMessage = from_value(m).unwrap();
+    assert_eq!(row.message_kind, GroupMessageKind::Message);
+    for seq in [9_007_199_254_740_991u64, 9_007_199_254_740_992] {
+        let safe = seq == 9_007_199_254_740_991;
+        row.seq = seq;
+        assert_eq!(to_value(&row).is_ok(), safe);
+        let page = json!({"group_id":"g","since":seq});
+        assert_eq!(from_value::<GroupListMessagesParams>(page).is_ok(), safe);
+    }
+    assert!(
+        from_value::<GroupPostMessageParams>(
+            json!({"group_id":"g","body_md":"hi","message_kind":"system"})
+        )
+        .is_err()
+    );
+    assert!(
+        from_value::<GroupPostMessageParams>(
+            json!({"group_id":"g","body_md":"hi","root_id":"fake"})
+        )
+        .is_err()
+    );
+}

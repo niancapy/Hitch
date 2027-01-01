@@ -47,6 +47,65 @@ pub fn group_prompt(msg: &BotGroupMessage) -> String {
     )
 }
 
+pub fn room_mentions(body: &str) -> Vec<&str> {
+    let mut result = vec![];
+    let mut fence = None;
+    let mut inline = 0;
+    for line in body.lines() {
+        let text = line.trim_start();
+        let bytes = text.as_bytes();
+        if let Some(&mark @ (b'~' | b'`')) = bytes.first() {
+            let width = bytes.iter().take_while(|&&b| b == mark).count();
+            if width >= 3 {
+                match fence {
+                    None => {
+                        fence = Some((mark, width));
+                        inline = 0;
+                    }
+                    Some((c, n)) if mark == c && width >= n && text[width..].trim().is_empty() => {
+                        fence = None
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+        }
+        if fence.is_some() {
+            continue;
+        }
+        let mut i = 0;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if c == b'`' {
+                let n = bytes[i..].iter().take_while(|&&b| b == c).count();
+                if inline == 0 {
+                    inline = n
+                } else if inline == n {
+                    inline = 0
+                }
+                i += n;
+                continue;
+            }
+            i += 1;
+            if inline != 0
+                || c != b'@'
+                || i > 1 && (bytes[i - 2].is_ascii_alphanumeric() || b"_@".contains(&bytes[i - 2]))
+            {
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || b"_-".contains(&bytes[i]))
+            {
+                i += 1
+            }
+            if i > start {
+                result.push(&text[start..i]);
+            }
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +157,14 @@ mod tests {
         assert_eq!(group_reply("  NO_REPLY\n"), None);
         assert_eq!(group_reply("  "), None);
         assert_eq!(group_reply("example\nNO_REPLY"), Some("example\nNO_REPLY"));
+    }
+    #[test]
+    fn room_markdown_mentions() {
+        assert_eq!(
+            room_mentions(
+                "请@abc-1看 x@mail.io @everyone `@hidden` ``@x`y``\n~~~rust\n@hidden\n~~~\n```\n@hidden\n```\n@all"
+            ),
+            ["abc-1", "everyone", "all"]
+        );
     }
 }

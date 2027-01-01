@@ -877,7 +877,7 @@ impl GatewayState {
         if !remote {
             self.check_quota(&adapter)?;
         }
-        let (session, endpoint, workspace, _admission) = match prelocked {
+        let (session, mut endpoint, workspace, _admission) = match prelocked {
             Some(locked) => locked,
             None => self.try_lock_session_and_workspace(&thread, false)?,
         };
@@ -892,6 +892,10 @@ impl GatewayState {
                 .update_thread_permission_mode(&thread_id, mode)
                 .map_err(|err| self.diagnostic("Save thread permissions", err))?;
             *session.mode.lock().unwrap() = mode;
+        }
+        let room_turn = super::groups::room_scope(&id).is_some();
+        if room_turn && endpoint.is_some() {
+            self.retire_endpoint(&thread_id, &session, &mut endpoint);
         }
         let mind_access_mode = overrides.mind_access_mode;
         let (mut endpoint, workspace) = if remote {
@@ -996,6 +1000,7 @@ impl GatewayState {
                             &hub.storage,
                             &state.redactor,
                             &thread.thread_id,
+                            super::groups::room_scope(&id),
                             budget,
                             &prefix,
                             input,
@@ -1176,7 +1181,8 @@ impl GatewayState {
                 r.stop_reason, AcpStopReason::EndTurn | AcpStopReason::MaxTokens
             ));
             let mut retiring = events.timed_out_endpoint.take();
-            if result.is_err()
+            if room_turn
+                || result.is_err()
                 || endpoint.is_none()
                 || ((!hot || injected_mind) && !completed)
                 || matches!(&result, Ok(r) if matches!(r.stop_reason, AcpStopReason::QuotaExhausted { .. }))

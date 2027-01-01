@@ -57,7 +57,11 @@ impl GatewayState {
         Ok(bot)
     }
 
-    async fn bot_catalog(&self, local_only: bool, resolve: bool) -> RpcResult<Vec<BotDetails>> {
+    pub(super) async fn bot_catalog(
+        &self,
+        local_only: bool,
+        resolve: bool,
+    ) -> RpcResult<Vec<BotDetails>> {
         let mut rows = self.hub.storage.bot_details(None).map_err(internal)?;
         let mut projected: std::collections::HashSet<_> = rows
             .iter()
