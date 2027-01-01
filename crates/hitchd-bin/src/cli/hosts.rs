@@ -145,15 +145,27 @@ pub async fn run(client: &mut Client, a: &Args) -> Result<Value> {
 
 pub async fn diagnose(home: &HitchHomePaths, local: Local, a: &Args) -> Result<Value> {
     let doctor = a.path == "doctor";
-    let mut nodes = Vec::new();
-    let (health, problem) = match local.health().await {
+    let (health, nodes, problem) = match local.health().await {
         Ok(health) => {
-            let mut client = local.connect(&health, None).await?;
-            nodes = list(&mut client, false).await?;
-            (health, None)
+            let fetch = async {
+                let mut client = local.connect(&health, None).await?;
+                list(&mut client, a.has("full") && !doctor).await
+            }
+            .await;
+            match fetch {
+                Ok(nodes) => (health, nodes, None),
+                Err(error) => (health, Vec::new(), Some(error.code)),
+            }
         }
-        Err(e) if e.code == "DAEMON_OFFLINE" || doctor => (Value::Null, Some(e.code)),
-        Err(e) => return Err(e),
+        Err(error) => (
+            Value::Null,
+            Vec::new(),
+            Some(if a.has("listen") {
+                error.code
+            } else {
+                local.runtime_problem.unwrap_or(error.code)
+            }),
+        ),
     };
     let registry = NodeAgentRegistry::new(home.clone(), local.config.clone());
     let probes = registry.probe_all_agents(&DefaultProbeRunner, None).await;

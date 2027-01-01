@@ -73,6 +73,7 @@ async fn cli_remote_chat_and_control() {
     ];
     let sent = cli(&caller, &args).await;
     assert_eq!(sent["target_node_id"], peer.node);
+    assert_eq!(sent["request_id"], request_id);
     assert_eq!(sent["final_text"], "done");
     assert_eq!(cli(&caller, &args).await["turn_id"], sent["turn_id"]);
     let id = sent["thread_id"].as_str().unwrap();
@@ -154,6 +155,21 @@ async fn cli_terminal_and_discovery_lifetime() {
     .await;
     let id = pty["pty_id"].as_str().unwrap();
     assert_eq!(cli(&server, &["pty", "list"]).await[0]["pty_id"], id);
+    let preview = cli(
+        &server,
+        &[
+            "pty",
+            "export-excerpt",
+            id,
+            "--node",
+            "local",
+            "--max-chars",
+            "100",
+        ],
+    )
+    .await;
+    assert_eq!(preview["pty_id"], id);
+    assert!(preview["excerpt"].as_str().unwrap().chars().count() <= 100);
     assert_eq!(
         cli(&server, &["pty", "kill", id, "--node", "local"]).await["pty_id"],
         id
@@ -201,7 +217,8 @@ async fn cli_stdin_async_and_turn_scoped_events() {
     let ids: Value = serde_json::from_slice(&out.stdout).unwrap();
     let id = ids["thread_id"].as_str().unwrap();
     assert_eq!(ids["target_node_id"], server.node);
-    assert_eq!(ids.as_object().unwrap().len(), 3);
+    assert!(uuid::Uuid::parse_str(ids["request_id"].as_str().unwrap()).is_ok());
+    assert_eq!(ids.as_object().unwrap().len(), 4);
     let mut watcher = ManagedChild::spawn(command().args(["thread", "watch", id])).unwrap();
     let mut lines = tokio::io::BufReader::new(watcher.take_stdout().unwrap()).lines();
     timeout(Duration::from_secs(5), async {
@@ -244,7 +261,8 @@ async fn cli_stdin_async_and_turn_scoped_events() {
         ],
     )
     .await;
-    assert!(cancelled.is_null());
+    assert_eq!(cancelled.get("result"), Some(&Value::Null));
+    assert!(uuid::Uuid::parse_str(cancelled["request_id"].as_str().unwrap()).is_ok());
     timeout(Duration::from_secs(5), async {
         loop {
             if server
@@ -341,6 +359,8 @@ async fn cli_custom_tui_reports_required_manual_brief() {
     )
     .await;
     assert_eq!(result["requires_manual_copy"], true);
+    assert!(uuid::Uuid::parse_str(result["request_id"].as_str().unwrap()).is_ok());
+    assert_eq!(result["handoff_id"], result["request_id"]);
     let path = result["brief_path"].as_str().unwrap();
     assert!(path.starts_with("handoff-briefs/"));
     assert!(
@@ -359,4 +379,118 @@ async fn cli_custom_tui_reports_required_manual_brief() {
         ],
     )
     .await;
+}
+
+#[tokio::test]
+async fn cli_projects_mounts_inspection_and_leases() {
+    let node = node_with_tui().await;
+    let root = node.dir.path().join("source");
+    m5::init_git_repo(&root);
+    let file = node.dir.path().join("params.json");
+    std::fs::write(
+        &file,
+        json!({"project_id":"demo","name":"Example"}).to_string(),
+    )
+    .unwrap();
+    let project = cli(
+        &node,
+        &["project", "upsert", "--file", file.to_str().unwrap()],
+    )
+    .await;
+    assert_eq!(project["project_id"], "demo");
+    assert!(uuid::Uuid::parse_str(project["request_id"].as_str().unwrap()).is_ok());
+    assert_eq!(
+        cli(&node, &["project", "show", "demo"]).await["name"],
+        "Example"
+    );
+    let params = json!({"mount_id":"source","project_id":"demo","node_id":node.node,
+        "local_path":root,"role":"primary-dev","strategy_kind":"git_worktree"});
+    assert_eq!(
+        cli(&node, &["mount", "upsert", &params.to_string()]).await["mount_id"],
+        "source"
+    );
+    let report = cli(
+        &node,
+        &[
+            "workspace",
+            "inspect",
+            root.to_str().unwrap(),
+            "--node",
+            "local",
+        ],
+    )
+    .await;
+    assert_eq!(report["node_id"], node.node);
+    assert_eq!(
+        report["canonical_path"],
+        json!(root.canonicalize().unwrap())
+    );
+    let mut lease = vec![
+        "mount", "lease", "acquire", "--mount", "source", "--run", "one", "--node", "local",
+    ];
+    let acquired = cli(&node, &lease).await;
+    assert_eq!(acquired["lease_epoch"], 1);
+    assert_eq!(acquired["holder_node_id"], node.node);
+    lease.extend(["--epoch", "1"]);
+    lease[2] = "renew";
+    assert_eq!(cli(&node, &lease).await["lease_epoch"], 1);
+    lease[2] = "verify";
+    assert_eq!(cli(&node, &lease).await["valid"], true);
+    lease[2] = "release";
+    assert_eq!(cli(&node, &lease).await.get("result"), Some(&Value::Null));
+    lease[2] = "verify";
+    assert_eq!(cli(&node, &lease).await["valid"], false);
+    assert_eq!(
+        cli(&node, &["mount", "delete", "source"]).await["deleted"],
+        true
+    );
+    assert_eq!(
+        cli(&node, &["project", "delete", "demo"]).await["deleted"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn cli_writable_mount_candidates_are_explicit() {
+    use hitchd_acp::process_cage::{ManagedCommandSpec, spawn_and_capture};
+    let node = node_with_tui().await;
+    let remote = node_with_tui().await;
+    mesh::pair(&mut node.connect().await, &remote).await;
+    for expected in [vec![], vec!["one", "two"]] {
+        for name in &expected {
+            mount(&remote, name).await;
+            timeout(Duration::from_secs(5), async {
+                while node
+                    .hub
+                    .storage
+                    .get_mount(&MountId(name.to_string()))
+                    .unwrap()
+                    .is_none()
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let out = spawn_and_capture(
+            ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+                .env("HITCH_HOME", node.dir.path())
+                .args(["send", "--node", "lab", "test", "--json"]),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let err: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(err["error"]["code"], "AMBIGUOUS");
+        assert_eq!(err["error"]["retryable"], false);
+        let listed = err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .split_once("Candidates: ")
+            .unwrap()
+            .1;
+        assert_eq!(listed, format!("[{}]", expected.join(", ")));
+    }
 }

@@ -112,12 +112,8 @@ impl NodeAgentRegistry {
         &self,
         adapter: &AdapterKind,
     ) -> Result<ActiveSessionLease, RegistryError> {
-        let mut slot = self.ensure_enabled(adapter)?;
-        // Agent TUI filters HITCH_* overrides. Human shells never acquire an agent lease.
-        slot.config.extra_env.retain(|k, _| !k.eq_ignore_ascii_case("HITCHD_AGENT_CONTEXT"));
-        slot.config.extra_env.insert("HITCHD_AGENT_CONTEXT".into(), "1".into());
         Ok(ActiveSessionLease {
-            slot,
+            slot: self.ensure_enabled(adapter)?,
             _active: self.active.clone(),
         })
     }

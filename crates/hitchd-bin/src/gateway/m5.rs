@@ -415,6 +415,9 @@ impl GatewayState {
                     requested_profile.as_deref(),
                 )?;
                 if let Some(dm) = req.get("bot_dm") {
+                    if req.get("call").is_some() {
+                        return Err(error(403, "Ambiguous bot dispatch"));
+                    }
                     return state.receive_bot_dm(&route.origin_node_id, &token.bot_id,
                         serde_json::from_value(dm.clone()).map_err(|_| invalid())?);
                 }
@@ -424,7 +427,7 @@ impl GatewayState {
                 state.local(&route.target_node_id)?;
                 match call {
                     RpcCall::ThreadPrompt(p) => state.incoming_bot_prompt(&route, p).await,
-                    RpcCall::NodeAgentsProbe(_) | RpcCall::BotMindHistory(_) => state.dispatch(call).await,
+                    RpcCall::NodeAgentsProbe(_) => state.dispatch(call).await,
                     _ => Err(forbidden()),
                 }
             }

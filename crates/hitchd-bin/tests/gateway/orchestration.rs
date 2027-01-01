@@ -1565,8 +1565,35 @@ async fn cli_worker_gate_and_cancel_match_live_dispatch() {
         live.await.unwrap(),
         AcpPermissionResolution::RejectOnce { reason: None }
     );
+    let dispatch = run["dispatch_id"].as_str().unwrap();
+    let shown = cli(
+        &server,
+        &[
+            "worker",
+            "show",
+            "permission",
+            "--thread",
+            id,
+            "--dispatch",
+            dispatch,
+        ],
+    )
+    .await;
+    assert_eq!(shown["run_id"], run["run_id"]);
     assert_eq!(
-        cli(&server, &["worker", "cancel", "permission", "--thread", id]).await["cancelled"],
+        cli(
+            &server,
+            &[
+                "worker",
+                "cancel",
+                "permission",
+                "--thread",
+                id,
+                "--dispatch",
+                dispatch
+            ]
+        )
+        .await["cancelled"],
         true
     );
     assert!(child.finish.is_closed());

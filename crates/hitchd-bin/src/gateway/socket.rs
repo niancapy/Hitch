@@ -393,16 +393,19 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
             }
             let out = out.clone();
             let state = state.clone();
-            let receipt = if !notification && value.get("request_id").is_some() {
-                match state.requests.begin(&value) {
+            let keyed = (!notification && value.get("request_id").is_some()).then(|| value.clone());
+            let call = rpc::parse(value, &state);
+            let receipt = if let Some(request) = keyed.filter(|_| call.is_ok()) {
+                match state.requests.begin(&request) {
                     Ok(receipt) => Some(receipt),
                     Err(reply) => {
                         out.reply(id, reply).await?;
                         continue;
                     }
                 }
-            } else { None };
-            let call = rpc::parse(value, &state);
+            } else {
+                None
+            };
             if let Ok(rpc::Call::Unsubscribe(key)) = call {
                 if let Some(task) = subscriptions.remove(&key) {
                     task.abort();

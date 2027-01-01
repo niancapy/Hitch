@@ -46,6 +46,14 @@ impl Requests {
                 | "orchestrator.task_cancel"
                 | "hosts.advertise_link_create"
                 | "workspace.handoff"
+                | "project.upsert"
+                | "project.delete"
+                | "mount.upsert"
+                | "mount.delete"
+                | "mount.lease_acquire"
+                | "mount.lease_renew"
+                | "mount.lease_release"
+                | "mesh.sync_workspace"
         ) {
             return Err(Err(rpc::invalid()));
         }

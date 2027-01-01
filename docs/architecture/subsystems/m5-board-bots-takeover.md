@@ -72,7 +72,7 @@ applies_to:
 
 - **第一道围栏（宿主侧）**：调度及 `GatewayWorker` 跨机执行前由 `assert_node_visible` 与 `ProjectTakeoverManager::assert_bot_can_dispatch` 联合校验目标节点在 `visible_nodes` 内、Bot 持有该工程有效接管且请求工种满足 `allowed_profiles` 白名单，并签发/透传 `BotCapabilityToken`、`bot_id` 与 `requested_profile`（覆盖 `dispatch_bot_remote_request`、`board_verify` 与 `remote_turn`）。
 - **第二道围栏（目标侧）**：宿主经 [bot_token](../../../crates/hitchd-mesh/src/bot_token.rs) 使用本机 Ed25519 私钥签发带 `hitch-bot-cap-v1\0` 域分离前缀的 `BotCapabilityToken`。目标节点在 `receive_bot_dispatch`、`receive_board_verify` 与 `receive_worker` 中统一经 `verify_incoming_bot_token_from` 校验全字段：签发者 `issuer_node_id` 与认证来源一致、`bot_id` 匹配、互信公钥与 Ed25519 签名、有效期与时钟漂移、本机位于 `visible_nodes`，且当 `allowed_profiles` 非空时必须显式提供并命中 `requested_profile`；伪造、篡改、缺失工种、过期或越权请求均硬拒绝（403）。
-- 验签后的 `bot_dispatch` 只接收专用私聊、受限 BotHome 的 `thread.prompt`、`node.agents_probe` 和只读 `bot.mind_history`。其他请求统一返回 403，包括新增方法。禁止进入通用 Mesh 分发。见[有效签名的越权回归](../../../crates/hitchd-bin/tests/gateway/m5.rs)。
+- 验签后的 `bot_dispatch` 只接收专用私聊 `bot_dm`、可见 BotHome 的 `thread.prompt` 和 `node.agents_probe`。同帧混用 `bot_dm` 与 `call` 或读取 `bot.mind_history` 返回 403。其他请求统一返回 403，包括新增方法。禁止进入通用 Mesh 分发。见[有效签名的越权回归](../../../crates/hitchd-bin/tests/gateway/m5.rs)。
 - **规范 HLC 键与原子换帅**：[ProjectTakeoverManager](../../../crates/hitchd-orchestrator/src/takeover.rs) 与 [Storage](../../../crates/hitchd-storage/src/bots.rs) 通过 `bind_takeover_atomic` 与 `delete_bot_and_deactivate_takeovers` 在单条 SQLite `TransactionBehavior::Immediate` 事务内原子校验工程/Bot 存活、按 `(project_id, role)` 失活原活跃接管并写入新状态；编排层不再写入非规范伪 HLC 键，统一由网关 `record_and_broadcast_op` 赋予规范 HLC 键并广播 `event.takeover_updated` 与 oplog。
 
 ## board-mcp 与四大薄工作台不变量

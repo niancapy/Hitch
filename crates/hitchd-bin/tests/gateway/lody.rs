@@ -1570,24 +1570,14 @@ async fn lody_bot_mind_store_auto_git_freeze_rollback_and_readonly_isolation() {
     let node_a_id = NodeId(server_a.node.clone());
     let caller_bot_id = BotId("bot-external-caller".into());
 
-    // Cross-subject read (bot.mind_history) succeeds over mesh.
-    let remote_hist_val = server_b
-        .state
-        .dispatch_bot_remote_request(
-            &node_a_id,
-            &caller_bot_id,
-            None,
-            None,
-            RpcCall::BotMindHistory(BotMindHistoryParams {
-                bot_id: bot_id.clone(),
-                limit: Some(10),
-            }),
-        )
-        .await
-        .expect("cross-subject read-only bot.mind_history should succeed");
-    let remote_hist: BotMindHistoryResult = serde_json::from_value(remote_hist_val).unwrap();
-    assert_eq!(remote_hist.commits.len(), 3);
-    assert!(remote_hist.session_frozen);
+    let history = RpcCall::BotMindHistory(BotMindHistoryParams {
+        bot_id: bot_id.clone(),
+        limit: Some(10),
+    });
+    let denied = server_b.state
+        .dispatch_bot_remote_request(&node_a_id, &caller_bot_id, None, None, history.clone())
+        .await;
+    assert_eq!(denied.err().map(|err| err.code), Some(403));
 
     // Cross-subject write (`bot.mind_put`) is physically rejected with 403 ReadOnlyAccessDenied.
     let remote_put_err = server_b
@@ -1623,6 +1613,21 @@ async fn lody_bot_mind_store_auto_git_freeze_rollback_and_readonly_isolation() {
         .await
         .expect_err("cross-subject bot.mind_rollback must be physically rejected");
     assert_eq!(remote_rb_err.code, 403, "{remote_rb_err:?}");
+
+    // The paired owner's ordinary Mesh channel retains cross-subject read access.
+    let owner = super::mesh::node().await;
+    let router = super::m5::paired_router(&owner, &server_a).await;
+    let response = router.route_rpc(&node_a_id, JsonRpcRequest {
+        jsonrpc: JsonRpcVersion::V2,
+        id: JsonRpcId::String("owner-history".into()),
+        call: history,
+    }).await.unwrap();
+    let JsonRpcResponse::Success(reply) = response else {
+        panic!("owner history lookup failed");
+    };
+    let remote_hist: BotMindHistoryResult = serde_json::from_value(reply.result).unwrap();
+    assert_eq!(remote_hist.commits.len(), 3);
+    assert!(remote_hist.session_frozen);
 
     // Non-owner local control plane attempting to mutate a remote-hosted bot also gets 403.
     let replicated_bot_on_b = call(

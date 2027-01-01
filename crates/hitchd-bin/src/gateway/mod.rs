@@ -341,6 +341,7 @@ async fn health(
 async fn upgrade(
     State(state): State<Arc<GatewayState>>,
     Extension(runtime): Extension<Arc<Runtime>>,
+    query: Result<axum::extract::Query<Vec<(String, String)>>, axum::extract::rejection::QueryRejection>,
     headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
@@ -368,11 +369,24 @@ async fn upgrade(
             return StatusCode::FORBIDDEN.into_response();
         }
     }
+    let Ok(axum::extract::Query(query)) = query else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let mut tokens = query.iter().filter(|(k, _)| k == "token");
     let mut auth = headers.get_all(header::AUTHORIZATION).iter();
-    match auth.next() {
-        Some(value) if auth.next().is_none() && runtime.accepts(value.as_bytes()) => {}
-        None if headers.contains_key(header::ORIGIN) => {}
+    let credential = match (auth.next(), tokens.next()) {
+        (None, None) if headers.contains_key(header::ORIGIN) => None,
+        (Some(value), None) if auth.next().is_none() => {
+            let Some(token) = value.as_bytes().strip_prefix(b"Bearer ") else {
+                return StatusCode::UNAUTHORIZED.into_response();
+            };
+            Some(token)
+        }
+        (None, Some((_, token))) if tokens.next().is_none() => Some(token.as_bytes()),
         _ => return StatusCode::UNAUTHORIZED.into_response(),
+    };
+    if credential.is_some_and(|token| !runtime.accepts(token)) {
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     let ws = match ws {
         Ok(ws) => ws,

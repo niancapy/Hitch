@@ -9,6 +9,21 @@ pub async fn summary(c: &mut Client, id: &str) -> Result<Value> {
         .ok_or_else(|| Error::new("RPC_ERROR", "Thread missing or owner offline"))
 }
 
+fn workspace_path(path: &std::path::Path) -> Result<Value> {
+    Ok(json!(
+        path.to_str()
+            .ok_or_else(|| usage("Working directory must be UTF-8"))?
+    ))
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_non_unicode_working_directory_is_usage_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(b"bad-\xff"));
+    assert_eq!(workspace_path(path).unwrap_err().code, "USAGE");
+}
+
 async fn create(c: &mut Client, a: &Args) -> Result<Value> {
     let node = hosts::node(c, a.get("node").unwrap_or("local")).await?;
     let adapter = if a.has("adapter") {
@@ -27,8 +42,9 @@ async fn create(c: &mut Client, a: &Args) -> Result<Value> {
         p["mount_id"] = mount["mount_id"].clone();
         p["project_id"] = mount["project_id"].clone();
     } else {
-        p["workspace_path"] =
-            json!(env::current_dir().map_err(|_| usage("Cannot read working directory"))?);
+        p["workspace_path"] = workspace_path(
+            &env::current_dir().map_err(|_| usage("Cannot read working directory"))?,
+        )?;
     }
     let mut thread = c.write("thread.create", p).await?;
     if a.has("model") || a.has("effort") {
@@ -84,7 +100,7 @@ async fn prompt(c: &mut Client, a: &Args, thread: Value, text: String) -> Result
         return Ok(result);
     }
     // Retries can refer to a turn older than the snapshot.
-    let after = if a.has("request-id") {
+    let after = if a.explicit_request_id {
         0
     } else {
         thread["last_seq"].as_u64().unwrap_or(0)
@@ -126,16 +142,24 @@ async fn prompt(c: &mut Client, a: &Args, thread: Value, text: String) -> Result
 async fn history(c: &mut Client, a: &Args, id: &str, limit: usize) -> Result<Vec<Value>> {
     let last = summary(c, id).await?["last_seq"].as_u64().unwrap_or(0);
     let after = last.saturating_sub(limit as u64);
+    if after == last {
+        return Ok(vec![]);
+    }
     let mut rows = subscribe(c, id, after).await?;
     let mut events = vec![];
-    for _ in after..last {
+    loop {
         let mut row = event(c, id, &mut rows).await?;
         if !a.has("full") {
             hosts::compact(&mut row, &["seq", "turn_id", "event_kind", "payload"]);
         }
+        let seq = row["seq"]
+            .as_u64()
+            .ok_or_else(|| Error::new("RPC_ERROR", "Missing event sequence"))?;
         events.push(row);
+        if seq >= last {
+            return Ok(events);
+        }
     }
-    Ok(events)
 }
 
 pub async fn run(c: &mut Client, a: &Args) -> Result<Option<Value>> {

@@ -49,6 +49,16 @@ async fn cli_readonly_help_and_missing_daemon() {
             "send",
             "up",
             "peer identity",
+            "pty export-excerpt",
+            "worker show",
+            "workspace inspect",
+            "workspace sync",
+            "project show",
+            "project upsert",
+            "project delete",
+            "mount upsert",
+            "mount lease",
+            "mount delete",
         ] {
             assert!(value["commands"].as_array().unwrap().iter().any(
                 |v| v["path"] == path && v["example"].as_str().unwrap().starts_with("hitchd ")
@@ -80,6 +90,7 @@ async fn cli_readonly_help_and_missing_daemon() {
     )
     .await;
     assert_eq!(expired["error"]["code"], "TIMEOUT");
+    assert_eq!(expired["error"]["retryable"], true);
     fake.abort();
     assert!(fake.await.unwrap_err().is_cancelled());
     let missing = result(cli(&home, &["hosts", "list", "--listen", &addr]), 1).await;
@@ -122,6 +133,7 @@ async fn cli_no_agent_or_forged_owner_fallback() {
     let task = tokio::spawn(server.serve());
     for key in [
         "HITCH_AGENT_CONTEXT",
+        "HITCHD_AGENT_CONTEXT",
         "HITCH_TOOL_BROKER_TOKEN",
         "HITCH_SESSION_TOKEN",
         "HITCH_WORKER_TOKEN",
@@ -226,4 +238,132 @@ async fn cli_alias_uses_invoked_name_and_validates_before_connecting() {
                 .contains("hitch hosts list")
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn discovery_refuses_links_oversized_files_and_writable_parents() {
+    use hitchd_bin::gateway::Runtime;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let file = dir.path().join("runtime.json");
+    let data = json!({"pid":1,"node_id":"local","listen_addr":"127.0.0.1:9400","started_at_ms":42,
+        "cli_token":"a".repeat(64),"daemon_version":"1"})
+    .to_string();
+    fs::write(&file, &data).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(Runtime::read(&home).unwrap().pid, 1);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(Runtime::read(&home).is_err());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&file, format!("{data}{}", " ".repeat(8192))).unwrap();
+    assert!(Runtime::read(&home).is_err());
+    fs::write(&file, &data).unwrap();
+    let target = dir.path().join("target");
+    fs::rename(&file, &target).unwrap();
+    symlink(&target, &file).unwrap();
+    assert!(Runtime::read(&home).is_err());
+    fs::remove_file(&file).unwrap();
+    fs::rename(target, file).unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(Runtime::read(&home).is_err());
+}
+
+#[tokio::test]
+async fn cli_broken_runtime_is_diagnostic_only_for_readonly_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let state = GatewayState::open(HitchHomePaths::new(root)).unwrap();
+    let server = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), state)
+        .await
+        .unwrap();
+    let addr = server.local_addr().unwrap().to_string();
+    let task = tokio::spawn(server.serve());
+    let path = root.join("runtime.json");
+    let mut stale: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    stale["pid"] = json!(0);
+    for data in [stale.to_string(), "{broken".into()] {
+        fs::write(&path, &data).unwrap();
+        for args in [vec!["skills", "get"], vec!["agent-context"]] {
+            assert_eq!(result(cli(root, &args), 0).await["schema_version"], 1);
+        }
+        for name in ["doctor", "status"] {
+            let diag = result(cli(root, &[name, "--listen", &addr]), 0).await;
+            assert_eq!(diag["problem"], "AUTH_FAILED", "{diag}");
+            assert!(
+                !diag
+                    .to_string()
+                    .contains(stale["cli_token"].as_str().unwrap())
+            );
+        }
+        let err = result(cli(root, &["hosts", "list", "--listen", &addr]), 1).await;
+        assert_eq!(err["error"]["code"], "AUTH_FAILED");
+        assert_eq!(err["error"]["retryable"], false);
+        assert_eq!(fs::read_to_string(&path).unwrap(), data);
+    }
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn cli_legacy_status_on_foreign_and_refused_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("missing");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let fake = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 1024];
+        tcp.read_exact(&mut buf[..5]).await.unwrap();
+        tcp.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}")
+            .await
+            .unwrap();
+    });
+    let args = ["status", "--listen", &addr];
+    let offline = result(cli(&home, &args), 0).await;
+    assert_eq!(offline["online"], false);
+    assert_eq!(offline["problem"], "WRONG_SERVICE");
+    fake.await.unwrap();
+    let refused = result(cli(&home, &args), 0).await;
+    assert_eq!(refused["online"], false);
+    assert_eq!(refused["problem"], "DAEMON_OFFLINE");
+    assert!(!home.exists());
+}
+
+#[tokio::test]
+async fn cli_help_and_json_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = async |args: &[&str]| {
+        spawn_and_capture(cli(dir.path(), args), Duration::from_secs(5))
+            .await
+            .unwrap()
+    };
+    let legacy = run(&["--version", "extra"]).await;
+    assert_eq!(legacy.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&legacy.stderr).contains("hitchd daemon"));
+    for args in [
+        vec!["unknown", "--", "--json"],
+        vec!["--version", "--", "--json"],
+    ] {
+        let out = run(&args).await;
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+    }
+    let denied = spawn_and_capture(
+        cli(dir.path(), &["daemon", "--", "--json"]).env("HITCH_AGENT_CONTEXT", "1"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(denied.status.code(), Some(1));
+    assert!(denied.stdout.is_empty());
+    for flag in ["-h", "--help"] {
+        let help = run(&["thread", "send", flag]).await;
+        assert!(help.status.success());
+        let text = String::from_utf8(help.stdout).unwrap();
+        assert!(text.contains("hitchd thread send <thread_id>") && text.contains("--wait"));
+        assert!(!text.contains("thread delete"));
+    }
+    assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
 }

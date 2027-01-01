@@ -1810,3 +1810,71 @@ mod handoff;
 
 #[path = "gateway/orchestration.rs"]
 mod orchestration;
+
+#[tokio::test]
+async fn websocket_query_requires_a_single_valid_credential() {
+    use hitchd_bin::gateway::Runtime;
+    let server = Server::start(Arc::default()).await;
+    let token = Runtime::read(&HitchHomePaths::new(server.dir.path()))
+        .unwrap()
+        .cli_token;
+    let auth = format!("Bearer {token}");
+    for (query, origin, header, expected) in [
+        (format!("token={token}"), false, None, 101),
+        (format!("token={token}"), true, None, 101),
+        ("token=bad".into(), true, None, 401),
+        ("token=".into(), true, None, 401),
+        (format!("token={token}&token={token}"), true, None, 401),
+        (format!("token={token}"), false, Some("Bearer wrong"), 401),
+        ("token=bad".into(), false, Some(auth.as_str()), 401),
+    ] {
+        let mut req = web_request(server.addr);
+        *req.uri_mut() = format!("ws://{}/ws?{query}", server.addr).parse().unwrap();
+        if !origin {
+            req.headers_mut().remove("origin");
+        }
+        if let Some(value) = header {
+            req.headers_mut()
+                .insert("authorization", value.parse().unwrap());
+        }
+        let status = match connect_async(req).await {
+            Ok((_, response)) => response.status().as_u16(),
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                response.status().as_u16()
+            }
+            Err(_) => panic!("unexpected websocket failure"),
+        };
+        assert_eq!(status, expected);
+    }
+}
+
+#[tokio::test]
+async fn pty_receipt_follows_parse_and_replays_unmounted_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    state.pty = None;
+    let server = Server::bind(dir, state).await;
+    let mut ws = server.connect().await;
+    let key = uuid::Uuid::new_v4().to_string();
+    for (params, expected) in [
+        (json!({}), -32602),
+        (
+            json!({"target_node_id":server.node,"pty_id":"no-pty"}),
+            -32001,
+        ),
+        (
+            json!({"target_node_id":server.node,"pty_id":"no-pty"}),
+            -32001,
+        ),
+    ] {
+        ws.send(Message::text(
+            json!({"jsonrpc":"2.0","id":"req","method":"pty.kill",
+            "request_id":key,"params":params})
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        let response = next(&mut ws).await;
+        assert_eq!(response["error"]["code"], expected, "{response}");
+    }
+}

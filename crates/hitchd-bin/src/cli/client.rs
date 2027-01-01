@@ -12,19 +12,30 @@ pub struct Local {
     pub addr: SocketAddr,
     pub config: NodeLocalConfig,
     runtime: Option<Runtime>,
+    pub runtime_problem: Option<&'static str>,
 }
 
 impl Local {
     pub fn discover(home: &HitchHomePaths, listen: Option<&str>) -> Result<Self> {
         let config = NodeLocalConfig::load_readonly_or_default(home)
             .map_err(|_| Error::new("CONFIG", "Invalid node.local.toml"))?;
+        let mut runtime_problem = None;
         let runtime = if crate::restricted() {
             None
         } else {
             match Runtime::read(home) {
-                Ok(info) if info.node_id == config.node_id => Some(info),
+                Ok(info)
+                    if info.node_id == config.node_id
+                        && info.listen_addr.ip().is_loopback()
+                        && info.listen_addr.port() != 0 =>
+                {
+                    Some(info)
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                _ => return Err(Error::auth()),
+                _ => {
+                    runtime_problem = Some("AUTH_FAILED");
+                    None
+                }
             }
         };
         let addr: SocketAddr = match (listen, &runtime) {
@@ -41,6 +52,7 @@ impl Local {
             addr,
             config,
             runtime,
+            runtime_problem,
         })
     }
 
@@ -152,6 +164,8 @@ impl Client {
                     let err = reply.error;
                     Err(match err.code {
                         408 => Error::timeout(),
+                        403 => Error::new("FORBIDDEN", err.message),
+                        429 | 502 | 503 | -32001 => Error::new("UNAVAILABLE", err.message),
                         404 if err.message.contains("offline") => Error::offline(),
                         -32602 => usage(err.message),
                         _ => Error::new(
@@ -162,5 +176,52 @@ impl Client {
                 }
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cli_thread_show_stops_at_snapshot_sequence_despite_gaps() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let responder = tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            for (method, result) in [
+                ("thread.list", json!([{"thread_id":"empty","last_seq":0}])),
+                ("thread.list", json!([{"thread_id":"sparse","last_seq":6}])),
+                ("thread.subscribe", json!([{"seq":2},{"seq":6}])),
+            ] {
+                let frame = ws.next().await.unwrap().unwrap();
+                let req: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(req["method"], method);
+                ws.send(Message::text(
+                    json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string(),
+                ))
+                .await
+                .unwrap();
+            }
+        });
+        let (ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let mut client = Client {
+            ws,
+            node: "local".into(),
+            request_id: None,
+        };
+        for (id, expected) in [
+            ("empty", json!([])),
+            ("sparse", json!([{"seq":2},{"seq":6}])),
+        ] {
+            let args = Args::parse(vec!["thread".into(), "show".into(), id.into()]).unwrap();
+            assert_eq!(
+                threads::run(&mut client, &args).await.unwrap().unwrap(),
+                expected
+            );
+        }
+        responder.await.unwrap();
     }
 }

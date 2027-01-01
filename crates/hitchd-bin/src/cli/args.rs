@@ -5,6 +5,7 @@ pub struct Args {
     pub path: &'static str,
     pub words: Vec<String>,
     options: BTreeMap<String, String>,
+    pub explicit_request_id: bool,
 }
 
 impl Args {
@@ -42,6 +43,10 @@ impl Args {
                 words.extend(args);
                 break;
             }
+            if matches!(arg.as_str(), "-h" | "--help") {
+                options.insert("help".into(), String::new());
+                continue;
+            }
             let Some(key) = arg.strip_prefix("--") else {
                 words.push(arg);
                 continue;
@@ -58,6 +63,30 @@ impl Args {
             if options.insert(key.to_owned(), value).is_some() {
                 return Err(usage(format!("Duplicate --{key}")));
             }
+        }
+        if options.contains_key("help") {
+            let path = guide::COMMANDS
+                .iter()
+                .find_map(|&(path, _, _)| {
+                    let mut args = words.iter();
+                    if path
+                        .split_whitespace()
+                        .all(|part| args.next().is_some_and(|w| w == part))
+                    {
+                        Some(path)
+                    } else {
+                        path.split_once(' ')
+                            .map(|p| p.0)
+                            .filter(|&group| words == [group])
+                    }
+                })
+                .ok_or_else(|| usage("Unknown command"))?;
+            return Ok(Self {
+                path,
+                words,
+                options,
+                explicit_request_id: false,
+            });
         }
         let &(path, params, _) = guide::COMMANDS
             .iter()
@@ -76,10 +105,21 @@ impl Args {
                 return Err(usage(format!("Unexpected --{key} for {path}")));
             }
         }
+        let explicit_request_id = options.contains_key("request-id");
+        let verify = path == "mount lease" && words.first().is_some_and(|v| v == "verify");
+        if verify && explicit_request_id {
+            return Err(usage("Lease verification is read-only"));
+        }
+        if !verify && guide::options(params).any(|k| k == "request-id") {
+            options
+                .entry("request-id".into())
+                .or_insert_with(|| uuid::Uuid::new_v4().to_string());
+        }
         let a = Self {
             path,
             words,
             options,
+            explicit_request_id,
         };
         if let Some(id) = a.get("request-id") {
             uuid::Uuid::parse_str(id).map_err(|_| usage("Expected UUID for --request-id"))?;
@@ -87,7 +127,17 @@ impl Args {
         let file = a.has("file") || a.has("brief-file");
         let n = a.words.len();
         let valid = match path {
-            "send" => n + usize::from(file) == 1,
+            "send" | "project upsert" | "mount upsert" => n + usize::from(file) == 1,
+            "workspace sync" => n + usize::from(file) <= 1,
+            "mount lease" => {
+                n == 1
+                    && matches!(
+                        a.words[0].as_str(),
+                        "acquire" | "renew" | "verify" | "release"
+                    )
+            }
+            "mount delete" | "project show" | "project delete" | "workspace inspect"
+            | "worker show" | "pty export-excerpt" => n == 1,
             "thread send" | "thread steer" => n + usize::from(file) == 2,
             "thread show" | "thread watch" | "thread cancel" | "thread delete" | "hosts show"
             | "hosts ping" | "pty kill" | "pty remove" | "worker cancel" => n == 1,
@@ -119,9 +169,37 @@ impl Args {
         }
         if matches!(
             path,
-            "send" | "handoff" | "pty spawn" | "pty kill" | "pty remove"
+            "send"
+                | "handoff"
+                | "pty spawn"
+                | "pty kill"
+                | "pty remove"
+                | "pty export-excerpt"
+                | "workspace sync"
         ) {
             a.need("node")?;
+        }
+        if path == "mount lease" {
+            a.need("mount")?;
+            a.need("run")?;
+            if (a.words[0] == "acquire") == a.has("epoch") {
+                return Err(usage("Specify --epoch only for renew, verify and release"));
+            }
+            if a.has("ttl-ms") && !matches!(a.words[0].as_str(), "acquire" | "renew") {
+                return Err(usage("Only acquire and renew accept --ttl-ms"));
+            }
+            a.number("ttl-ms", 60000u64)?;
+        }
+        if path == "workspace sync" {
+            a.need("source-mount")?;
+            a.need("target-mount")?;
+            a.need("epoch")?;
+        }
+        if a.has("epoch") {
+            a.number("epoch", 1u64)?;
+        }
+        if a.has("max-chars") {
+            a.number("max-chars", 1u32)?;
         }
         if path == "handoff" {
             a.need("adapter")?;

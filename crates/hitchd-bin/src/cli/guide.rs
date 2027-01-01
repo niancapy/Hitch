@@ -47,6 +47,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "<thread_id> [--force] [--request-id <uuid>]",
         "THREAD",
     ),
+    (
+        "pty export-excerpt",
+        "<pty_id> --node <node> [--max-chars <n>]",
+        "PTY --node local",
+    ),
     ("pty list", "[--node <node>]", "--node local"),
     (
         "pty spawn",
@@ -68,10 +73,15 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "(--from-thread <id>|--from-pty <id> [--from-node <node>]) (--to-chat|--to-tui) --node <node> --adapter <slot> [--mount <mount>] [--model <m>] [--effort <e>] [<text>|--brief-file <path|->|--file <path|->] [--request-id <uuid>]",
         "--from-thread THREAD --to-chat --node local --adapter codex",
     ),
+    (
+        "worker show",
+        "<task_id> --thread <id> [--dispatch <id>]",
+        "TASK --thread THREAD",
+    ),
     ("worker list", "--thread <id>", "--thread THREAD"),
     (
         "worker cancel",
-        "<task_id> --thread <id> [--request-id <uuid>]",
+        "<task_id> --thread <id> [--dispatch <id>] [--request-id <uuid>]",
         "TASK --thread THREAD",
     ),
     (
@@ -85,6 +95,38 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "--thread THREAD --dispatch DISPATCH --run RUN --gate GATE --content CONTENT --decision reject_once",
     ),
     ("project list", "", ""),
+    ("project show", "<project_id>", "PROJECT"),
+    (
+        "project upsert",
+        "(<json>|--file <path|->) [--request-id <uuid>]",
+        r#"'{"project_id":"demo","name":"Demo"}'"#,
+    ),
+    (
+        "project delete",
+        "<project_id> [--request-id <uuid>]",
+        "PROJECT",
+    ),
+    (
+        "mount upsert",
+        "(<json>|--file <path|->) [--request-id <uuid>]",
+        r#"'{"mount_id":"src","project_id":"demo","node_id":"local","role":"primary-dev","local_path":"/repo","strategy_kind":"git_worktree"}'"#,
+    ),
+    ("mount delete", "<mount_id> [--request-id <uuid>]", "MOUNT"),
+    (
+        "mount lease",
+        "<acquire|renew|verify|release> --mount <id> --run <id> [--node <node>] [--epoch <n>] [--ttl-ms <n>] [--request-id <uuid>]",
+        "acquire --mount MOUNT --run RUN --ttl-ms 60000",
+    ),
+    (
+        "workspace inspect",
+        "<path> [--node <node>]",
+        "/repo --node local",
+    ),
+    (
+        "workspace sync",
+        "--node <node> --source-mount <id> --target-mount <id> --epoch <n> [<hashes-json>|--file <path|->] [--request-id <uuid>]",
+        "--node NODE --source-mount SRC --target-mount DST --epoch 1",
+    ),
     ("mount list", "[--node <node>]", "--node local"),
     (
         "workspace diff",
@@ -100,6 +142,31 @@ pub fn options(spec: &str) -> impl Iterator<Item = &str> {
         .filter_map(|s| s.strip_prefix("--"))
 }
 
+fn entry(bin: &str, path: &str, params: &str, example: &str) -> Value {
+    json!({"path":path,"parameters":params,"options":options(params).collect::<Vec<_>>(),
+      "example":format!("{bin} {path} {example}").trim_end()})
+}
+
+pub fn topic_help(bin: &str, topic: &str, json: bool) {
+    let commands = COMMANDS.iter().filter(|(name, _, _)| {
+        *name == topic
+            || name
+                .split_once(' ')
+                .is_some_and(|(prefix, _)| prefix == topic)
+    });
+    if json {
+        let rows = commands
+            .map(|(path, params, example)| entry(bin, path, params, example))
+            .collect::<Vec<_>>();
+        println!("{}", json!({"global_options":GLOBALS,"commands":rows}));
+    } else {
+        for (path, parameters, example) in commands {
+            println!("Usage: {bin} {path} {parameters}\n    {bin} {path} {example}");
+        }
+        println!("Global options: {GLOBALS}");
+    }
+}
+
 pub fn help(bin: &str) {
     println!("Usage: {bin} <command> [options]\nGlobal options: {GLOBALS}");
     for (path, params, _) in COMMANDS {
@@ -111,7 +178,7 @@ pub fn guide(bin: &str, topic: Option<&str>, bots: bool) -> Result<Value> {
     let mut commands = Vec::new();
     for &(path, params, example) in COMMANDS {
         if topic.is_none_or(|t| t == path || path.starts_with(&format!("{t} "))) {
-            commands.push(json!({"path":path,"parameters":params,"options":options(params).collect::<Vec<_>>(),"example":format!("{bin} {path} {example}").trim_end()}));
+            commands.push(entry(bin, path, params, example));
         }
     }
     if bin == "hitchd" {
@@ -128,9 +195,7 @@ pub fn guide(bin: &str, topic: Option<&str>, bots: bool) -> Result<Value> {
             if path != "status"
                 && topic.is_none_or(|t| path == t || path.starts_with(&format!("{t} ")))
             {
-                commands.push(
-                    json!({"path":path,"parameters":params,"options":options(params).collect::<Vec<_>>(),"example":format!("{bin} {path}")}),
-                );
+                commands.push(entry(bin, path, params, ""));
             }
         }
     }
@@ -140,7 +205,7 @@ pub fn guide(bin: &str, topic: Option<&str>, bots: bool) -> Result<Value> {
     Ok(
         json!({"schema_version":1,"timeout_units":"Bare numbers are seconds for send and thread send, milliseconds elsewhere. Explicit units such as 30s work everywhere.","executable":bin,"bots_enabled":bots,"global_options":GLOBALS,"global_flags":options(GLOBALS).collect::<Vec<_>>(),
         "commands":commands,"exit_codes":{"0":"success","1":"error","2":"usage","124":"timeout"},
-        "error_codes":["USAGE","CONFIG","DAEMON_OFFLINE","WRONG_SERVICE","AUTH_FAILED","NODE_OFFLINE","AMBIGUOUS","RPC_ERROR","CONNECTION_CLOSED","TURN_FAILED","TIMEOUT","INPUT"],
-        "guide":format!("Use {bin} hosts list --online, then {bin} mount list --node NODE. Use send --wait for the final reply. Use --file - for stdin. Bot subsystem {}.", if bots {"enabled"} else {"disabled"})}),
+        "error_codes":["USAGE","FORBIDDEN","UNAVAILABLE","CONFIG","DAEMON_OFFLINE","WRONG_SERVICE","AUTH_FAILED","NODE_OFFLINE","AMBIGUOUS","RPC_ERROR","CONNECTION_CLOSED","TURN_FAILED","TIMEOUT","INPUT"],
+        "guide":format!("Use {bin} hosts list --online, then {bin} mount list --node NODE. Use send --wait for the final reply. Use --file - for stdin. Writes return request_id. Retry with the same ID and parameters. Lease renew, verify and release require --epoch. Interactive PTY attach/resize/detach are deferred. Bot subsystem {}.", if bots {"enabled"} else {"disabled"})}),
     )
 }

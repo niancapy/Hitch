@@ -61,7 +61,7 @@ async fn start() -> ExitCode {
     match run().await {
         Ok(code) => code,
         Err(error) => {
-            if env::args_os().any(|s| s == "--json") {
+            if cli::json_requested() {
                 return cli::Error::new("RPC_ERROR", error.to_string()).report(cli::bin(), true);
             }
             eprintln!("hitchd: {error}");
@@ -77,7 +77,7 @@ fn restricted() -> bool {
 fn agent_context() -> bool {
     [
         "HITCH_AGENT_CONTEXT",
-        "HITCHD_AGENT_CONTEXT",
+        "HITCHD_AGENT_CONTEXT", // TUI sessions started before the launcher upgrade.
         "HITCH_TOOL_BROKER_TOKEN",
         "HITCH_BROKER_TOKEN",
         "HITCH_WORKER_TOKEN",
@@ -111,7 +111,7 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
             return Ok(ExitCode::SUCCESS);
         }
         Some(command)
-            if (cli::handles(command) && command != "--self-test")
+            if cli::handles(command)
                 || bin == "hitch" && command != "tool-proxy" =>
         {
             return Ok(cli::run(bin).await);
@@ -124,7 +124,7 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
         _ => restricted(),
     };
     if denied {
-        return Ok(cli::Error::auth().report(bin, args.any(|v| v == "--json")));
+        return Ok(cli::Error::auth().report(bin, cli::json_requested()));
     }
     match name {
         Some("relay") => run_relay(args).await?,
@@ -160,8 +160,12 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
             use hitchd_orchestrator::{CallerScope, serve_stdio};
             let home = HitchHomePaths::from_env()?;
             let mut scope = CallerScope::default();
-            let json = env::args_os().any(|s| s == "--json");
-            let mut args = args.filter(|s| s != "--json").peekable();
+            let json = cli::json_requested();
+            let mut before_separator = true;
+            let mut args = args.filter(|s| {
+                before_separator &= *s != "--";
+                !before_separator || *s != "--json"
+            }).peekable();
             let catalog = args.peek().is_some();
             // Separate grants prevent a catalog caller from escalating by omitting flags.
             let prefix = if catalog { "worker-mcp-catalog" } else { "worker-mcp" };
@@ -511,7 +515,7 @@ async fn tool_proxy(addr: std::net::SocketAddrV4, token: &str) -> std::io::Resul
 }
 
 fn usage() -> ExitCode {
-    if env::args_os().any(|s| s == "--json") {
+    if cli::json_requested() {
         return cli::Error::new("USAGE", "Invalid command or arguments").report(cli::bin(), true);
     }
     eprintln!("{USAGE}");

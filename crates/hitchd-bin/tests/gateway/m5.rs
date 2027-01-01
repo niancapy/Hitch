@@ -401,7 +401,7 @@ async fn remote_mount_chat_rechecks_authority_before_grant_and_cancel() {
 }
 
 // Terminate each test link separately so we can drop one snapshot without disconnecting.
-async fn paired_router(local: &Server, remote: &Server) -> Arc<hitchd_mesh::relay::MeshRouter> {
+pub(super) async fn paired_router(local: &Server, remote: &Server) -> Arc<hitchd_mesh::relay::MeshRouter> {
     use hitchd_mesh::{identity::NodeIdentity, peer_store::PeerTrustStore, relay::MeshRouter};
     let home = HitchHomePaths::new(local.dir.path());
     let identity = Arc::new(NodeIdentity::load_or_generate(&home).unwrap());
@@ -1063,6 +1063,11 @@ async fn cross_node_mounts_fencing_lease_and_stale_epoch_rejection() {
         fs::read_to_string(dst_dir.join("app.rs")).unwrap(),
         "pub fn v() -> u32 { 2 }\n"
     );
+    fs::write(src_dir.join("app.rs"), "pub fn v() -> u32 { 3 }\n").unwrap();
+    let synced = super::cli_workspace::cli(&a,&["workspace","sync","--node",&b.node,
+        "--source-mount","mnt-src-a","--target-mount","mnt-win-b","--epoch","2"]).await;
+    assert_eq!(synced["changed_paths"],json!(["app.rs"]));
+    assert_eq!(fs::read_to_string(dst_dir.join("app.rs")).unwrap(),"pub fn v() -> u32 { 3 }\n");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3172,4 +3177,46 @@ async fn pty_remove_retries_a_lost_hint_until_acknowledged() {
     })
     .await
     .expect("missing sync after acknowledgement");
+}
+
+#[tokio::test]
+async fn bot_dispatch_rejects_mixed_actions() {
+    use hitchd_mesh::transport::MeshFrame;
+
+    let (caller, host) = (bot_node().await, bot_node().await);
+    let router = paired_router(&caller, &host).await;
+    let response = call(
+        &mut caller.connect().await,
+        "bot.upsert",
+        json!({
+            "bot_id":"mixed","name":"Bot","host_node_id":caller.node,
+            "visible_nodes":[caller.node,host.node],"default_profile":"profile"
+        }),
+    )
+    .await;
+    assert_eq!(response["result"]["bot_id"], "mixed", "{response}");
+    let token = caller
+        .state
+        .issue_bot_token(&BotId("mixed".into()), None, 60_000)
+        .unwrap();
+    host.state.verify_incoming_bot_token(&token, None).unwrap();
+    let mut frames = router.subscribe();
+    router.route_binary_stream(&NodeId(host.node.clone()), MeshFrame::Event(json!({
+        "bot_dispatch":{"request_id":"mixed-request","bot_id":"mixed","token":token,
+        "bot_dm":{},"call":{"method":"node.agents_probe","params":{"target_node_id":host.node}}}
+    }))).unwrap();
+    let error = timeout(Duration::from_secs(4), async {
+        loop {
+            let (_, frame) = frames.recv().await.unwrap();
+            if let MeshFrame::Event(msg) = frame
+                && msg["bot_dispatch_reply"]["request_id"] == "mixed-request"
+            {
+                break msg["bot_dispatch_reply"]["error"].clone();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(error["code"], 403, "{error}");
+    assert_eq!(error["message"], "Ambiguous bot dispatch");
 }

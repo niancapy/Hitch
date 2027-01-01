@@ -83,6 +83,21 @@ async fn terminal(c: &mut Client, a: &Args) -> Result<Value> {
         return c.write("pty.spawn", p).await;
     }
     p["pty_id"] = json!(a.words[0]);
+    if a.path == "pty export-excerpt" {
+        // Preview grants are single-use and scoped to the attaching socket.
+        let mut attach = p.clone();
+        attach["last_byte_offset"] = json!(0);
+        c.call("pty.attach", attach).await?;
+        let detach = p.clone();
+        if a.has("max-chars") {
+            p["max_chars"] = json!(a.number("max-chars", 1u32)?);
+        }
+        let preview = c.call("pty.export_excerpt", p).await;
+        let detached = c.call("pty.detach", detach).await;
+        let preview = preview?;
+        detached?;
+        return Ok(preview);
+    }
     if a.path == "pty kill" {
         return c.write("pty.kill", p).await;
     }
@@ -124,6 +139,47 @@ async fn handoff(c: &mut Client, a: &Args) -> Result<Value> {
     Ok(result)
 }
 
+fn task<'a>(snapshot: &'a Value, a: &Args) -> Result<&'a Value> {
+    let dispatch = a.get("dispatch");
+    let matching = snapshot["tasks"]
+        .as_array()
+        .ok_or_else(|| Error::new("RPC_ERROR", "Invalid tasks"))?
+        .iter()
+        .filter(|t| t["task_id"] == a.words[0] && dispatch.is_none_or(|id| t["dispatch_id"] == id));
+    let active = |t: &Value| {
+        matches!(
+            t["status"].as_str(),
+            Some("ready" | "dispatched" | "blocked")
+        )
+    };
+    let live = dispatch.is_none() && matching.clone().any(active);
+    let mut tasks = matching.filter(|t| !live || active(t));
+    let task = tasks.next().ok_or_else(|| usage("Unknown task ID"))?;
+    if tasks.next().is_some() {
+        return Err(Error::new(
+            "AMBIGUOUS",
+            "Multiple dispatches for task. Specify --dispatch",
+        ));
+    }
+    Ok(task)
+}
+
+#[test]
+fn cli_worker_prefers_live_dispatch() {
+    let snapshot = json!({"tasks":[
+        {"task_id":"x","dispatch_id":"old","status":"failed"},
+        {"task_id":"x","dispatch_id":"live","status":"dispatched"}
+    ]});
+    let args = Args::parse(
+        "worker cancel x --thread parent"
+            .split_whitespace()
+            .map(String::from)
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(task(&snapshot, &args).unwrap()["dispatch_id"], "live");
+}
+
 async fn worker(c: &mut Client, a: &Args) -> Result<Value> {
     let mut p = json!({"parent_thread_id":a.need("thread")?});
     let mut result = match a.path {
@@ -144,16 +200,11 @@ async fn worker(c: &mut Client, a: &Args) -> Result<Value> {
         }
         _ => c.call("orchestrator.tasks_list", p.clone()).await?,
     };
+    if a.path == "worker show" {
+        return task(&result, a).cloned();
+    }
     if a.path == "worker cancel" {
-        let mut tasks = result["tasks"]
-            .as_array()
-            .ok_or_else(|| Error::new("RPC_ERROR", "Invalid tasks"))?
-            .iter()
-            .filter(|t| t["task_id"] == a.words[0]);
-        let task = tasks.next().ok_or_else(|| usage("Unknown task ID"))?;
-        if tasks.next().is_some() {
-            return Err(Error::new("AMBIGUOUS", "Multiple dispatches for task"));
-        }
+        let task = task(&result, a)?;
         p["dispatch_id"] = task["dispatch_id"].clone();
         p["run_id"] = task["run_id"].clone();
         return c.write("orchestrator.task_cancel", p).await;
@@ -182,7 +233,10 @@ async fn worker(c: &mut Client, a: &Args) -> Result<Value> {
 
 pub async fn run(c: &mut Client, a: &Args) -> Result<Value> {
     match a.path {
-        "project list" => c.call("project.list", json!({})).await,
+        "project list" | "project upsert" | "project show" | "project delete" | "mount upsert"
+        | "mount delete" | "mount lease" | "workspace sync" | "workspace inspect" => {
+            projects::run(c, a).await
+        }
         "mount list" => {
             let node = match a.get("node") {
                 Some(name) => Some(hosts::node(c, name).await?),

@@ -2,6 +2,7 @@ mod args;
 mod client;
 mod guide;
 mod hosts;
+mod projects;
 mod threads;
 mod workspace;
 
@@ -47,6 +48,10 @@ impl Error {
     }
 
     pub fn report(self, bin: &str, json: bool) -> ExitCode {
+        self.report_with_id(bin, json, None)
+    }
+
+    fn report_with_id(self, bin: &str, json: bool, request_id: Option<&str>) -> ExitCode {
         let (exit, next) = match self.code {
             "USAGE" => (2, "skills get"),
             "TIMEOUT" => (124, "status"),
@@ -56,10 +61,15 @@ impl Error {
         };
         let step = format!("{bin} {next}");
         if json {
-            println!(
-                "{}",
-                json!({"ok":false,"error":{"code":self.code,"message":self.message,"nextSteps":[step]}})
+            let retryable = matches!(
+                self.code,
+                "TIMEOUT" | "CONNECTION_CLOSED" | "UNAVAILABLE" | "DAEMON_OFFLINE" | "NODE_OFFLINE"
             );
+            let mut output = json!({"ok":false,"error":{"code":self.code,"message":self.message,"retryable":retryable,"nextSteps":[step]}});
+            if let Some(id) = request_id {
+                output["request_id"] = json!(id);
+            }
+            println!("{output}");
         } else {
             eprintln!("{bin}: {}. Try {step}", self.message);
         }
@@ -78,8 +88,16 @@ pub fn bin() -> &'static str {
     }
 }
 
+pub fn json_requested() -> bool {
+    env::args_os()
+        .skip(1)
+        .take_while(|arg| arg != "--")
+        .any(|arg| arg == "--json")
+}
+
 pub fn handles(cmd: &str) -> bool {
-    cmd.starts_with("--")
+    cmd.strip_prefix("--")
+        .is_some_and(|name| guide::options(guide::GLOBALS).any(|k| k == name))
         || guide::COMMANDS
             .iter()
             .any(|(path, _, _)| path.split_whitespace().next() == Some(cmd))
@@ -98,9 +116,51 @@ pub async fn pair(home: &HitchHomePaths, addr: std::net::SocketAddr) -> Result<V
         .await
 }
 
+#[tokio::test(start_paused = true)]
+async fn cli_keepalive_stays_on_stderr() {
+    let mut stderr = Vec::new();
+    let command = async {
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        Ok(Some(json!({"result":"done"})))
+    };
+    let stdout = wait_for_result(command, "send", Duration::from_secs(32), &mut stderr)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stdout, json!({"result":"done"}));
+    let lines = String::from_utf8(stderr).unwrap();
+    assert_eq!(lines.lines().count(), 2);
+    for line in lines.lines() {
+        assert_eq!(
+            serde_json::from_str::<Value>(line).unwrap(),
+            json!({"_keepalive":true,"command":"send"})
+        );
+    }
+}
+
+async fn wait_for_result(
+    command: impl Future<Output = Result<Option<Value>>>,
+    path: &str,
+    duration: Duration,
+    mut stderr: impl std::io::Write,
+) -> Result<Option<Value>> {
+    let mut tick = tokio::time::interval(Duration::from_secs(15));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await;
+    let command = tokio::time::timeout(duration, command);
+    tokio::pin!(command);
+    loop {
+        tokio::select! {
+            result=&mut command=>return result.map_err(|_|Error::timeout())?,
+            _=tick.tick()=>{ let _=writeln!(stderr,"{}",json!({"_keepalive":true,"command":path})); }
+        }
+    }
+}
+
 pub async fn run(bin: &str) -> ExitCode {
     let raw: Vec<_> = env::args_os().skip(1).collect();
-    let json = raw.iter().take_while(|s| *s != "--").any(|s| s == "--json");
+    let json = json_requested();
+    let mut request_id = None;
     let result: Result<()> = async {
         let args = Args::parse(
             raw.into_iter()
@@ -110,33 +170,34 @@ pub async fn run(bin: &str) -> ExitCode {
                 })
                 .collect::<Result<_>>()?,
         )?;
-        let duration = args.timeout()?;
-        let mut tick = tokio::time::interval(Duration::from_secs(15));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        tick.tick().await;
-        let command = tokio::time::timeout(duration, execute(bin, &args));
-        tokio::pin!(command);
-        loop {
-            tokio::select! {
-                result = &mut command => {
-                    if let Some(value) = result.map_err(|_| Error::timeout())?? {
-                        print_result(&args, value);
-                    }
-                    break Ok(());
-                }
-                _ = tick.tick() => eprintln!("{}", json!({"_keepalive":true,"command":args.path})),
-            }
+        if args.has("help") {
+            guide::topic_help(bin, args.path, json);
+            return Ok(());
         }
+        let duration = args.timeout()?;
+        request_id = args.get("request-id").map(str::to_owned);
+        if let Some(value) =
+            wait_for_result(execute(bin, &args), args.path, duration, std::io::stderr()).await?
+        {
+            print_result(&args, value);
+        }
+        Ok(())
     }
     .await;
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => e.report(bin, json),
+        Err(e) => e.report_with_id(bin, json, request_id.as_deref()),
     }
 }
 
-fn print_result(args: &Args, value: Value) {
+fn print_result(args: &Args, mut value: Value) {
     if args.has("json") {
+        if let Some(id) = args.get("request-id") {
+            if !value.is_object() {
+                value = json!({"result":value});
+            }
+            value["request_id"] = json!(id);
+        }
         println!("{value}");
     } else if args.path == "status" && !args.has("full") {
         println!(

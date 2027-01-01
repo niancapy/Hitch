@@ -409,8 +409,9 @@ impl Client {
             }
             let Some(service) = &state.pty else {
                 if let Some(id) = id {
-                    out.reply(id, Err(error(-32001, "Terminal service not mounted")))
-                        .await?;
+                    let result = Err(error(-32001, "Terminal service not mounted"));
+                    super::requests::finish(receipt, &result);
+                    out.reply(id, result).await?;
                 }
                 continue;
             };
