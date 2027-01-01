@@ -133,7 +133,7 @@ function sanitizeTab(
         : isSafeKey(obj.threadId)
           ? obj.threadId
           : undefined;
-    if (threadId === undefined) {
+    if (threadId === undefined || (threadId !== null && id !== threadId)) {
       onStrippedLegacyData?.();
       return null;
     }
@@ -169,7 +169,7 @@ function sanitizeTab(
   }
   if (obj.kind === "terminal") {
     const ptyId = isSafeKey(obj.ptyId) ? obj.ptyId : null;
-    if (!ptyId) {
+    if (!ptyId || id !== "pty/" + ptyId) {
       onStrippedLegacyData?.();
       return null;
     }

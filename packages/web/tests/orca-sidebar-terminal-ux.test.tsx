@@ -8,9 +8,11 @@ import type {
   ProjectMount,
   ProjectSummary,
   PtySessionSummary,
+  PtyKillResult,
   ThreadEvent,
   ThreadSummary,
 } from "@hitch/protocol";
+import { HitchRpcClient } from "@hitch/protocol";
 import { App } from "../src/App";
 import { HOME_WORKSPACE_ID, WORKSPACE_TABS_STORAGE_KEY } from "../src/workspaceTabs";
 import { openThreadInWorkspace } from "./testHelpers";
@@ -104,7 +106,7 @@ async function mountApp(options: {
       terminal_copy_on_select: false,
     },
     "pty.list": options.terminals ?? [],
-    "pty.kill": null,
+    "pty.kill": ({ pty_id }: { pty_id: string }) => ({ pty_id, exit_code: null }),
     "pty.detach": null,
     "profile.list": [],
     "project.list": options.projects ?? [],
@@ -691,7 +693,7 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
     expect(screen.getAllByRole("alert").some(el => el.textContent?.includes("kill permission denied"))).toBe(true);
 
     // Now allow pty.kill to succeed -> closes and falls back cleanly to valid empty state (never blank)
-    replies["pty.kill"] = null;
+    replies["pty.kill"] = { pty_id: "pty-fail", exit_code: null };
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "关闭 zsh" }));
     });
@@ -1183,8 +1185,8 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
       title: "bash",
     };
 
-    let resolveKillZsh!: (value: null) => void;
-    const killZshPromise = new Promise<null>(resolve => {
+    let resolveKillZsh!: (value: PtyKillResult) => void;
+    const killZshPromise = new Promise<PtyKillResult>(resolve => {
       resolveKillZsh = resolve;
     });
 
@@ -1227,7 +1229,7 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
 
     // 4. pty.kill(pty-zsh) finishes -> MUST read latest selected id/terminals and fall back to bash (never 0 visible panes)
     await act(async () => {
-      resolveKillZsh(null);
+      resolveKillZsh({ pty_id: "pty-zsh", exit_code: null });
       await Promise.resolve();
     });
 
@@ -1326,6 +1328,127 @@ describe("sidebar session lifecycle", () => {
     expect(calls.some(c => c.method === "thread.delete")).toBe(false);
   });
 
+  it("keeps a restored offline terminal unconfirmed until its owner reports exit", async () => {
+    await mountApp({ initialStorage: {
+      [WORKSPACE_TABS_STORAGE_KEY]: JSON.stringify({ [HOME_WORKSPACE_ID]: {
+        tabs: [{ kind: "terminal", id: "pty/p", ptyId: "p", title: "remote shell", nodeId: "remote" }],
+        activeTabId: "pty/p",
+      } }),
+    }, replies: { "hosts.list": { servers: [{ node_id: "remote", alias: "Workstation", online: false }], ssh_targets: [] } } });
+    expect(button("切换到 remote shell").textContent).not.toContain("已退出");
+    expect(menu("切换到 remote shell")).toEqual(["更改终端标题…", "复制终端 ID", "关闭标签"]);
+  });
+
+  it("restores unsent text to the same draft if deletion interrupts its first replay", async () => {
+    const { calls, push } = await mountApp({ replies: {
+      "thread.create": chat, "thread.subscribe": new Promise(() => {}),
+    } });
+    await click("新建 Agent 对话");
+    fireEvent.change(screen.getByLabelText("消息"), { target: { value: "第一段" } });
+    await click("发送");
+    expect(calls).toContainEqual({ method: "thread.subscribe", params: { thread_id: "chat", after_seq: 0 } });
+    fireEvent.change(screen.getByLabelText("消息"), { target: { value: "第二段" } });
+    await act(async () => push("event.thread_deleted", { origin_node_id: "local", thread_id: "chat" }));
+    expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("第一段\n\n第二段");
+    expect(calls.some(c => c.method === "thread.prompt")).toBe(false);
+    expect(button("切换到 新对话").getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("never infers a terminal exit from a mismatched kill acknowledgement", async () => {
+    await mountApp({ terminals: [shell], replies: { "pty.kill": { pty_id: "other", exit_code: 0 } } });
+    menu("打开会话 shell");
+    await choose("停止终端");
+    expect(button("打开会话 shell").textContent).not.toContain("已退出");
+    expect(screen.getByRole("alert").textContent).toContain("未确认停止");
+    expect(menu("打开会话 shell")).toContain("停止终端");
+  });
+
+  it("dismisses the top tab menu when another device removes its terminal", async () => {
+    const { push } = await mountApp({ terminals: [shell], replies: { "pty.attach": { ...shell, snapshot_base64: "" } } });
+    await click("打开会话 shell");
+    fireEvent.contextMenu(button("shell").closest(".ws-tab")!);
+    expect(screen.getByRole("menuitem", { name: "固定标签" })).toBeTruthy();
+    await act(async () => push("event.pty_removed", { origin_node_id: "local", pty_id: "p" }));
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("holds a temporary subscription through paginated replay and cancellation", async () => {
+    const first = { thread_id: "chat", turn_id: "old", seq: 1, event_kind: "turn_completed", payload: {}, created_at_ms: 1 };
+    const { calls, push } = await mountApp({ threads: [{ ...chat, status: "running", last_seq: 2 }],
+      replies: { "thread.subscribe": [first] } });
+    menu("打开会话 Codex · chat");
+    await choose("停止运行");
+    expect(calls.some(c => c.method === "thread.cancel" || c.method === "thread.unsubscribe")).toBe(false);
+    const started = { ...first, turn_id: "current", seq: 2, event_kind: "turn_started" };
+    await act(async () => push("event.thread_event", { event: started }));
+    expect(calls).toContainEqual({ method: "thread.cancel", params: { thread_id: "chat", turn_id: "current", target_node_id: "local" } });
+    expect(calls.some(c => c.method === "thread.unsubscribe")).toBe(false);
+    await act(async () => push("event.thread_event", { event: { ...started, seq: 3, event_kind: "turn_cancelled" } }));
+    expect(calls).toContainEqual({ method: "thread.unsubscribe", params: { thread_id: "chat" } });
+    expect(menu("打开会话 Codex · chat")).not.toContain("停止运行");
+  });
+
+  it("blocks confirmation until the queue snapshot settles and preserves a rejected deletion", async () => {
+    let resolve!: (items: unknown) => void;
+    const { replies } = await mountApp({ threads: [chat], replies: {
+      "thread.queue_list": new Promise(done => { resolve = done; }),
+      "thread.delete": new Error("无权删除"),
+    } });
+    menu("打开会话 Codex · chat");
+    await choose("永久删除…");
+    expect((button("永久删除") as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => resolve({ thread_id: "chat", items: [] }));
+    await click("永久删除");
+    expect(screen.getByRole("dialog").textContent).toContain("无权删除");
+    replies["thread.delete"] = { thread_id: "other", deleted: true };
+    await click("永久删除");
+    expect(screen.getByRole("dialog").textContent).toContain("未确认删除");
+    await click("取消");
+    expect(button("打开会话 Codex · chat").title).toBe("Codex · chat");
+  });
+
+  it("returns keyboard focus on Escape without acting on the session", async () => {
+    await mountApp({ threads: [chat] });
+    const row = button("打开会话 Codex · chat");
+    row.focus();
+    fireEvent.keyDown(row, { key: "F10", shiftKey: true });
+    const root = screen.getByRole("menu");
+    fireEvent.keyDown(root, { key: "ArrowDown" });
+    expect(document.getElementById(root.getAttribute("aria-activedescendant")!)).toBe(screen.getByRole("menuitem", { name: "打开" }));
+    fireEvent.keyDown(root, { key: "Escape" });
+    expect(document.activeElement).toBe(row);
+  });
+
+  it("removes a background session without navigating away from device settings", async () => {
+    const { push } = await mountApp({ threads: [chat] });
+    await click("打开会话 Codex · chat");
+    await click("设备设置");
+    await act(async () => push("event.thread_deleted", { origin_node_id: "local", thread_id: "chat" }));
+    expect(screen.getByRole("navigation", { name: "设置设备" })).toBeTruthy();
+    await click("工作区");
+    expect(screen.queryByText("Codex · chat")).toBeNull();
+  });
+
+  it("closes only the drawer view and removes its references on a later broadcast", async () => {
+    let n = 0;
+    const { calls, push } = await mountApp({ replies: {
+      "pty.spawn": () => ({ ...shell, pty_id: "p" + ++n, title: "shell" + n }),
+      "pty.attach": { ...shell, snapshot_base64: "" },
+    } });
+    await click("新建 Agent 对话");
+    await click("打开终端");
+    await click("关闭抽屉视图，保留终端");
+    expect(screen.queryByLabelText("终端抽屉")).toBeNull();
+    expect(button("打开会话 shell1").title).toBe("shell1");
+    expect(calls.some(c => c.method === "pty.kill" || c.method === "pty.remove")).toBe(false);
+    await click("打开终端");
+    expect(screen.getByLabelText("终端抽屉").textContent).toContain("shell2");
+    await act(async () => push("event.pty_removed", { origin_node_id: "local", pty_id: "p2" }));
+    expect(screen.queryByLabelText("终端抽屉")).toBeNull();
+    expect(screen.queryByLabelText("打开会话 shell2")).toBeNull();
+    expect(button("切换到 新对话").getAttribute("aria-pressed")).toBe("true");
+  });
+
   it("stops a running unopened chat using its replayed turn and confirms queued work before deletion", async () => {
     const { calls } = await mountApp({ threads: [{ ...chat, status: "running" }], replies: {
       "thread.subscribe": [{ thread_id: "chat", turn_id: "run", seq: 1, event_kind: "turn_started", payload: {}, created_at_ms: 1 }],
@@ -1407,11 +1530,17 @@ describe("sidebar session lifecycle", () => {
   });
 
   it("keeps remote kill available on view disconnect", async () => {
+    const exitedListener = vi.spyOn(HitchRpcClient.prototype, "onPtyExited");
     const { push, calls } = await mountApp({ replies: {
       "hosts.list": { servers: [{ node_id: "remote", alias: "Workstation", online: true }], ssh_targets: [] },
       "pty.list": ({ target_node_id }: { target_node_id: string }) => target_node_id === "remote" ? [{ ...shell, origin_node_id: "remote" }] : [],
     } });
-    await act(async () => push("event.pty_exited", { origin_node_id: "remote", pty_id: "p", exit_code: null, reason: "disconnected" }));
+    const disconnected = { origin_node_id: "remote", pty_id: "p", exit_code: null, reason: "disconnected" } as const;
+    await act(async () => {
+      push("event.pty_exited", disconnected);
+      // The protocol filters disconnects before callbacks, so exercise the UI guard directly too.
+      exitedListener.mock.calls[0]![0](disconnected);
+    });
     menu("打开会话 shell");
     await choose("停止终端");
     expect(calls).toContainEqual({ method: "pty.kill", params: { pty_id: "p", target_node_id: "remote" } });

@@ -227,10 +227,15 @@ const navigation = [
   ["settings", "设备设置", IconSettings],
 ] as const;
 type RemovedSession = ThreadDeletedNotification | PtyRemovedNotification;
-type SessionMenu = { wsId: string; item: WorkspaceTabItem; isTab: boolean };
+function sessionKey(session: RemovedSession) {
+  return "pty_id" in session ? terminalKey(session) : session.thread_id;
+}
+
+type SessionMenu = { wsId: string; item: WorkspaceTabItem; isTab: boolean; trigger?: HTMLElement };
 type RemovalPrompt = {
   session: RemovedSession;
   title: string;
+  checkingQueue?: boolean;
   conflict?: boolean;
   error?: string;
   pending?: boolean;
@@ -556,7 +561,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
       const curWsId = activeWorkspaceIdRef.current;
       const curWsState = getWorkspaceTabState(workspaceTabsByIdRef.current, curWsId);
       const curTab = curWsState.tabs.find(t => t.id === curWsState.activeTabId) ?? null;
-      if (curTab?.kind === "chat" && curTab.threadId) {
+      if (curTab?.kind === "terminal" && idRef.current !== curTab.id) {
+        activateWorkspaceTabItem(curWsId, curTab);
+      } else if (curTab?.kind === "chat" && curTab.threadId) {
         const activeThreadId = curTab.threadId;
         const sub = activeSubRef.current;
         const alreadyReady = Boolean(
@@ -2378,11 +2385,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
     activeSubControllerRef.current?.abort();
     activeSubControllerRef.current = null;
     activeSubRef.current = null;
-    updateActiveSubState({ threadId: targetThreadId, status: "syncing" });
+    updateActiveSubState(targetThreadId ? { threadId: targetThreadId, status: "syncing" } : null);
     gateway.setActiveQueueThread(targetThreadId, chatNavEpochRef.current);
     setFile(undefined);
-    pageRef.current = "studio";
-    setPage("studio");
+    if (targetThreadId) {
+      pageRef.current = "studio";
+      setPage("studio");
+    }
     idRef.current = targetThreadId;
     setId(targetThreadId);
   }
@@ -2871,7 +2880,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   function closeSessionViews(session: RemovedSession) {
-    const key = "pty_id" in session ? terminalKey(session) : session.thread_id;
+    const key = sessionKey(session);
     const wsId = activeWorkspaceIdRef.current;
     const current = workspaceTabsByIdRef.current;
     const next = removeSessionFromAllWorkspaces(current, session);
@@ -2884,7 +2893,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
     clearDrawerKeysEverywhere(new Set([key]));
     openIdsRef.current = openIdsRef.current.filter(id => id !== key);
     setOpenIds(ids => ids.filter(id => id !== key));
-    if (wasActive) {
+    if (wasActive && pageRef.current !== "studio") {
+      bumpChatNavEpoch();
+      detachActiveSubForCommit("");
+    } else if (wasActive) {
       const ws = getWorkspaceTabState(next, wsId);
       const fallback = ws.tabs.find(t => t.id === ws.activeTabId) ?? null;
       activateWorkspaceTabItem(wsId, fallback, { mode: "commit" });
@@ -2924,8 +2936,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
       for (const req of requests) {
         if (req.thread_id === id) setDrafts(rows => ownDelete(rows, req.request_id));
       }
-      setReviews(rows => ownDelete(rows, id));
-      setSent(current => current === id ? "" : current);
       if (handoffTarget?.threadId === id) {
         handoffReqTokenRef.current++;
         setHandoffTarget(null);
@@ -2939,9 +2949,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
         unreadThreadIds: cur.unreadThreadIds?.filter(key => key !== id),
       }));
     }
-    const key = "pty_id" in session ? terminalKey(session) : session.thread_id;
-    setRemoval(cur => cur && ("pty_id" in cur.session ? terminalKey(cur.session) : cur.session.thread_id) === key ? null : cur);
-    setContextMenu(cur => cur?.session?.item.id === key ? null : cur);
+    const key = sessionKey(session);
+    setReviews(rows => ownDelete(rows, key));
+    setSent(current => current === key ? "" : current);
+    setRemoval(cur => cur && sessionKey(cur.session) === key ? null : cur);
+    setContextMenu(null);
     closeSessionViews(session);
   }
 
@@ -2970,8 +2982,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
   async function stopTerminal(pty: PtySessionSummary) {
     const { origin_node_id, pty_id } = pty;
     const result = await client.ptyKill({ target_node_id: origin_node_id, pty_id });
+    if (result?.pty_id !== pty_id || (result.exit_code !== null && !Number.isSafeInteger(result.exit_code))) {
+      throw new Error("设备未确认停止该终端，请刷新后重试");
+    }
     gateway.setTerminals(rows => rows.map(t => t.pty_id === pty_id && t.origin_node_id === origin_node_id
-      ? { ...t, running: false, exit_code: result?.exit_code ?? t.exit_code } : t));
+      ? { ...t, running: false, exit_code: result.exit_code ?? t.exit_code } : t));
   }
 
   async function killRunningTerminalsBatch(runningPtys: PtySessionSummary[]) {
@@ -3776,9 +3791,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
             // P1-1 / P1-3: Pass rethrowOnError=true so a failed initial subscribe is NEVER swallowed when the user
             // navigated away (e.g. to inbox) while subscribe was in-flight (always blocks prompt & persists Retry).
             activated = await selectThread(created, true, canActivateCreated, false, undefined, true);
-            if (gateway.isThreadDeleted(created.thread_id)) return false;
+            if (gateway.isThreadDeleted(created.thread_id)) throw new Error("会话已删除");
           } catch (subErr) {
-            if (gateway.isThreadDeleted(created.thread_id)) return false;
+            if (gateway.isThreadDeleted(created.thread_id)) throw subErr;
             const subMsg = (subErr as Error)?.message || String(subErr);
             const stillHere = canActivateCreated();
             const originDraftStillActive = isOriginDraftActiveInWorkspace();
@@ -3942,7 +3957,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
       return true;
     } catch (err) {
       const reason = (err as Error)?.message || String(err);
-      if (gateway.isThreadDeleted(targetDraftKey)) return false;
+      if (gateway.isThreadDeleted(targetDraftKey)) {
+        if (!promptDispatched && isDraftTab &&
+            hasOriginDraftTab(workspaceTabsByIdRef.current, capturedWorkspaceId, sourceDraftKey, originDraftInstanceKey)) {
+          restoreFailedDraft(sourceDraftKey, rollbackText, submitSeq);
+          setError("会话已删除，未发送的消息已退回原草稿");
+        }
+        return false;
+      }
       if (promptDispatched && targetDraftKey && isUncertainDisconnectError(err, client.state)) {
         // Network disconnect left RPC outcome unknown: keep optimistic bubble until reconnect replay reconciles.
         updateOptimisticMessages(items =>
@@ -3997,7 +4019,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
     recordThreadApprovalHandled(matched.thread_id, params.request_id);
     const ok = await gateway.resolvePermission(params);
-    if (ok) {
+    if (ok && !gateway.isThreadDeleted(matched.thread_id)) {
       recordThreadApprovalHandled(matched.thread_id, params.request_id);
       recordReceipt(matched, params.decision);
     }
@@ -4005,20 +4027,23 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   function cancel(params: ThreadTurnParams) {
+    void run(() => cancelTurn(params));
+  }
+
+  async function cancelTurn(params: ThreadTurnParams) {
     const clockSnapshot = gateway.getTurnClockSnapshot(params.thread_id);
-    void run(async () => {
-      await client.threadCancel(params);
-      for (const request of requests) {
-        if (request.thread_id === params.thread_id && request.turn_id === params.turn_id &&
-            (!params.target_node_id || request.node_id === params.target_node_id)) recordReceipt(request, "cancel_turn");
-      }
-      gateway.clearTurnStarted(params.thread_id, {
-        turnId: params.turn_id,
-        startedAtMs: clockSnapshot?.startedAtMs,
-        promptToken: clockSnapshot?.promptToken,
-      });
-      await gateway.refreshInbox();
+    await client.threadCancel(params);
+    if (gateway.isThreadDeleted(params.thread_id)) return;
+    for (const request of requests) {
+      if (request.thread_id === params.thread_id && request.turn_id === params.turn_id &&
+          (!params.target_node_id || request.node_id === params.target_node_id)) recordReceipt(request, "cancel_turn");
+    }
+    gateway.clearTurnStarted(params.thread_id, {
+      turnId: params.turn_id,
+      startedAtMs: clockSnapshot?.startedAtMs,
+      promptToken: clockSnapshot?.promptToken,
     });
+    await gateway.refreshInbox();
   }
 
   function rollback(turn_id: string) {
@@ -4076,6 +4101,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       } else {
         await client.workspaceSubmitReviewBatch(batch);
       }
+      if (terminal ? gateway.isPtyRemoved(terminal) : gateway.isThreadDeleted(id)) return;
       setReviews(current => {
         const draft = current[id];
         if (terminal && draft && draft !== review) {
@@ -4414,7 +4440,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const lastEvent = gateway.events[t.thread_id]?.at(-1);
     const threadStatus: SidebarThreadItem["status"] = pendingThreadIds.has(t.thread_id)
       ? "awaiting_permission"
-      : (turnActive(lastEvent) ?? (t.status === "running" || t.status === "awaiting_permission"))
+      : (lastEvent && lastEvent.seq >= t.last_seq ? turnActive(lastEvent) : t.status === "running" || t.status === "awaiting_permission")
         ? "running"
         : (lastEvent ? lastEvent.event_kind === "turn_failed" : t.status === "failed")
           ? "failed"
@@ -4592,11 +4618,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
       try {
         await sub;
         gateway.flushPendingThreadEvents(thread_id);
-        const last = gateway.getThreadEventsSnapshot(thread_id).at(-1);
-        const request = requests.find(r => r.thread_id === thread_id);
-        const turn_id = request?.turn_id ?? (last && last.seq >= t.last_seq && turnActive(last) ? last.turn_id : undefined);
-        if (!turn_id) throw new Error("无法确认当前轮次，请打开会话同步后重试");
-        cancel({ thread_id, target_node_id, turn_id });
+        const last = await gateway.waitForTurnEvent(thread_id, event => event.seq >= t.last_seq);
+        if (!last || !turnActive(last)) return;
+        const turn_id = last.turn_id;
+        await cancelTurn({ thread_id, target_node_id, turn_id });
+        // The cancel acknowledgement precedes turn_cancelled. Keep the subscription through that event.
+        await gateway.waitForTurnEvent(thread_id, event => event.turn_id !== turn_id || isTerminalTurnEvent(event));
       } finally {
         await sub.unsubscribe();
       }
@@ -4634,16 +4661,17 @@ export function App({ socketFactory, onBackgroundPermission }: {
     applyRemoval(session);
   }
 
-  function renderRemovalDialog({ session, title, pending, conflict, error }: RemovalPrompt) {
+  function renderRemovalDialog({ session, title, pending, conflict, error, checkingQueue }: RemovalPrompt) {
     const node = session.origin_node_id;
     const offline = state !== "connected" || !onlineNodeIdsRef.current.has(node);
     const threadId = "thread_id" in session ? session.thread_id : undefined;
+    const sessionId = "thread_id" in session ? session.thread_id : session.pty_id;
     const item = threadId && sidebarThreadItems.find(row => row.thread.thread_id === threadId);
     const running = !!item && (item.status === "running" || item.status === "awaiting_permission");
     const count = threadId && gateway.queueLoadedByThread[threadId] ? gateway.queueByThread[threadId]?.length ?? 0 : null;
     const force = !threadId || !!conflict || running;
     async function confirm() {
-      if (offline || pending) return;
+      if (offline || pending || checkingQueue) return;
       setRemoval({ session, title, pending: true, conflict });
       try {
         await removeSession(session, force);
@@ -4658,8 +4686,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
       onOpenChange={open => { if (!open && !pending) setRemoval(null); }}>
       <div className="session-removal">
         <strong>{title}</strong>
-        <div className="meta">{deviceName(node)} · {threadId ? <>
-          {running ? "正在运行" : conflict ? "状态冲突" : "当前未运行"} · {count === null
+        <div className="meta">{deviceName(node)} · ID {sessionId.length > 8 ? "…" : ""}{sessionId.slice(-8)}</div>
+        <div className="meta">{threadId ? <>
+          {running ? "正在运行" : conflict ? "状态冲突" : "当前未运行"} · {checkingQueue ? "正在确认排队消息…" : count === null
             ? "排队状态未确认" : count ? count + " 条排队消息" : "无排队消息"}
         </> : "正在运行"}</div>
         {threadId ? <>
@@ -4670,7 +4699,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       </div>
       <div className="row justify-end">
         <Button disabled={pending} onClick={() => setRemoval(null)}>取消</Button>
-        <Button className="danger danger-outline" disabled={offline || pending} onClick={confirm}>
+        <Button className="danger danger-outline" disabled={offline || pending || checkingQueue} onClick={confirm}>
           {pending ? "处理中…" : !threadId ? "停止并清除" : force ? "停止并删除" : "永久删除"}
         </Button>
       </div>
@@ -4722,8 +4751,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
       );
       if (t && (entry.status === "running" || entry.status === "awaiting_permission")) stop = () => stopThread(t);
       if (t?.thread_kind === "direct" && !t.bot_id) remove = () => {
-        setRemoval({ session: { thread_id: id, origin_node_id: t.origin_node_id }, title: label });
-        if (onlineNodeIdsRef.current.has(t.origin_node_id)) void gateway.loadThreadQueue(id);
+        const session = { thread_id: id, origin_node_id: t.origin_node_id };
+        const checkingQueue = onlineNodeIdsRef.current.has(t.origin_node_id);
+        setRemoval({ session, title: label, checkingQueue });
+        if (checkingQueue) void gateway.loadThreadQueue(id).finally(() => {
+          setRemoval(cur => cur?.session === session ? { ...cur, checkingQueue: false } : cur);
+        });
       };
     }
     if (stop || isTab) entries.push({ type: "separator" });
@@ -5337,7 +5370,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         return { tab, pty, item: {
           id: tab.id, kind: "terminal",
           label: sidebarPrefs.terminalCustomTitles?.[tab.ptyId]?.trim() || tab.title?.trim() || pty?.title || tab.ptyId,
-          status: pty?.running ? "running" : "exited",
+          status: !pty ? undefined : pty.running ? "running" : "exited",
           color: sidebarPrefs.terminalColors?.[tab.ptyId] ?? null,
           pinned: Boolean(sidebarPrefs.pinnedTerminalIds?.includes(tab.ptyId)),
         } };
@@ -5396,7 +5429,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
       onQuickCreate={quickCreate}
       onSelectSession={selectSession}
       onSessionContextMenu={(wsId, item, isTab, event) =>
-        openMenuAt(event, [], "会话 " + item.label + " 菜单", { wsId, item, isTab })}
+        openMenuAt(event, [], "会话 " + item.label + " 菜单", {
+          wsId, item, isTab, trigger: event.target instanceof Element ? event.target.closest("button") ?? undefined : undefined,
+        })}
       onRemoveTerminal={requestPtyRemoval}
       onCloseSession={(wsId, tabId) => closeTabInActiveWorkspace(tabId, wsId)}
       onManageProject={project => setManagedProjectId(project.project_id)}
@@ -6064,6 +6099,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       y={contextMenu?.y ?? 0}
       items={contextMenu?.session ? sessionMenu(contextMenu.session) : contextItems}
       compact={Boolean(contextMenu?.session)}
+      trigger={contextMenu?.session?.trigger}
       ariaLabel={contextMenu?.ariaLabel}
       onClose={closeContextMenu}
     />

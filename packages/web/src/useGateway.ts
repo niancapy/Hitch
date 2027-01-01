@@ -224,6 +224,7 @@ export function useGateway(
     firstDeltaSeenRef.current.delete(id);
     eventsRef.current = withoutThread(eventsRef.current, id);
     setEvents(eventsRef.current);
+    for (const check of turnWaiters.current) check();
     clearTurnStarted(id);
     loadedQueueThreads.current.delete(id);
     queueVersion.current.delete(id);
@@ -366,6 +367,27 @@ export function useGateway(
   const [confirmedPtyNodes, setConfirmedPtyNodes] = useState<ReadonlySet<string>>(() => new Set());
   const [events, setEvents] = useState<Record<string, ThreadEvent[]>>({});
   const eventsRef = useRef<Record<string, ThreadEvent[]>>({});
+  const turnWaiters = useRef(new Set<() => void>());
+
+  function waitForTurnEvent(id: string, matches: (event: ThreadEvent) => boolean) {
+    return new Promise<ThreadEvent | undefined>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        turnWaiters.current.delete(check);
+        reject(new Error("等待会话状态超时，请打开会话确认当前轮次"));
+      }, 5000);
+      function check() {
+        const last = eventsRef.current[id]?.at(-1);
+        const interrupted = isThreadDeleted(id) || stateRef.current !== "connected";
+        if (!interrupted && (!last || !matches(last))) return;
+        clearTimeout(timer);
+        turnWaiters.current.delete(check);
+        resolve(interrupted ? undefined : last);
+      }
+      turnWaiters.current.add(check);
+      check();
+    });
+  }
+
   const deltaBufferByThreadRef = useRef(new Map<string, ThreadEvent[]>());
   const firstDeltaSeenRef = useRef(new Map<string, Set<string>>());
   const flushRafRef = useRef<number | null>(null);
@@ -672,6 +694,7 @@ export function useGateway(
     if (next) {
       eventsRef.current = next;
       setEvents(next);
+      for (const check of turnWaiters.current) check();
     }
     updateTurnClock(currentClock => {
       let nextClock = currentClock;
@@ -789,6 +812,7 @@ export function useGateway(
       stateRef.current = nextState;
       if (nextState !== "connected") {
         flushPendingThreadEvents();
+        for (const check of turnWaiters.current) check();
         deferredQueueErrorRef.current = null;
         localNodeIdRef.current = null;
         localNodeEpochRef.current = 0;
@@ -2318,7 +2342,7 @@ export function useGateway(
     threads, setThreads, syncThreadModel, getThreadsSnapshot: () => threadsRef.current,
     getThreadMutationSeq: () => threadMutationSeqRef.current, recordCreatedThread, mergeThreadListSnapshot,
     getThreadListEpoch: () => threadListEpochRef.current, waitForThreadList,
-    events, flushPendingThreadEvents,
+    events, flushPendingThreadEvents, waitForTurnEvent,
     getThreadEventsSnapshot: (threadId: string) => eventsRef.current[threadId] ?? [],
     turnStartedAtMsByThread, turnClockByThread,
     getTurnClockSnapshot, sendPrompt, clearTurnStarted,

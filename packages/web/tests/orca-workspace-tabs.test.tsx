@@ -245,7 +245,7 @@ async function mountApp(options: {
       running: true,
       exit_code: null,
     }),
-    "pty.kill": { ok: true },
+    "pty.kill": ({ pty_id }: { pty_id: string }) => ({ pty_id, exit_code: null }),
     "pty.attach": { snapshot_base64: "", current_byte_offset: 0, running: true, exit_code: null },
     "pty.detach": { ok: true },
     "inbox.list": [],

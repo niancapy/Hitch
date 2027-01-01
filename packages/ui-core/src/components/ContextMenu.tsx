@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { DesktopPlatform } from "../desktopWindow";
 import { IconCheck, IconChevronRight } from "../icons";
@@ -278,6 +278,7 @@ export function ContextMenu({
   onClose,
 }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
+  const menuIdPrefix = useId();
   const [pos, setPos] = useState(() => clampMenuPosition(x, y, 224, 240));
   const [activeId, setActiveId] = useState<string>();
   const activeIndex = menuIndex(items, activeId);
@@ -326,6 +327,7 @@ export function ContextMenu({
         e.preventDefault();
         e.stopPropagation();
         onClose();
+        trigger?.focus({ preventScroll: true });
         return;
       }
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
@@ -438,6 +440,7 @@ export function ContextMenu({
         ref={menuRef}
         role="menu"
         aria-label={ariaLabel}
+        aria-activedescendant={activeIndex >= 0 ? menuIdPrefix + activeIndex : undefined}
         tabIndex={-1}
         className="hitch-context-menu" data-compact={compact}
         style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
@@ -501,6 +504,7 @@ export function ContextMenu({
               type="button"
               role="menuitem"
               data-menu-idx={idx}
+              id={menuIdPrefix + idx}
               title={entry.description}
               aria-description={entry.description}
               className={className}

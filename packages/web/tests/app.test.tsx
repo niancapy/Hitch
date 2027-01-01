@@ -1131,7 +1131,7 @@ it("routes remote Shell tabs, reload, detach, shell menu and enabled Worker choi
   expect(within(screen.getByLabelText("会话标签")).getByText("zsh")).toBeTruthy();
   cleanup();
   const { calls, replies } = await mount(false, undefined, [], { ...initial,
-    "pty.kill": null,
+    "pty.kill": { pty_id: "p", exit_code: null },
     "pty.list": ({ target_node_id }: { target_node_id: string }) => target_node_id === "remote" ? [shell] : [] });
   await waitFor(() => expect(calls).toContainEqual(attach));
   await click("关闭 zsh");

@@ -138,6 +138,7 @@ export function WorkspaceTabBar({
 
   function renderStatusDot(tab: WorkspaceTabItem) {
     if (tab.kind === "terminal") {
+      if (!tab.status) return null;
       return (
         <span
           className={`ws-tab-dot ${tab.status === "exited" ? "is-exited" : "is-terminal-running"}`}

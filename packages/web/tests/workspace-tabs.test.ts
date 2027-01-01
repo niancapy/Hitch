@@ -139,6 +139,27 @@ describe("workspaceTabs pure state", () => {
     expect(sanitized["mnt-1"]?.tabs).toEqual([]);
   });
 
+  it("rejects cached tab IDs that would route menu actions to a different session", () => {
+    const store = sanitizeWorkspaceTabsStore({ a: { activeTabId: "b", tabs: [
+      { kind: "chat", id: "b", threadId: "a" },
+      { kind: "terminal", id: "pty/b", ptyId: "a" },
+      { kind: "chat", id: "draft:1", threadId: null, draftKey: "draft:1" },
+    ] } });
+    expect(store.a?.tabs.map(t => t.id)).toEqual(["draft:1"]);
+    expect(store.a?.activeTabId).toBe("draft:1");
+  });
+
+  it("removes deleted threads across workspaces and keeps the next tab selected", () => {
+    let store = openChatTab({}, "a", "gone", undefined, { nodeId: "local" });
+    store = openChatTab(store, "b", "other");
+    store = openChatTab(store, "b", "gone", undefined, { nodeId: "local" });
+    expect(removeSessionFromAllWorkspaces(store, { thread_id: "gone", origin_node_id: "elsewhere" })).toBe(store);
+    const next = removeSessionFromAllWorkspaces(store, { thread_id: "gone", origin_node_id: "local" });
+    expect(next.a).toEqual({ activeTabId: null, tabs: [] });
+    expect(next.b?.tabs.map(t => t.id)).toEqual(["other"]);
+    expect(next.b?.activeTabId).toBe("other");
+  });
+
   it("removes killed ptys across all workspaces", () => {
     let store: WorkspaceTabsStore = {};
     store = openTerminalTab(store, "mnt-1", "pty-1");
