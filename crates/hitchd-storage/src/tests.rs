@@ -85,7 +85,7 @@ fn migration_and_thread_roundtrip() {
     assert_eq!(reopened.list_threads().unwrap(), [first, other]);
     let conn = reopened.connection.lock().unwrap();
     for (pragma, expected) in [
-        ("user_version", 17),
+        ("user_version", 18),
         ("synchronous", 1),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
@@ -108,13 +108,13 @@ fn migration_and_thread_roundtrip() {
             |row| row.get::<_, i64>(0)
         )
         .unwrap(),
-        40
+        44
     );
     assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_oplog_hlc', 'idx_ssh_canonical_dedup')", [], |row| row.get::<_,i64>(0)).unwrap(), 2);
-    conn.execute_batch("PRAGMA user_version=18").unwrap();
+    conn.execute_batch("PRAGMA user_version=19").unwrap();
     drop(conn);
     drop(reopened);
-    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(18))));
+    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(19))));
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn v14_orchestration_migration_is_atomic_and_reopens_without_gateway() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            17
+            18
         );
         for (kind, names) in [
             (
@@ -251,7 +251,7 @@ fn v12_workspace_upgrade_preserves_legacy_rows_and_mount_filter_across_reopen() 
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        17
+        18
     );
     assert!(
         db.prepare("SELECT 1 FROM pragma_index_list('threads') WHERE name='idx_threads_mount_id'")
@@ -291,7 +291,7 @@ fn v1_migration_preserves_tables_and_data_across_reopen() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            17
+            18
         );
         let mode: String = db
             .query_row(
@@ -1263,4 +1263,46 @@ fn worker_scope_backfill_binds_v14_controller_and_revokes_on_unpair() {
         .unwrap(),
         0
     );
+}
+
+#[test]
+fn v17_goals_routines_upgrade_rolls_back_and_reopens() {
+    let dir = tempdir().unwrap();
+    let db = Connection::open(dir.path().join("state.sqlite")).unwrap();
+    for sql in &migrations::MIGRATIONS[..17] {
+        db.execute_batch(sql).unwrap();
+    }
+    db.execute_batch(
+        "PRAGMA user_version=17;
+        INSERT INTO bots(bot_id,name,host_node_id,visible_nodes,default_profile,last_hlc_key)
+        VALUES('legacy','Old','a','[]','p','stamp');
+        CREATE TABLE bot_routine_runs(bad INTEGER);",
+    )
+    .unwrap();
+    let open = || Storage::open(dir.path(), SecretRedactor::default());
+    assert!(matches!(open(), Err(StorageError::Sql(_))));
+    let version = || {
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+            .unwrap()
+    };
+    assert_eq!(version(), 17);
+    assert!(
+        !db.prepare("SELECT 1 FROM sqlite_master WHERE name='room_goals'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    db.execute_batch("DROP TABLE bot_routine_runs").unwrap();
+    for _ in 0..2 {
+        let _store = open().unwrap();
+        assert_eq!(version(), 18);
+        assert_eq!(
+            db.query_row("SELECT name FROM bots WHERE bot_id='legacy'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            "Old"
+        );
+        assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('room_goals','room_goal_tasks','bot_routines','bot_routine_runs')",[],|r|r.get::<_,i32>(0)).unwrap(),4);
+    }
 }

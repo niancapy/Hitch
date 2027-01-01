@@ -25,6 +25,52 @@ pub async fn run(c: &mut Client, a: &Args, home: &HitchHomePaths) -> Result<Opti
         p["group_id"] = room_id(c, key).await?
     }
     let method = match a.path {
+        path if path.starts_with("room goal ") || path.starts_with("room task ") => {
+            a.planning_write(&mut p)?;
+            if path == "room goal set" {
+                p["goal_md"] = json!(a.text().await?);
+            }
+            if path.starts_with("room task ") {
+                if let Some(id) = a.words.get(1) {
+                    p["task_id"] = json!(id);
+                }
+                if path == "room task add" && !a.has("expected-revision") {
+                    p["expected_revision"] = json!(0);
+                }
+                if path == "room task assign" {
+                    p["assignee_bot_id"] = json!(a.words[2]);
+                }
+                for option in ["title", "description", "linked-task-id", "linked-run-id"] {
+                    if let Some(v) = a.get(option) {
+                        p[option.replace('-', "_")] = json!(v);
+                    }
+                }
+                if a.has("file") {
+                    if a.has("description") {
+                        return Err(usage("Choose --description or --file"));
+                    }
+                    p["description"] = json!(a.text().await?);
+                }
+                if let Some(v) = a.get("deps") {
+                    p["deps"] = if v == "-" {
+                        json!([])
+                    } else {
+                        json!(v.split(',').map(str::trim).collect::<Vec<_>>())
+                    };
+                }
+            }
+            match path {
+                "room goal show" => "group.goal_get",
+                "room goal set" => "group.goal_set",
+                "room goal clear" => "group.goal_clear",
+                "room task list" => "group.task_list",
+                "room task add" => "group.task_add",
+                "room task assign" => "group.task_assign",
+                "room task update" => "group.task_update",
+                "room task cancel" => "group.task_cancel",
+                _ => return Err(usage("Unknown room command")),
+            }
+        }
         "room list" => "group.list",
         "room show" => "group.get",
         "room delete" => "group.delete",

@@ -109,6 +109,10 @@ pub enum RpcEvent {
     BotUpdated(BotRecord),
     #[serde(rename = "event.group_updated")]
     GroupUpdated(RoomRecord),
+    #[serde(rename = "event.group_goal_updated")]
+    GroupGoalUpdated(GroupGetParams),
+    #[serde(rename = "event.bot_routine_updated")]
+    BotRoutineUpdated(BotRoutineChanged),
     #[serde(rename = "event.group_message_received")]
     GroupMessageReceived(RoomMessage),
     #[serde(rename = "event.group_resync")]
@@ -215,6 +219,22 @@ methods! {
     MountLeaseRenew: "mount.lease_renew" (MountLeaseRenewParams) -> MountLease,
     MountLeaseRelease: "mount.lease_release" (MountLeaseReleaseParams) -> (),
     MountLeaseVerify: "mount.lease_verify" (MountLeaseVerifyParams) -> MountLeaseVerifyResult,
+    GroupGoalGet: "group.goal_get" (GroupGetParams) -> RoomGoal,
+    GroupGoalSet: "group.goal_set" (GroupGoalSetParams) -> RoomGoal,
+    GroupGoalClear: "group.goal_clear" (GroupGoalClearParams) -> RoomGoal,
+    GroupTaskList: "group.task_list" (GroupGetParams) -> Vec<RoomGoalTask>,
+    GroupTaskAdd: "group.task_add" (GroupTaskAddParams) -> RoomGoalTask,
+    GroupTaskAssign: "group.task_assign" (GroupTaskAssignParams) -> RoomGoalTask,
+    GroupTaskUpdate: "group.task_update" (GroupTaskUpdateParams) -> RoomGoalTask,
+    GroupTaskCancel: "group.task_cancel" (GroupTaskCancelParams) -> RoomGoalTask,
+    BotRoutineList: "bot.routine_list" (BotRoutineListParams) -> Vec<BotRoutine>,
+    BotRoutineGet: "bot.routine_get" (BotRoutineGetParams) -> BotRoutine,
+    BotRoutineCreate: "bot.routine_create" (BotRoutineCreateParams) -> BotRoutine,
+    BotRoutineUpdate: "bot.routine_update" (BotRoutineUpdateParams) -> BotRoutine,
+    BotRoutinePause: "bot.routine_pause" (BotRoutineActionParams) -> BotRoutine,
+    BotRoutineResume: "bot.routine_resume" (BotRoutineActionParams) -> BotRoutine,
+    BotRoutineRun: "bot.routine_run" (BotRoutineActionParams) -> BotSendResult,
+    BotRoutineDelete: "bot.routine_delete" (BotRoutineActionParams) -> BotRoutine,
     GroupGet: "group.get" (GroupGetParams) -> RoomRecord,
     GroupUpdate: "group.update" (GroupUpdateParams) -> RoomRecord,
     GroupDelete: "group.delete" (GroupDeleteParams) -> RoomRecord,

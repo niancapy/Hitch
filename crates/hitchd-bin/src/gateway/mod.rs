@@ -35,6 +35,7 @@
 pub mod acp_pool;
 mod bot_factory;
 mod bot_owner;
+mod planning;
 mod consult;
 mod discovery;
 mod groups;
@@ -275,6 +276,7 @@ impl GatewayServer {
             .route("/mesh", get(mesh::upgrade))
             .with_state(state.clone());
         let runtime = Arc::new(Runtime::publish(&state, listener.local_addr()?)?);
+        state.start_routines();
         let router = Router::new()
             .route("/health", get(health))
             .route(

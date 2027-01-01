@@ -170,6 +170,8 @@ impl Client {
                 JsonRpcResponse::Success(reply) => Ok(reply.result),
                 JsonRpcResponse::Failure(reply) => {
                     let err = reply.error;
+                    let rejected_run = method == "bot.routine_run"
+                        && err.data.as_ref().is_some_and(|d| d["recorded"] == true);
                     let mut error = match err.code {
                         408 => Error::timeout(),
                         403 => Error::new("FORBIDDEN", err.message),
@@ -183,7 +185,7 @@ impl Client {
                     };
                     // A settled write replays this failure for the same ID. Transport failures
                     // before a reply can still be retried without changing the ID.
-                    if key.is_some() {
+                    if key.is_some() || rejected_run {
                         error.retryable = false;
                     }
                     Err(error)

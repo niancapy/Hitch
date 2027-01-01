@@ -83,6 +83,12 @@ pub enum StorageError {
     WorkerQuestionConflict,
     #[error("mount lease epoch is negative")]
     InvalidLeaseEpoch,
+    #[error("version or request conflict")]
+    Conflict,
+    #[error("invalid planning parameters")]
+    InvalidPlan,
+    #[error("planning record not found")]
+    PlanNotFound,
     #[error("storage mutex poisoned")]
     Poisoned,
     #[error(transparent)]

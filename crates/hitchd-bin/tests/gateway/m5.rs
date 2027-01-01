@@ -2999,6 +2999,10 @@ async fn pty_remove_and_thread_delete_reject_valid_bot_dispatch() {
             json!({"name":"illegal","target_node_id":node}),
         ),
         rpc("bot.update", json!({"bot":"bot","name":"illegal"})),
+        rpc("group.goal_set", json!({"group_id":"g","goal_md":"x","expected_revision":0,"request_id":"illegal"})),
+        rpc("group.task_add", json!({"group_id":"g","title":"x","expected_revision":0,"request_id":"illegal"})),
+        rpc("bot.routine_run", json!({"bot":"bot","routine_id":"r","request_id":"illegal"})),
+        rpc("bot.routine_create", json!({"bot":"bot","name":"x","prompt":"x","schedule_kind":"every","schedule_expr":"60","request_id":"illegal"})),
         rpc(
             "bot.send",
             json!({"bot":"bot","mode":"ask","text":"illegal"}),

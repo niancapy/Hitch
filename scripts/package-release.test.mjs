@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -217,6 +217,46 @@ describe("version consistency check", () => {
 });
 
 describe("hitchd packaging, desktop collection, and SHA256SUMS aggregation", () => {
+  for (const platform of ["linux", "macos", "windows"]) {
+    it(`ships a single daemon and a working CLI entry for ${platform}`, () => {
+      withTempDir((root) => {
+        writeFixtureRepo(root);
+        const binaryPath = path.join(root, "daemon");
+        fs.writeFileSync(binaryPath, '#!/bin/sh\nprintf "%s\\n" "${0##*/}" "$@"\nexit 23\n');
+        const { archivePath } = packageHitchd({ rootDir: root, binaryPath, platform, arch: "x64", outDir: root });
+        const dir = path.join(root, "with spaces");
+        fs.mkdirSync(dir);
+        if (platform === "windows" && process.platform !== "win32") {
+          execFileSync("unzip", ["-q", archivePath, "-d", dir]);
+        } else {
+          execFileSync("tar", ["-xf", archivePath, "-C", dir]);
+        }
+        if (platform === "windows") {
+          assert.deepEqual(fs.readdirSync(dir).sort(), ["LICENSE", "hitch.cmd", "hitchd-guard.ts", "hitchd.exe"]);
+          const cmd = fs.readFileSync(path.join(dir, "hitch.cmd"), "utf8");
+          assert.match(cmd, /set "HITCH_CLI_AS_HITCH=1"/i);
+          assert.match(cmd, /"%~dp0hitchd\.exe" %\*\r?\nexit \/b %errorlevel%/i);
+          assert.ok(cmd.length < 256);
+          if (process.platform === "win32") {
+            fs.copyFileSync(process.execPath, path.join(dir, "hitchd.exe"));
+            fs.writeFileSync(path.join(dir, "check.cjs"), "console.log(JSON.stringify(process.argv.slice(2)));process.exit(23)");
+            const result = spawnSync("cmd.exe", ["/d", "/c", 'hitch.cmd check.cjs --help "two words"'], { cwd: dir, encoding: "utf8" });
+            assert.equal(result.status, 23);
+            assert.deepEqual(JSON.parse(result.stdout), ["--help", "two words"]);
+          }
+        } else {
+          assert.equal(fs.readlinkSync(path.join(dir, "hitch")), "hitchd");
+          const bin = path.join(dir, "bin");
+          execFileSync("sh", [path.join(dir, "install-hitch"), bin]);
+          execFileSync("sh", [path.join(dir, "install-hitch"), bin]);
+          assert.equal(fs.realpathSync(path.join(bin, "hitch")), fs.realpathSync(path.join(dir, "hitchd")));
+          const result = spawnSync("hitch", ["--help", "two words"], { env: { ...process.env, PATH: bin }, encoding: "utf8" });
+          assert.equal(result.status, 23);
+          assert.equal(result.stdout, "hitch\n--help\ntwo words\n");
+        }
+      });
+    });
+  }
   it("packages hitchd for windows (.zip) and linux (.tar.gz) with exact SHA-256", () => {
     withTempDir((root) => {
       writeFixtureRepo(root);
@@ -263,7 +303,7 @@ describe("hitchd packaging, desktop collection, and SHA256SUMS aggregation", () 
         .split(/\r?\n/)
         .map((s) => s.replace(/^\.\//, ""))
         .sort();
-      assert.deepEqual(tarList, ["LICENSE", "hitchd", "hitchd-guard.ts"]);
+      assert.deepEqual(tarList, ["LICENSE", "hitch", "hitchd", "hitchd-guard.ts", "install-hitch"]);
     });
   });
 
@@ -641,6 +681,7 @@ describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2 / P1
     });
     assert.deepEqual(winPrereleaseOverlay, {
       bundle: {
+        resources: { "cli/hitch.cmd": "cli/hitch.cmd" },
         externalBin: ["binaries/hitchd"],
       },
     });
@@ -652,10 +693,16 @@ describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2 / P1
     });
     assert.deepEqual(winStableOverlay, {
       bundle: {
+        resources: { "cli/hitch.cmd": "cli/hitch.cmd" },
         externalBin: ["binaries/hitchd"],
       },
     });
 
+    const mac = buildTauriConfigOverlay({ platform: "macos", version: "2.0.0", sidecar: true });
+    assert.deepEqual(mac.bundle, {
+      externalBin: ["binaries/hitchd"],
+      resources: { "cli/install-hitch": "install-hitch" },
+    });
     const linuxOverlay = buildTauriConfigOverlay({
       platform: "linux",
       version: "2.0.0-alpha.1",
@@ -663,6 +710,7 @@ describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2 / P1
     });
     assert.deepEqual(linuxOverlay, {
       bundle: {
+        resources: { "cli/install-hitch": "install-hitch" },
         externalBin: ["binaries/hitchd"],
       },
     });
@@ -749,6 +797,7 @@ describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2 / P1
     });
     assert.deepEqual(signedOverlay, {
       bundle: {
+        resources: { "cli/hitch.cmd": "cli/hitch.cmd" },
         externalBin: ["binaries/hitchd"],
         createUpdaterArtifacts: true,
       },

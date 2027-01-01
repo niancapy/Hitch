@@ -34,6 +34,18 @@ impl Args {
         }
     }
 
+    pub fn planning_write(&self, p: &mut Value) -> Result<()> {
+        if let Some(id) = self.get("request-id") {
+            p["request_id"] = json!(id);
+        }
+        if let Some(rev) = self.get("expected-revision") {
+            p["expected_revision"] = json!(
+                rev.parse::<u64>()
+                    .map_err(|_| usage("Invalid --expected-revision"))?
+            );
+        }
+        Ok(())
+    }
     pub fn parse(raw: Vec<String>) -> Result<Self> {
         let mut words = vec![];
         let mut options: BTreeMap<String, String> = BTreeMap::new();
@@ -72,6 +84,11 @@ impl Args {
         }
         if words.first().is_some_and(|w| w == "group") {
             words[0] = "room".into()
+        }
+        if words.first().is_some_and(|w| w == "bot")
+            && words.get(1).is_some_and(|w| w == "routines")
+        {
+            words[1] = "routine".into();
         }
         if options.contains_key("help") {
             let path = guide::COMMANDS
@@ -163,6 +180,17 @@ impl Args {
                 "allow_once" | "reject_once" => n == 0 && !file,
                 _ => false,
             },
+            "room goal set" => n + usize::from(file) == 2 && a.has("expected-revision"),
+            "room goal clear" => n == 1 && a.has("expected-revision"),
+            "room task add" => n == 1 && a.has("title"),
+            "room task assign" => n == 3 && a.has("expected-revision"),
+            "room task update" | "room task cancel" => n == 2 && a.has("expected-revision"),
+            "bot routine list" => n == 1,
+            "bot routine create" => {
+                n + usize::from(file) == 2 && a.has("name") && a.has("kind") && a.has("expr")
+            }
+            "bot routine update" => (2..=3).contains(&(n + usize::from(file))) && n >= 2,
+            path if path.starts_with("bot routine ") => n == 2,
             "room list" => n == 0,
             "room create" => n == 0 && a.has("name"),
             "room update" => {

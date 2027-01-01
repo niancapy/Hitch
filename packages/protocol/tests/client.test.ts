@@ -1171,3 +1171,24 @@ it("maps room methods to their wire names and delivers resync notifications", as
   expect(resync).toHaveBeenCalledOnce();
   client.disconnect();
 });
+
+it("sends versioned room and routine requests and forwards update events", async () => {
+  const socket = new Socket();
+  const onGroupGoalUpdated = vi.fn(), onBotRoutineUpdated = vi.fn();
+  const client = new HitchRpcClient("ws://test/ws", { socketFactory: () => socket, onGroupGoalUpdated, onBotRoutineUpdated });
+  client.connect();
+  socket.onopen!();
+  const goal = { group_id: "g", goal_md: "Ship", expected_revision: 0, request_id: "id" };
+  const run = { bot: "a", routine_id: "r", request_id: "run" };
+  const pending = [client.groupGoalSet(goal), client.groupTaskList({ group_id: "g" }), client.botRoutineRun(run)];
+  expect(socket.sent.map(({ method, params }) => [method, params])).toEqual([
+    ["group.goal_set", goal], ["group.task_list", { group_id: "g" }], ["bot.routine_run", run],
+  ]);
+  for (const { id } of socket.sent) socket.receive({ id, result: {} });
+  await Promise.all(pending);
+  socket.receive({ method: "event.group_goal_updated", params: { group_id: "g" } });
+  socket.receive({ method: "event.bot_routine_updated", params: { bot_id: "a", routine_id: "r" } });
+  expect(onGroupGoalUpdated).toHaveBeenCalledWith({ group_id: "g" });
+  expect(onBotRoutineUpdated).toHaveBeenCalledWith({ bot_id: "a", routine_id: "r" });
+  client.disconnect();
+});

@@ -77,6 +77,12 @@ Windows 在用户交互会话内复用通过探测的服务。仅在连接失败
 
 [发布工作流](../../../.github/workflows/release.yml) 仅在同时配置更新公钥和签名私钥时启用自动更新。演练和正式发布都核验 5 个守护进程归档和 5 个桌面安装包。启用更新时还须提供 Windows NSIS、Linux AppImage 和两个 macOS 架构的签名，缺件时停止汇总。macOS 的 DMG 用于手动安装，`latest.json` 指向对应架构的 `.app.tar.gz`。
 
+## hitch 命令行分发
+
+[发布脚本](../../../scripts/package-release.mjs) 在每个 daemon 包只放一份可执行文件。macOS 和 Linux 解压后可直接运行 `./hitch --help`，其中 `hitch` 是指向同目录 `hitchd` 的相对软链。也可以用 `sh install-hitch [目录]` 将入口链接到 PATH 目录，缺省为 `$HOME/.local/bin`。桌面包附带同一个辅助脚本，macOS 位于应用包的 `Contents/Resources`，Linux 在应用资源目录。请使用持久安装目录，AppImage 临时挂载点在退出后会失效。原位升级保留链接。迁移目录或卸载前，核对 `readlink` 结果后移除自己创建的链接。
+
+Windows daemon 包的 `hitch.cmd` 在同目录调用 `hitchd.exe`。桌面包使用安装目录下的 `cli/hitch.cmd` 调用上级目录的 sidecar，将 `cli` 目录加入 PATH 可避开同名桌面程序。转发器只在局部设置调用名，沿用标准流、参数和退出码。脚本不修改全局 PATH。卸载后清理用户自行添加的 PATH 项。
+
 ## 验证入口
 
 先执行 `pnpm --filter @hitch/web build`，再执行 `pnpm verify`，使网关测试核对实际嵌入的 HTML 和脚本。另跑 `pnpm test` 和 `cargo test --manifest-path packages/desktop/src-tauri/Cargo.toml` 覆盖前端交互与独立桌面宿主。

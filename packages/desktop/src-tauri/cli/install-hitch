@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
+bin=${1:-"$HOME/.local/bin"}
+for daemon in "$dir/hitchd" "$dir/../MacOS/hitchd" "$dir/../../bin/hitchd"; do
+    if [ -x "$daemon" ] && [ -f "$daemon" ]; then
+        mkdir -p "$bin"
+        if [ -L "$bin/hitch" ] && [ "$(readlink "$bin/hitch")" = "$daemon" ]; then
+            exit 0
+        fi
+        if [ -e "$bin/hitch" ] || [ -L "$bin/hitch" ]; then
+            echo "Refusing to replace existing $bin/hitch" >&2
+            exit 1
+        fi
+        ln -s "$daemon" "$bin/hitch"
+        exit 0
+    fi
+done
+echo "Cannot locate installed hitchd" >&2
+exit 1

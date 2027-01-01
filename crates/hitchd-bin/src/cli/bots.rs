@@ -7,6 +7,42 @@ pub async fn run(c: &mut Client, a: &Args) -> Result<Value> {
         params["target_node_id"] = json!(hosts::node(c, node).await?);
     }
     let method = match a.path {
+        path if path.starts_with("bot routine ") => {
+            a.planning_write(&mut params)?;
+            params["bot"] = json!(bot);
+            if path != "bot routine create" && path != "bot routine list" {
+                params["routine_id"] = json!(a.words[1]);
+            }
+            if path == "bot routine create" || a.words.len() == 3 || a.has("file") {
+                params["prompt"] = json!(a.text().await?);
+            }
+            for (flag, field) in [
+                ("name", "name"),
+                ("kind", "schedule_kind"),
+                ("expr", "schedule_expr"),
+                ("timezone", "timezone"),
+                ("missed-policy", "missed_policy"),
+            ] {
+                if let Some(v) = a.get(flag) {
+                    params[field] = json!(v);
+                }
+            }
+            if let Some(v) = a.get("enabled") {
+                params["enabled"] =
+                    json!(v.parse::<bool>().map_err(|_| usage("Invalid --enabled"))?);
+            }
+            match path {
+                "bot routine list" => "bot.routine_list",
+                "bot routine show" => "bot.routine_get",
+                "bot routine create" => "bot.routine_create",
+                "bot routine update" => "bot.routine_update",
+                "bot routine pause" => "bot.routine_pause",
+                "bot routine resume" => "bot.routine_resume",
+                "bot routine run" => "bot.routine_run",
+                "bot routine delete" => "bot.routine_delete",
+                _ => return Err(usage("Unknown routine command")),
+            }
+        }
         "bot list" => "bot.list",
         "bot create" | "bot update" => {
             for key in ["name", "slug", "description", "soul", "model", "effort"] {

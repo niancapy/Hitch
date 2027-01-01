@@ -64,14 +64,24 @@ impl Storage {
             "SELECT member_kind,member_id,bot_host_node_id,muted,joined_at_ms,last_hlc_key
              FROM bot_group_members WHERE group_id=?1 AND deleted=0 ORDER BY member_kind,member_id",
         )?;
-        let mut rows = groups.query([group.map(|g| &g.0)])?;
-        let mut result = Vec::new();
-        while let Some(row) = rows.next()? {
-            let group_id = GroupId(row.get(0)?);
-            let members = members
-                .query_and_then([&group_id.0], |r| -> Result<_> {
+        let mut result = groups
+            .query_map([group.map(|g| &g.0)], |row| {
+                Ok(BotGroupRecord {
+                    group_id: GroupId(row.get(0)?),
+                    name: self.redactor.redact_str(&row.get::<_, String>(1)?),
+                    description: self.redactor.redact_str(&row.get::<_, String>(2)?),
+                    created_at_ms: row.get(3)?,
+                    last_hlc_key: row.get(4)?,
+                    deleted: false,
+                    members: Vec::new(),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for group in &mut result {
+            group.members = members
+                .query_and_then([&group.group_id.0], |r| -> Result<_> {
                     Ok(BotGroupMember {
-                        group_id: group_id.clone(),
+                        group_id: group.group_id.clone(),
                         member_kind: serde_json::from_value(Value::String(r.get(0)?))?,
                         member_id: r.get(1)?,
                         bot_host_node_id: r.get::<_, Option<String>>(2)?.map(NodeId),
@@ -82,15 +92,6 @@ impl Storage {
                     })
                 })?
                 .collect::<Result<_>>()?;
-            result.push(BotGroupRecord {
-                group_id,
-                name: self.redactor.redact_str(&row.get::<_, String>(1)?),
-                description: self.redactor.redact_str(&row.get::<_, String>(2)?),
-                created_at_ms: row.get(3)?,
-                last_hlc_key: row.get(4)?,
-                deleted: false,
-                members,
-            });
         }
         Ok(result)
     }

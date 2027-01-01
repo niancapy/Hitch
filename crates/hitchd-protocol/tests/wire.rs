@@ -556,3 +556,41 @@ fn rooms_legacy_params_and_safe_sequence() {
         .is_err()
     );
 }
+
+#[test]
+fn planning_versions_and_utc_times_are_safe_in_both_directions() {
+    for (method, params) in [
+        (
+            "group.goal_clear",
+            json!({"group_id":"g","request_id":"id"}),
+        ),
+        (
+            "bot.routine_run",
+            json!({"bot":"b","routine_id":"r","request_id":"id"}),
+        ),
+    ] {
+        let mut request = json!({"method":method,"params":params});
+        request["params"]["expected_revision"] = json!(MAX_SAFE_INTEGER + 1);
+        assert!(from_value::<RpcCall>(request.clone()).is_err());
+        request["params"]["expected_revision"] = json!(MAX_SAFE_INTEGER);
+        let mut call = from_value::<RpcCall>(request).unwrap();
+        match &mut call {
+            RpcCall::GroupGoalClear(p) => p.expected_revision += 1,
+            RpcCall::BotRoutineRun(p) => p.expected_revision = Some(MAX_SAFE_INTEGER + 1),
+            _ => unreachable!(),
+        }
+        assert!(to_value(call).is_err());
+    }
+    let mut goal = RoomGoal {
+        group_id: GroupId("g".into()),
+        goal_md: String::new(),
+        revision: 0,
+        updated_by: None,
+        updated_at_ms: 0,
+    };
+    let mut value = to_value(&goal).unwrap();
+    value["updated_at_ms"] = json!(i64::MIN);
+    assert!(from_value::<RoomGoal>(value).is_err());
+    goal.updated_at_ms = i64::MAX;
+    assert!(to_value(goal).is_err());
+}

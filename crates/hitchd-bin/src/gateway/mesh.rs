@@ -334,7 +334,7 @@ impl GatewayState {
         {
             return Err(denied());
         }
-        self.dispatch_prompt(p, BotMindAccessMode::ReadOnly).await
+        self.dispatch_prompt(p, BotMindAccessMode::ReadOnly, None).await
     }
 
     pub(super) async fn incoming(
@@ -345,16 +345,21 @@ impl GatewayState {
     ) -> RpcResult<Value> {
         self.local(&route.target_node_id)?;
         self.check_bot_call(&call)?;
-        if super::bot_owner::handles(&call) {
+        if super::bot_owner::handles(&call) || super::planning::room_id(&call).is_some() {
             if !(route.is_direct() || route.is_origin_verified()) {
                 return Err(error(403, "Unverified bot controller"));
             }
             self.require_bot_peer(&route.origin_node_id)?;
+            if let Some(id) = super::planning::room_id(&call) {
+                return self
+                    .dispatch_goal(id.clone(), call, Some(&route.origin_node_id))
+                    .await;
+            }
             return self
                 .dispatch_owner_bot(call, Some(&route.origin_node_id))
                 .await;
         }
-        // Only a read-only, origin-scoped page may cross the group RPC boundary.
+        // Message sync is restricted to the authenticated origin.
         if let RpcCall::GroupSyncSince(p) = call {
             if !(route.is_direct() || route.is_origin_verified()) {
                 return Err(error(403, "Unverified group sync"));

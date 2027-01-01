@@ -85,6 +85,9 @@ fn usage(message: impl Into<String>) -> Error {
 }
 
 pub fn bin() -> &'static str {
+    if env::var_os("HITCH_CLI_AS_HITCH").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return "hitch";
+    }
     let path = std::path::PathBuf::from(env::args_os().next().unwrap_or_default());
     match path.file_name().and_then(|s| s.to_str()) {
         Some("hitch" | "hitch.exe") => "hitch",

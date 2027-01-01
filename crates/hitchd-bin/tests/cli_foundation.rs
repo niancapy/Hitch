@@ -424,3 +424,51 @@ async fn bot_owner_global_help_and_catalog() {
         }
     }
 }
+
+#[tokio::test]
+async fn p4_catalog_includes_every_goal_task_and_routine_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = result(cli(dir.path(), &["agent-context"]), 0).await;
+    for (topic, prefix, actions) in [
+        ("rooms", "room goal", "show set clear"),
+        ("rooms", "room task", "list add assign update cancel"),
+        (
+            "bots",
+            "bot routine",
+            "list show create update pause resume run delete",
+        ),
+    ] {
+        let skill = result(cli(dir.path(), &["skills", "get", topic]), 0).await;
+        for action in actions.split_whitespace() {
+            let path = format!("{prefix} {action}");
+            for result in [&skill, &catalog] {
+                assert!(
+                    result["commands"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|cmd| cmd["path"] == path),
+                    "{path}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn p4_windows_wrapper_forwards_cli_identity_help_and_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let cmd = |args: &[&str]| cli(dir.path(), args).env("HITCH_CLI_AS_HITCH", "1");
+    let help = spawn_and_capture(cmd(&["--help"]), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(help.status.success());
+    let output = String::from_utf8(help.stdout).unwrap();
+    assert!(output.starts_with("Usage: hitch "));
+    assert!(output.contains("hitch bot routine run"));
+    assert!(!output.contains("hitchd daemon"));
+    let err = result(cmd(&["room", "goal", "set", "Team"]), 2).await;
+    assert_eq!(err["error"]["code"], "USAGE");
+    assert_eq!(err["error"]["nextSteps"][0], "hitch skills get");
+    assert_eq!(err["error"]["retryable"], false);
+}

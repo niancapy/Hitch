@@ -32,6 +32,14 @@ pub(super) fn handles(call: &RpcCall) -> bool {
             | RpcCall::BotMindRollback(_)
             | RpcCall::BotMemorySearch(_)
             | RpcCall::BotMemoryForget(_)
+            | RpcCall::BotRoutineList(_)
+            | RpcCall::BotRoutineGet(_)
+            | RpcCall::BotRoutineCreate(_)
+            | RpcCall::BotRoutineUpdate(_)
+            | RpcCall::BotRoutinePause(_)
+            | RpcCall::BotRoutineResume(_)
+            | RpcCall::BotRoutineRun(_)
+            | RpcCall::BotRoutineDelete(_)
     )
 }
 
@@ -193,6 +201,14 @@ impl GatewayState {
             }
             other => {
                 let key = match other {
+                    RpcCall::BotRoutineList(p) => &mut p.bot,
+                    RpcCall::BotRoutineGet(p) => &mut p.bot,
+                    RpcCall::BotRoutineCreate(p) => &mut p.bot,
+                    RpcCall::BotRoutineUpdate(p) => &mut p.bot,
+                    RpcCall::BotRoutinePause(p) => &mut p.bot,
+                    RpcCall::BotRoutineResume(p) => &mut p.bot,
+                    RpcCall::BotRoutineRun(p) => &mut p.bot,
+                    RpcCall::BotRoutineDelete(p) => &mut p.bot,
                     RpcCall::BotUpdate(p) => &mut p.bot,
                     RpcCall::BotSend(p) => &mut p.bot,
                     RpcCall::BotMemorySearch(p) => &mut p.bot,
@@ -237,6 +253,17 @@ impl GatewayState {
                     .await?,
             ),
             RpcCall::BotGet(_) => encode(bot.unwrap()),
+            RpcCall::BotRoutineList(_)
+            | RpcCall::BotRoutineGet(_)
+            | RpcCall::BotRoutineCreate(_)
+            | RpcCall::BotRoutineUpdate(_)
+            | RpcCall::BotRoutineRun(_)
+            | RpcCall::BotRoutinePause(_)
+            | RpcCall::BotRoutineResume(_)
+            | RpcCall::BotRoutineDelete(_) => {
+                self.dispatch_routine(bot.unwrap(), call, origin.unwrap_or(host))
+                    .await
+            }
             RpcCall::BotCreate(p) => {
                 let state = self.clone();
                 tokio::task::spawn_blocking(move || state.owner_create(p))
@@ -245,7 +272,7 @@ impl GatewayState {
             }
             RpcCall::BotUpdate(p) => self.owner_update(p),
             RpcCall::BotSend(p) => {
-                self.owner_send(bot.unwrap(), p, origin.unwrap_or(host))
+                self.owner_send(bot.unwrap(), p, origin.unwrap_or(host), None)
                     .await
             }
             RpcCall::BotMemorySearch(p) => {
@@ -321,11 +348,12 @@ impl GatewayState {
         }
     }
 
-    async fn owner_send(
+    pub(super) async fn owner_send(
         self: &Arc<Self>,
         bot: BotDetails,
         mut p: BotSendParams,
         origin: &NodeId,
+        turn_id: Option<TurnId>,
     ) -> RpcResult<Value> {
         if p.text.trim().is_empty() {
             return Err(invalid());
@@ -382,7 +410,7 @@ impl GatewayState {
                     permission_mode: None,
                 };
                 let turn = self
-                    .dispatch_prompt(prompt, BotMindAccessMode::ReadWrite)
+                    .dispatch_prompt(prompt, BotMindAccessMode::ReadWrite, turn_id)
                     .await?;
                 (id.clone(), serde_json::from_value(turn).map_err(internal)?)
             };

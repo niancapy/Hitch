@@ -529,9 +529,17 @@ export function packageHitchd({
     fs.copyFileSync(resolvedLicense, path.join(stageDir, "LICENSE"));
     fs.copyFileSync(resolvedGuard, path.join(stageDir, "hitchd-guard.ts"));
 
+    const cli = path.join(DEFAULT_ROOT, "packages/desktop/src-tauri/cli");
     if (ext === "zip") {
+      const wrapper = fs.readFileSync(path.join(cli, "hitch.cmd"), "utf8")
+        .replace("%~dp0..\\", "%~dp0").replace(/\r?\n/g, "\r\n");
+      fs.writeFileSync(path.join(stageDir, "hitch.cmd"), wrapper);
+      stagedFiles.push("hitch.cmd");
       createZipArchive(stageDir, stagedFiles, archivePath);
     } else {
+      fs.symlinkSync("hitchd", path.join(stageDir, "hitch"));
+      fs.copyFileSync(path.join(cli, "install-hitch"), path.join(stageDir, "install-hitch"));
+      stagedFiles.push("hitch", "install-hitch");
       createTarGzArchive(stageDir, stagedFiles, archivePath);
     }
   } finally {
@@ -643,6 +651,9 @@ export function buildTauriConfigOverlay({
       throw new Error(`Invalid sidecar path: ${String(sidecarPath)}`);
     }
     bundle.externalBin = [sidecarPath.trim()];
+    bundle.resources = normalizePlatform(platform) === "windows"
+      ? { "cli/hitch.cmd": "cli/hitch.cmd" }
+      : { "cli/install-hitch": "install-hitch" };
   }
 
   const overlay = { bundle };

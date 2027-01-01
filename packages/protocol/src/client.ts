@@ -1,5 +1,5 @@
 import type {
-  AgentCapabilitiesRefreshResult, RoomMessage, RoomRecord, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse, NeedsYouProposal,
+  BotRoutineChanged, GroupGetParams, AgentCapabilitiesRefreshResult, RoomMessage, RoomRecord, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse, NeedsYouProposal,
   NodeQuotaSummary, OrchestratorUpdatedNotification, PermissionRequest, ProjectTakeover, PtyAttachResult, PtyDetachParams,
   PtyExitedNotification, PtyRemovedNotification, ThreadDeletedNotification, PtySessionId, PtyWriteInputResult, QueueUpdatedNotification,
   SshBootstrapProgressEvent, ThreadEvent, ThreadSubscribeParams, TurnContinuationUpdatedNotification,
@@ -22,6 +22,8 @@ export interface ClientOptions {
   onSshBootstrapProgress?: (event: SshBootstrapProgressEvent) => void;
   onOrchestratorUpdated?: (orchestrator: OrchestratorUpdatedNotification) => void;
   onQuotaUpdated?: (quota: NodeQuotaSummary) => void;
+  onGroupGoalUpdated?: (change: GroupGetParams) => void;
+  onBotRoutineUpdated?: (change: BotRoutineChanged) => void;
   onGroupResync?: () => void;
   onGroupUpdated?: (group: RoomRecord) => void;
   onGroupMessageReceived?: (message: RoomMessage) => void;
@@ -231,6 +233,12 @@ export class HitchRpcClient implements RpcClient {
         case "event.quota_updated":
           this.options.onQuotaUpdated?.(frame.params);
           for (const notify of this.quotaListeners) notify(frame.params);
+          return;
+        case "event.group_goal_updated":
+          this.options.onGroupGoalUpdated?.(frame.params);
+          return;
+        case "event.bot_routine_updated":
+          this.options.onBotRoutineUpdated?.(frame.params);
           return;
         case "event.group_resync":
           this.options.onGroupResync?.();
@@ -715,6 +723,70 @@ export class HitchRpcClient implements RpcClient {
 
   groupList(params: Params<"group.list"> = {}) {
     return this.call("group.list", params);
+  }
+
+  groupGoalGet(params: Params<"group.goal_get">) {
+    return this.call("group.goal_get", params);
+  }
+
+  groupGoalSet(params: Params<"group.goal_set">) {
+    return this.call("group.goal_set", params);
+  }
+
+  groupGoalClear(params: Params<"group.goal_clear">) {
+    return this.call("group.goal_clear", params);
+  }
+
+  groupTaskList(params: Params<"group.task_list">) {
+    return this.call("group.task_list", params);
+  }
+
+  groupTaskAdd(params: Params<"group.task_add">) {
+    return this.call("group.task_add", params);
+  }
+
+  groupTaskAssign(params: Params<"group.task_assign">) {
+    return this.call("group.task_assign", params);
+  }
+
+  groupTaskUpdate(params: Params<"group.task_update">) {
+    return this.call("group.task_update", params);
+  }
+
+  groupTaskCancel(params: Params<"group.task_cancel">) {
+    return this.call("group.task_cancel", params);
+  }
+
+  botRoutineList(params: Params<"bot.routine_list">) {
+    return this.call("bot.routine_list", params);
+  }
+
+  botRoutineGet(params: Params<"bot.routine_get">) {
+    return this.call("bot.routine_get", params);
+  }
+
+  botRoutineCreate(params: Params<"bot.routine_create">) {
+    return this.call("bot.routine_create", params);
+  }
+
+  botRoutineUpdate(params: Params<"bot.routine_update">) {
+    return this.call("bot.routine_update", params);
+  }
+
+  botRoutinePause(params: Params<"bot.routine_pause">) {
+    return this.call("bot.routine_pause", params);
+  }
+
+  botRoutineResume(params: Params<"bot.routine_resume">) {
+    return this.call("bot.routine_resume", params);
+  }
+
+  botRoutineRun(params: Params<"bot.routine_run">) {
+    return this.call("bot.routine_run", params);
+  }
+
+  botRoutineDelete(params: Params<"bot.routine_delete">) {
+    return this.call("bot.routine_delete", params);
   }
 
   groupGet(params: Params<"group.get">) {
