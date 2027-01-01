@@ -78,24 +78,29 @@ fn change(r: &BotRoutine) -> RpcEvent {
 }
 
 impl GatewayState {
-    pub(in crate::gateway) fn is_routine_turn(&self, id: &TurnId) -> RpcResult<bool> {
+    pub(in crate::gateway) fn routine_name_for_turn(
+        &self,
+        id: &TurnId,
+    ) -> RpcResult<Option<String>> {
         self.hub
             .storage
             .transaction(|tx| {
-                Ok(tx
-                    .prepare("SELECT 1 FROM bot_routine_runs WHERE run_id=?")?
-                    .exists([&id.0])?)
+                Ok(tx.query_row(
+                    "SELECT r.name FROM bot_routine_runs x JOIN bot_routines r USING(routine_id)
+                     WHERE x.run_id=?",
+                    [&id.0], |row| row.get(0)).optional()?)
             })
             .map_err(internal)
     }
 
-    pub(in crate::gateway) fn check_routine_prompt(
+    pub(in crate::gateway) fn check_routine_input(
         &self,
         adapter: &AdapterKind,
+        name: &str,
         text: &str,
     ) -> RpcResult<()> {
-        if self.redactor.redact_str(text) != text {
-            return Err(error(409, "Routine prompt unavailable"));
+        if self.redactor.redact_str(text) != text || self.redactor.redact_str(name) != name {
+            return Err(error(409, "Routine input unavailable"));
         }
         self.check_quota(adapter)?;
         if self.quota_summary()?.budget.budget_reached {
@@ -319,13 +324,13 @@ impl GatewayState {
                     ])?)
                 })
                 .map_err(internal)?;
-            if !allowed || self.redactor.redact_str(&r.name) != r.name {
+            if !allowed {
                 return Err(error(409, "Routine or Bot is unavailable or on hold"));
             }
             self.registry
                 .ensure_enabled(&thread.adapter)
                 .map_err(|_| error(409, "Bot adapter unavailable"))?;
-            self.check_routine_prompt(&thread.adapter, &r.prompt)?;
+            self.check_routine_input(&thread.adapter, &r.name, &r.prompt)?;
             self.owner_send(
                 bot,
                 BotSendParams {

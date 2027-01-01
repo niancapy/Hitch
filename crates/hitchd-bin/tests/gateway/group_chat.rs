@@ -1425,23 +1425,28 @@ async fn p4_routine_dynamic_secret_blocks_execution_preserves_stop() {
 }
 
 #[tokio::test]
-async fn p4_routine_rechecks_prompt_after_loading_home_environment() {
-    let log = Recorder::default();
-    let a = node("alpha", &log).await;
-    let mut ws = a.connect().await;
-    let r=rpc(&mut ws,"bot.routine_create",json!({"bot":"alpha","name":"Check","prompt":"fixture-env-value","schedule_kind":"every","schedule_expr":"3600","request_id":request()})).await;
-    let home = a.hub.storage.list_threads().unwrap().pop().unwrap();
-    let root = std::path::PathBuf::from(home.workspace_path.unwrap());
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join(".env"), "API_KEY=fixture-env-value\n").unwrap();
-    let reply = call(
-        &mut ws,
-        "bot.routine_run",
-        json!({"bot":"alpha","routine_id":r["routine_id"],"request_id":request()}),
-    )
-    .await;
-    assert_eq!(reply["error"]["code"], 409, "{reply}");
-    assert!(log.0.lock().unwrap().is_empty());
+async fn p4_routine_rechecks_name_and_prompt_after_loading_home_environment() {
+    for (name, prompt) in [
+        ("Check", "fixture-env-value"),
+        ("fixture-env-value", "hello"),
+    ] {
+        let log = Recorder::default();
+        let a = node("alpha", &log).await;
+        let mut ws = a.connect().await;
+        let r=rpc(&mut ws,"bot.routine_create",json!({"bot":"alpha","name":name,"prompt":prompt,"schedule_kind":"every","schedule_expr":"3600","request_id":request()})).await;
+        let home = a.hub.storage.list_threads().unwrap().pop().unwrap();
+        let root = std::path::PathBuf::from(home.workspace_path.unwrap());
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".env"), "API_KEY=fixture-env-value\n").unwrap();
+        let reply = call(
+            &mut ws,
+            "bot.routine_run",
+            json!({"bot":"alpha","routine_id":r["routine_id"],"request_id":request()}),
+        )
+        .await;
+        assert_eq!(reply["error"]["code"], 409, "{reply}");
+        assert!(log.0.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]

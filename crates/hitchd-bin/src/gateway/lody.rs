@@ -896,7 +896,7 @@ impl GatewayState {
             drop(live);
             // Home recovery cannot re-authorize Room turns or replay a claimed routine.
             if super::groups::room_scope(&interrupted_turn_id).is_some()
-                || self.is_routine_turn(&interrupted_turn_id)?
+                || self.routine_name_for_turn(&interrupted_turn_id)?.is_some()
             {
                 continue;
             }

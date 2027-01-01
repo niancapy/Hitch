@@ -987,8 +987,8 @@ impl GatewayState {
                             .map_err(|err| state.diagnostic("Load workspace environment", err))?;
                     }
                     // Starting ACP can register additional secrets from the Home environment.
-                    if explicit_home_turn && state.is_routine_turn(&id)? {
-                        state.check_routine_prompt(&thread.adapter, &text)?;
+                    if explicit_home_turn && let Some(name) = state.routine_name_for_turn(&id)? {
+                        state.check_routine_input(&thread.adapter, &name, &text)?;
                     }
                     let prefix = match binding {
                         Some((adapter, model, effort)) => state.freeze_bot_mind_for_thread(
