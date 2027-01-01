@@ -458,7 +458,7 @@ async fn promote_watch_runs_watchdog_promotion_and_validates_flags() {
                 "--self-test",
                 "--watch",
                 "--observation-ms",
-                "600",
+                "5000",
                 "--health-url",
                 &health_url,
                 "--expected-version",
