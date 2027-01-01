@@ -1042,11 +1042,12 @@ async fn rooms_watch_replays_then_streams_until_timeout() {
     assert_eq!(watch.wait().await.unwrap().code(), Some(124));
 }
 
+#[path = "../../../hitchd-storage/migrations/mod.rs"]
+mod migrations;
+
 #[tokio::test]
 async fn rooms_v16_upgrade_keeps_history_and_cursor_on_reopen() {
     use hitchd_storage::{SecretRedactor, Storage};
-    #[path = "../../../hitchd-storage/migrations/mod.rs"]
-    mod migrations;
     let dir = tempfile::tempdir().unwrap();
     let db = rusqlite::Connection::open(dir.path().join("state.sqlite")).unwrap();
     for sql in &migrations::MIGRATIONS[..16] {
