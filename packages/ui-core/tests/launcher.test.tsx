@@ -125,3 +125,15 @@ it("filters disabled agents and recalls only successful manual choices in the se
   open("two");
   expect(pressed("聊天")).toBe("true");
 });
+
+it("keeps a custom ACP without a TUI command in chat even with terminal defaults", () => {
+  vi.stubGlobal("localStorage", { getItem: () => "terminal" });
+  const custom: NodeAgentSlotConfig = { ...agent, adapter: { slot: "custom_acp", slot_id: "demo" },
+    opens_as: "follow_default", tui_command: "  " };
+  const onLaunch = vi.fn().mockResolvedValue(true);
+  render(<WorkerLauncher snapshot={{ ...snapshot, agent_configs: [custom] }} prefs={prefs}
+    nodes={[]} directories={[]} busy={false} onNodeChange={vi.fn()} onLaunch={onLaunch} />);
+  expect((screen.getByText("终端") as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByText("启动 Worker"));
+  expect(onLaunch).toHaveBeenCalledWith(expect.objectContaining({ mode: "chat", slot: custom }));
+});

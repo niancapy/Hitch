@@ -23,6 +23,10 @@ type Props = {
   onLaunch: (launch: WorkerLaunch) => Promise<boolean>;
 };
 
+export function supportsTui(slot: NodeAgentSlotConfig) {
+  return slot.adapter.slot !== "custom_acp" || Boolean(slot.tui_command?.trim());
+}
+
 export function WorkerLauncher({ snapshot, nodes, directories, initialCwd, prefs, busy, onNodeChange, onLaunch }: Props) {
   const enabled = snapshot.agent_configs.filter(slot => slot.enabled);
   const [agent, setAgent] = useState("");
@@ -35,7 +39,10 @@ export function WorkerLauncher({ snapshot, nodes, directories, initialCwd, prefs
   const key = "hitch.surface." + JSON.stringify([snapshot.node_id, directory.project_id ?? cwd]);
   const saved = remember && localStorage.getItem(key);
   const previous = saved === "chat" || saved === "terminal" ? saved : undefined;
-  const mode = resolveWorkerSurfaceMode(choice ?? previous, slot?.opens_as ?? "follow_default", prefs.default_worker_surface);
+  const canLaunchTui = slot && supportsTui(slot);
+  const mode = canLaunchTui
+    ? resolveWorkerSurfaceMode(choice ?? previous, slot.opens_as, prefs.default_worker_surface)
+    : "chat";
 
   return <form className="stack launcher" onSubmit={async e => {
     e.preventDefault();
@@ -56,7 +63,7 @@ export function WorkerLauncher({ snapshot, nodes, directories, initialCwd, prefs
     {!slot && <span role="status">请在设备设置启用引擎</span>}
     <div className="surface-choice" role="group" aria-label="打开方式">
       <Button aria-pressed={mode === "chat"} onClick={() => setChoice("chat")}><IconChat size={14} />聊天</Button>
-      <Button aria-pressed={mode === "terminal"} onClick={() => setChoice("terminal")}><IconTerminal size={14} />终端</Button>
+      <Button disabled={!canLaunchTui} aria-pressed={mode === "terminal"} onClick={() => setChoice("terminal")}><IconTerminal size={14} />终端</Button>
     </div>
     {mode === "terminal" && <label>目录策略<select value={isolated ? "new" : "current"}
       onChange={e => setIsolated(e.target.value === "new")}>

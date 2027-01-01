@@ -1329,7 +1329,7 @@ export function Composer({
                 type="button"
                 className="composer-context-btn"
                 aria-label="打开终端模式"
-                title="打开交互终端"
+                title="切换到终端模式"
                 disabled={inputDisabled}
                 onClick={onOpenTerminal}
               >
@@ -1380,7 +1380,7 @@ export function Composer({
             <IconTerminal size={14.5} />
             <span className="composer-popover-item-copy">
               <span className="composer-popover-item-title">切换到终端模式</span>
-              <span className="composer-popover-item-desc">打开交互式 Shell 终端</span>
+              <span className="composer-popover-item-desc">返回最近的终端，或选择 Shell 与 TUI Agent</span>
             </span>
           </button>
         )}

@@ -39,6 +39,7 @@ export type ContextMenuItemEntry = {
 export type ContextMenuEntry =
   | ContextMenuItemEntry
   | { type: "separator"; id?: string }
+  | { type: "heading"; label: string }
   | {
       type: "swatches";
       id: string;
@@ -200,7 +201,7 @@ function ContextSubmenu({ items, anchorRect, focusOnOpen, focusNonce, onCloseAll
         if (entry.type === "separator") {
           return <div key={entry.id ?? `sep-${idx}`} role="separator" className="hitch-context-menu-separator" />;
         }
-        if (entry.type === "swatches") return null;
+        if (entry.type === "swatches" || entry.type === "heading") return null;
         const className = [
           "hitch-context-menu-item",
           entry.danger ? "is-danger" : "",
@@ -242,6 +243,7 @@ export type ContextMenuProps = {
   items: ContextMenuEntry[];
   ariaLabel?: string;
   portalContainer?: HTMLElement | null;
+  trigger?: HTMLElement;
   onClose: () => void;
 };
 
@@ -259,6 +261,7 @@ export function ContextMenu({
   items,
   ariaLabel = "上下文菜单",
   portalContainer,
+  trigger,
   onClose,
 }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
@@ -296,7 +299,7 @@ export function ContextMenu({
       );
     };
     const handlePointerDown = (e: MouseEvent | PointerEvent) => {
-      if (isInsideMenu(e.target)) return;
+      if (isInsideMenu(e.target) || (e.target instanceof Node && trigger?.contains(e.target))) return;
       onClose();
     };
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -344,7 +347,7 @@ export function ContextMenu({
       window.removeEventListener("contextmenu", handleOtherContextMenu, true);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [open, onClose]);
+  }, [open, onClose, trigger]);
 
   if (!open || items.length === 0) return null;
 
@@ -369,12 +372,14 @@ export function ContextMenu({
       e.preventDefault();
       const posIdx = indices.indexOf(activeIndex);
       const next = posIdx < 0 ? indices[0]! : indices[(posIdx + 1) % indices.length]!;
+      menuRef.current?.querySelector(`[data-menu-idx="${next}"]`)?.scrollIntoView?.({ block: "nearest" });
       setActiveIndex(next);
       setSubmenuState(null);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       const posIdx = indices.indexOf(activeIndex);
       const prev = posIdx < 0 ? indices[indices.length - 1]! : indices[(posIdx - 1 + indices.length) % indices.length]!;
+      menuRef.current?.querySelector(`[data-menu-idx="${prev}"]`)?.scrollIntoView?.({ block: "nearest" });
       setActiveIndex(prev);
       setSubmenuState(null);
     } else if (e.key === "ArrowRight") {
@@ -423,6 +428,9 @@ export function ContextMenu({
         {items.map((entry, idx) => {
           if (entry.type === "separator") {
             return <div key={entry.id ?? `sep-${idx}`} role="separator" className="hitch-context-menu-separator" />;
+          }
+          if (entry.type === "heading") {
+            return <div key={entry.label} className="hitch-context-menu-heading">{entry.label}</div>;
           }
           if (entry.type === "swatches") {
             return (

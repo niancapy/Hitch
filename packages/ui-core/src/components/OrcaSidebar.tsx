@@ -397,7 +397,7 @@ export function OrcaSidebar({
           <small className="truncate" data-offline={offline}>{device}{offline && " 离线"}</small>
           {renderActiveSummary(stats.runningAgentCount, stats.runningTerminalCount)}
         </button>
-        {onQuickCreate && !offline && <button type="button" className="orca-reveal"
+        {onQuickCreate && !offline && <button type="button" className="orca-reveal" aria-haspopup="menu"
           aria-label={"在 " + description + " 新建会话或终端"} disabled={busy}
           onClick={e => onQuickCreate(id, e)}><IconPlus size={14} /></button>}
       </div>
@@ -458,7 +458,7 @@ export function OrcaSidebar({
             </button>
           )}
         </div>
-        {onQuickCreate && <Button aria-label="快速新建" title="快速新建" disabled={busy}
+        {onQuickCreate && <Button aria-haspopup="menu" aria-label="快速新建" title="快速新建" disabled={busy}
           onClick={event => onQuickCreate(activeWorkspaceId, event)}><IconPlus size={16} /></Button>}
       </div>
       <div className="orca-projects-scroll">
