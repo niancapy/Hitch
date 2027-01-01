@@ -1662,12 +1662,87 @@ describe("sidebar session lifecycle", () => {
       expect(calls.some(c => ["thread.cancel", "workspace.handoff"].includes(c.method))).toBe(false);
     });
 
+    const sameIdList = ({ target_node_id }: { target_node_id: string }) => [{
+      ...shell, origin_node_id: target_node_id, project_id: "repo", title: target_node_id + " shell",
+      mount_id: target_node_id === "local" ? "here" : "there",
+    }];
+
+    it.each(["关闭", "关闭其他"])("targets only the remote same-ID shell for tab action %s", async action => {
+      const { calls } = await mountApp({ ...setup, replies: { ...setup.replies,
+        "pty.list": sameIdList, "pty.kill": { pty_id: "p", exit_code: 0 },
+      } });
+      await click("打开会话 remote shell");
+      if (action === "关闭其他") {
+        await click("新建标签页");
+        await choose("新建 Agent 对话");
+        menu("新对话");
+        await choose("关闭其他标签");
+      } else {
+        menu("remote shell");
+        await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: /^关闭(Ctrl|⌘)/ })); });
+      }
+      expect(calls.filter(c => c.method === "pty.kill").map(c => c.params)).toEqual([
+        { target_node_id: "remote", pty_id: "p" },
+      ]);
+      expect(menu("打开会话 local shell")).toContain("停止终端");
+    });
+
+    it("does not infer the owner of an ambiguous legacy home tab", async () => {
+      const { calls } = await mountApp({ ...setup, initialStorage: {
+        [WORKSPACE_TABS_STORAGE_KEY]: JSON.stringify({ [HOME_WORKSPACE_ID]: {
+          tabs: [{ kind: "terminal", id: "pty/p", ptyId: "p", title: "legacy" }], activeTabId: "pty/p",
+        } }),
+      }, replies: { ...setup.replies,
+        "pty.list": ({ target_node_id }: { target_node_id: string }) => [{ ...shell, origin_node_id: target_node_id }],
+      } });
+      expect(top()?.disabled ?? true).toBe(true);
+      await click("关闭 legacy");
+      expect(calls.some(c => c.method === "pty.kill" || c.method === "pty.attach")).toBe(false);
+    });
+
+    it("opens the exact linked shell even when another device lists its ID", async () => {
+      const { calls } = await mountApp({ ...setup, initialStorage: {
+        "hitch.handoff.v1.local": JSON.stringify([{ from: { kind: "chat", thread_id: "chat", origin_node_id: "local" },
+          to: { kind: "terminal", origin_node_id: "remote", pty_id: "p" } }]),
+      }, replies: { ...setup.replies, "pty.list": sameIdList } });
+      await click("打开会话 Codex · chat");
+      await click("已交接至 Lab · remote shell");
+      expect(button("remote shell").getAttribute("aria-pressed")).toBe("true");
+      await waitFor(() => expect(calls.filter(c => c.method === "pty.attach").map(c => c.params)).toEqual([
+        { target_node_id: "remote", pty_id: "p", last_byte_offset: 0 },
+      ]));
+    });
+
+    it("clears the second same-ID shell without detaching the active one", async () => {
+      const { calls } = await mountApp({ ...setup, replies: { ...setup.replies,
+        "pty.list": sameIdList, "pty.remove": { pty_id: "p", removed: true },
+      } });
+      await click("打开会话 local shell");
+      menu("打开会话 remote shell");
+      await choose("彻底清除");
+      await click("停止并清除");
+      expect(calls).toContainEqual({ method: "pty.remove", params: { target_node_id: "remote", pty_id: "p", force: true } });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.queryByLabelText("打开会话 remote shell")).toBeNull();
+      expect(button("local shell").getAttribute("aria-pressed")).toBe("true");
+      await click("交接");
+      expect(dialog().getByText("终端 · MacBook-Pro · local shell")).toBeTruthy();
+    });
+
+    it.each(["local", "remote"])("discards only the removed same-ID shell draft when editing %s", async node => {
+      const { push } = await mountApp({ ...setup, replies: { ...setup.replies, "pty.list": sameIdList } });
+      menu("打开会话 " + node + " shell");
+      await choose("交接…");
+      await change("交接简报", "confirmed");
+      await act(async () => push("event.pty_removed", { origin_node_id: "remote", pty_id: "p" }));
+      expect(screen.queryByLabelText("打开会话 remote shell")).toBeNull();
+      if (node === "local") expect(dialog().getByDisplayValue("confirmed")).toBeTruthy();
+      else expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
     it("binds sidebar exports to the selected node even when two mounts share a PTY ID", async () => {
       const { calls } = await mountApp({ ...setup, replies: { ...setup.replies,
-        "pty.list": ({ target_node_id }: { target_node_id: string }) => [{
-          ...shell, origin_node_id: target_node_id, project_id: "repo", title: target_node_id + " shell",
-          mount_id: target_node_id === "local" ? "here" : "there",
-        }],
+        "pty.list": sameIdList,
         "pty.export_excerpt": ({ target_node_id }: { target_node_id: string }) => ({
           origin_node_id: target_node_id, pty_id: "p", excerpt: target_node_id + " tail", truncated: false,
         }),
@@ -1684,10 +1759,7 @@ describe("sidebar session lifecycle", () => {
 
     it("retains the selected device when an available terminal becomes the active tab", async () => {
       const { calls } = await mountApp({ ...setup, replies: { ...setup.replies,
-        "pty.list": ({ target_node_id }: { target_node_id: string }) => [{
-          ...shell, origin_node_id: target_node_id, project_id: "repo", title: target_node_id + " shell",
-          mount_id: target_node_id === "local" ? "here" : "there",
-        }],
+        "pty.list": sameIdList,
         "pty.export_excerpt": { origin_node_id: "remote", pty_id: "p", excerpt: "valid", truncated: false },
       } });
       await click("打开会话 remote shell");
@@ -1707,10 +1779,7 @@ describe("sidebar session lifecycle", () => {
           activeTabId: "pty/p",
         } }),
       }, replies: { ...setup.replies,
-        "pty.list": ({ target_node_id }: { target_node_id: string }) => [{
-          ...shell, origin_node_id: target_node_id, project_id: "repo", title: target_node_id + " shell",
-          mount_id: target_node_id === "local" ? "here" : "there",
-        }],
+        "pty.list": sameIdList,
         "pty.export_excerpt": { origin_node_id: node, pty_id: "p", excerpt: "valid", truncated: false },
       } });
       await click("交接");
@@ -1721,6 +1790,23 @@ describe("sidebar session lifecycle", () => {
       await waitFor(() => expect(calls.filter(c => c.method === "pty.attach").map(c => c.params)).toEqual([
         { target_node_id: node, pty_id: "p", last_byte_offset: 0 },
       ]));
+    });
+
+    it("rechecks an online peer absent at cold start before restoring its banner", async () => {
+      const remoteChat = { ...chat, thread_id: "chat_local_remote_t", origin_node_id: "remote", mount_id: "there" };
+      const { replies, calls } = await mountApp({ ...setup, initialStorage: {
+        "hitch.handoff.v1.local": JSON.stringify([{ from: { kind: "chat", thread_id: remoteChat.thread_id, origin_node_id: "remote" },
+          to: { kind: "terminal", origin_node_id: "local", pty_id: "p" } }]),
+      } });
+      await click("打开会话 shell");
+      const back = "交接自 Lab · 重新核实";
+      await click(back);
+      expect(calls.some(c => c.method === "thread.subscribe")).toBe(false);
+      replies["thread.list"] = [remoteChat];
+      await click(back);
+      expect(button("Codex · chat_loc").getAttribute("aria-pressed")).toBe("true");
+      await click("已交接至 MacBook-Pro · shell");
+      expect(button("交接自 Lab · Codex · chat_loc")).toBeTruthy();
     });
 
     it("allows reverification after a remote thread is omitted by a temporary list timeout", async () => {

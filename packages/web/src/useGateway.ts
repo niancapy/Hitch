@@ -278,8 +278,8 @@ export function useGateway(
 
   function forgetPty(event: PtyRemovedNotification) {
     if (isPtyRemoved(event)) return false;
-    const current = terminalsRef.current.find(t => t.pty_id === event.pty_id);
-    if (current && current.origin_node_id !== event.origin_node_id) return false;
+    const current = terminalsRef.current.find(t => t.pty_id === event.pty_id && t.origin_node_id === event.origin_node_id);
+    if (!current && terminalsRef.current.some(t => t.pty_id === event.pty_id)) return false;
     recordPtyRemoval(event, true);
     const next = terminalsRef.current.filter(t => t !== current);
     terminalsRef.current = next;

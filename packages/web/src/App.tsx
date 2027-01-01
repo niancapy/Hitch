@@ -117,6 +117,13 @@ const shell: PtySessionKind = { kind: "plain_shell", shell_override: null };
 
 function terminalKey(session: Pick<PtySessionSummary, "pty_id">) { return "pty/" + session.pty_id; }
 
+function terminalForTab(rows: PtySessionSummary[], { id, nodeId }: { id: string; nodeId?: string }) {
+  if (nodeId) return rows.find(t => terminalKey(t) === id && t.origin_node_id === nodeId);
+  // Legacy tabs without an owner are ambiguous across devices.
+  const matches = rows.filter(t => terminalKey(t) === id);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 // Previewing a different mount must never commit a chat node or advance its navigation epoch.
 function useCreationNode(client: HitchRpcClient, target: string | undefined, snapshot?: NodeSettingsSnapshot, previewNeeded = true) {
   const [preview, setPreview] = useState<{ id: string; node?: NodeSettingsSnapshot; error?: string }>();
@@ -805,6 +812,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
     for (const p of terminals) {
       const owner = tabOwners.get(p.pty_id);
       if (owner && owner !== p.origin_node_id) continue;
+      if (ptyWorkspaceById.has(p.pty_id)) {
+        ptyNodeIdById.delete(p.pty_id);
+        continue;
+      }
       ptyWorkspaceById.set(p.pty_id, resolveWorkspaceForTerminal(p, activeMounts));
       ptyNodeIdById.set(p.pty_id, p.origin_node_id);
     }
@@ -876,8 +887,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           });
         }
       } else if (nextActiveTab?.kind === "terminal") {
-        const pty = terminals.find(t => t.pty_id === nextActiveTab.ptyId &&
-          (!nextActiveTab.nodeId || nextActiveTab.nodeId === t.origin_node_id));
+        const pty = terminalForTab(terminals, nextActiveTab);
         if (pty && idRef.current !== terminalKey(pty)) {
           bumpChatNavEpoch();
           activate(pty);
@@ -932,7 +942,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       return;
     }
     if (activeTab.kind === "terminal") {
-      const pty = terminals.find(t => t.pty_id === activeTab.ptyId && (!activeTab.nodeId || t.origin_node_id === activeTab.nodeId));
+      const pty = terminalForTab(terminals, activeTab);
       if (pty) {
         hydratedInitialTabRef.current = true;
         activate(pty);
@@ -1380,8 +1390,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }, [thread?.thread_id, chatNavEpoch]);
   const handoff = ownGet(handoffs, id);
   const quota = gateway.quotaByNode.get(settingsId);
-  const terminal = terminals.find(t => terminalKey(t) === id &&
-    (activeWsTab?.kind !== "terminal" || !activeWsTab.nodeId || t.origin_node_id === activeWsTab.nodeId));
+  const terminal = id.startsWith("pty/") ? terminalForTab(terminals, {
+    id, nodeId: activeWsTab?.kind === "terminal" ? activeWsTab.nodeId : undefined,
+  }) : undefined;
   const terminalIssue = terminal?.session_kind.kind === "agent_tui_worker" &&
     (!terminal.running ? "终端已退出" : state !== "connected" ? "连接已断开" : "");
   const workspace = terminal?.cwd ?? thread?.workspace_path;
@@ -2006,7 +2017,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   ) {
     const key = typeof session === "string" ? session : terminalKey(session);
     const pty = typeof session !== "string" ? session
-      : key.startsWith("pty/") ? terminalsRef.current.find(t => terminalKey(t) === key) : undefined;
+      : key.startsWith("pty/") ? terminalForTab(terminalsRef.current, { id: key }) : undefined;
     if (idRef.current) gateway.flushPendingThreadEvents(idRef.current);
     const previous = activeSubRef.current;
     if (previous && previous.token !== subHandle?.token) {
@@ -2555,6 +2566,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (local) setTransfer({ session, title, targetId: session.origin_node_id, controller: local.node_id });
   }
 
+  function conflictingTerminalTab(pty: PtySessionSummary) {
+    // The binary PTY stream is keyed by ID alone, so two owners cannot attach at once.
+    return Object.values(workspaceTabsByIdRef.current).some(ws =>
+      ws.tabs.some(t => t.id === terminalKey(pty) && t.nodeId !== pty.origin_node_id));
+  }
+
   async function openEndpoint(peer: Endpoint, epoch: number) {
     const { origin_node_id } = peer;
     const current = () => epoch === chatNavEpochRef.current && pageRef.current === page &&
@@ -2577,16 +2594,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
       throw new Error("暂时无法确认" + name + "，请检查设备连接和权限后重试。");
     }
     if ("thread_id" in next) {
-      if (transfer) {
+      if (transfer || !threadsRef.current.some(t => matches(t, peer))) {
         gateway.recordCreatedThread(next);
         threadsRef.current = gateway.getThreadsSnapshot();
       }
       if (!await selectThread(next, { forceColdSync: true })) return;
     } else {
-      if (terminalsRef.current.some(t => t.pty_id === next.pty_id && t.origin_node_id !== origin_node_id)) {
-        throw new Error("终端所属设备不匹配。");
-      }
-      if (transfer) {
+      if (conflictingTerminalTab(next)) throw new Error("已有同 ID 的其他设备终端，请先关闭其标签。");
+      if (transfer || !terminalsRef.current.some(t => matches(t, peer))) {
         gateway.setTerminals(rows => {
           terminalsRef.current = [next, ...rows.filter(t => !matches(t, peer))];
           return terminalsRef.current;
@@ -2784,8 +2799,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (nextTab.kind === "terminal") {
       setActiveWorkspaceId(safeWsId);
       updateWorkspaceTabs(cur => activateWorkspaceTab(cur, safeWsId, nextTab.id));
-      const pty = terminalsRef.current.find(t => t.pty_id === nextTab.ptyId &&
-        (!nextTab.nodeId || nextTab.nodeId === t.origin_node_id));
+      const pty = terminalForTab(terminalsRef.current, nextTab);
       if (pty) {
         bumpChatNavEpoch();
         activate(pty);
@@ -2896,8 +2910,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (!targetTab) return;
 
     if (!viewOnly && targetTab.kind === "terminal") {
-      const pty = terminalsRef.current.find(t => t.pty_id === targetTab.ptyId &&
-        (!targetTab.nodeId || targetTab.nodeId === t.origin_node_id));
+      const pty = terminalForTab(terminalsRef.current, targetTab);
       if (pty) {
         closeTerminal(pty);
         return;
@@ -2959,6 +2972,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const wsId = activeWorkspaceIdRef.current;
     const current = workspaceTabsByIdRef.current;
     const next = removeSessionFromAllWorkspaces(current, session, gateway.getLocalNodeId() ?? local?.node_id);
+    if ("pty_id" in session && next === current && terminalsRef.current.some(t =>
+      t.pty_id === session.pty_id && t.origin_node_id !== session.origin_node_id)) return;
     const wasActive = idRef.current === key || (next !== current && current[wsId]?.activeTabId === key);
     if (next !== current) {
       workspaceTabsByIdRef.current = next;
@@ -2985,14 +3000,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if ("pty_id" in session) {
       if (!gateway.forgetPty(session)) return;
       const id = session.pty_id;
-      terminalsRef.current = terminalsRef.current.filter(t => t.pty_id !== id);
-      setRenamingTerminal(current => current?.ptyId === id ? null : current);
-      updateSidebarPrefs(cur => ({
-        ...cur,
-        pinnedTerminalIds: cur.pinnedTerminalIds?.filter(key => key !== id),
-        terminalCustomTitles: cur.terminalCustomTitles && ownDelete(cur.terminalCustomTitles, id),
-        terminalColors: cur.terminalColors && ownDelete(cur.terminalColors, id),
-      }));
+      terminalsRef.current = terminalsRef.current.filter(t => t.pty_id !== id || t.origin_node_id !== session.origin_node_id);
+      if (!terminalsRef.current.some(t => t.pty_id === id)) {
+        setRenamingTerminal(current => current?.ptyId === id ? null : current);
+        updateSidebarPrefs(cur => ({
+          ...cur,
+          pinnedTerminalIds: cur.pinnedTerminalIds?.filter(key => key !== id),
+          terminalCustomTitles: cur.terminalCustomTitles && ownDelete(cur.terminalCustomTitles, id),
+          terminalColors: cur.terminalColors && ownDelete(cur.terminalColors, id),
+        }));
+      }
       const savedKey = "hitch.terminal." + local?.node_id;
       if (local && sessionStorage.getItem(savedKey) === JSON.stringify([session.origin_node_id, id])) {
         sessionStorage.removeItem(savedKey);
@@ -3035,7 +3052,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       (!("pty_id" in session) || cur.session.origin_node_id === session.origin_node_id) ? undefined : cur);
     setReviews(rows => ownDelete(rows, key));
     setSent(current => current === key ? "" : current);
-    setRemoval(cur => cur && sessionKey(cur.session) === key ? null : cur);
+    setRemoval(cur => cur && sessionKey(cur.session) === key && cur.session.origin_node_id === session.origin_node_id ? null : cur);
     setContextMenu(null);
     closeSessionViews(session);
   }
@@ -3114,6 +3131,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         ? undefined
         : activeMountsRef.current.find(m => m.mount_id === wsId)?.node_id;
 
+    const closingPtys = new Map<string, PtySessionSummary>();
     const runningPtys: PtySessionSummary[] = [];
     const runningTabIds = new Set<string>();
     const unconfirmedTabIds = new Set<string>();
@@ -3121,8 +3139,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
     for (const tab of otherTabs) {
       if (tab.kind !== "terminal") continue;
-      const pty = terminalsRef.current.find(t => t.pty_id === tab.ptyId);
+      const pty = terminalForTab(terminalsRef.current, tab);
       if (pty) {
+        closingPtys.set(tab.id, pty);
         if (pty.running) {
           runningPtys.push(pty);
           runningTabIds.add(tab.id);
@@ -3211,14 +3230,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
         bumpChatNavEpoch();
       }
 
-      const removedPtyIds = new Set<string>(killedRunningPtys.map(p => p.pty_id));
-      for (const removedTab of actuallyRemovedTabs) {
-        if (removedTab.kind === "terminal") {
-          removedPtyIds.add(removedTab.ptyId);
-        }
+      const removedPtys = new Map(killedRunningPtys.map(p => [p.pty_id, p.origin_node_id]));
+      for (const tab of actuallyRemovedTabs) {
+        const pty = closingPtys.get(tab.id);
+        if (pty) removedPtys.set(pty.pty_id, pty.origin_node_id);
       }
-      if (removedPtyIds.size > 0) {
-        gateway.setTerminals(rows => rows.filter(t => !removedPtyIds.has(t.pty_id)));
+      if (removedPtys.size > 0) {
+        gateway.setTerminals(rows => rows.filter(t => removedPtys.get(t.pty_id) !== t.origin_node_id));
       }
 
       const remainingTabIds = new Set(nextWsState.tabs.map(t => t.id));
@@ -4692,9 +4710,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (nodeId && tabId.startsWith("pty/")) {
       const pty = terminalsRef.current.find(t => terminalKey(t) === tabId && t.origin_node_id === nodeId);
       if (!pty) return;
-      const conflict = Object.values(workspaceTabsByIdRef.current).some(ws =>
-        ws.tabs.some(t => t.id === tabId && t.nodeId && t.nodeId !== nodeId));
-      if (conflict) return setError("已有同 ID 的其他设备终端，请先关闭其标签。");
+      if (conflictingTerminalTab(pty)) return setError("已有同 ID 的其他设备终端，请先关闭其标签。");
       bumpChatNavEpoch();
       activate(pty);
     } else select(tabId);
@@ -5062,7 +5078,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   }
 
   function handleWorkspaceTabContextMenu(tabItem: WorkspaceTabItem, event: MouseEvent) {
-    const pty = terminals.find(t => terminalKey(t) === tabItem.id);
+    const pty = tabItem.kind === "terminal" && terminalForTab(terminals, tabItem);
     if (pty) {
       handleTerminalContextMenu(pty, event);
       return;
@@ -5471,13 +5487,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   const workspaceEntries = useMemo(() => {
     const chatById = new Map(sidebarThreadItems.map(item => [item.thread.thread_id, item]));
-    const ptyById = new Map(terminals.map(t => [t.pty_id, t]));
     const defaultAdapter = snapshot?.agent_configs.find(s => s.enabled)?.adapter;
     function projectTab(tab: WorkspaceTab): { tab: WorkspaceTab; item: WorkspaceTabItem; pty?: PtySessionSummary; chat?: ThreadSummary } {
       if (tab.kind === "terminal") {
-        const candidate = ptyById.get(tab.ptyId);
-        const pty = !tab.nodeId || candidate?.origin_node_id === tab.nodeId ? candidate
-          : terminals.find(t => t.pty_id === tab.ptyId && t.origin_node_id === tab.nodeId);
+        const pty = terminalForTab(terminals, tab);
         return { tab, pty, item: {
           id: tab.id, kind: "terminal", nodeId: tab.nodeId ?? pty?.origin_node_id,
           label: sidebarPrefs.terminalCustomTitles?.[tab.ptyId]?.trim() || tab.title?.trim() || pty?.title || tab.ptyId,
@@ -5519,12 +5532,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
       const peer = incoming ? from : to;
       const node = peer.origin_node_id;
       const row = peer.kind === "chat" ? threads.find(t => matches(t, peer)) : terminals.find(t => matches(t, peer));
+      const deleted = peer.kind === "chat" ? gateway.isThreadDeleted(peer.thread_id, node) : gateway.isPtyRemoved(peer);
       const reason = state !== "connected" || !onlineNodeIdsRef.current.has(node) ? "设备离线"
-        : !row || deniedPeer === peer ? "已删除或无权访问" : undefined;
+        : deleted || deniedPeer === peer ? "已删除或无权访问" : undefined;
       const ws = row && ("thread_id" in row ? resolveWorkspaceForThread(row, activeMounts) : resolveWorkspaceForTerminal(row, activeMounts));
       const tab = ws && sessions.get(ws)?.find(item => item.id === sessionKey(peer) && item.nodeId === node);
       const label = tab ? tab.label : row && "thread_id" in row ? title(row)
-        : row ? sidebarPrefs.terminalCustomTitles?.[row.pty_id]?.trim() || row.title : sessionKey(peer);
+        : row ? sidebarPrefs.terminalCustomTitles?.[row.pty_id]?.trim() || row.title : reason ? sessionKey(peer) : "重新核实";
       return <div className="handoff-banner" key={JSON.stringify([to.origin_node_id, sessionKey(to)])}>
         <HandoffSummary direction={incoming ? "from" : "to"} peer={peer} device={deviceName(node)}
           title={label} reason={reason} onOpen={() => followHandoff(peer)} />
