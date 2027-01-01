@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BotDetails } from "@hitch/protocol";
 import { Button, Composer, Timeline, type OptimisticTimelineMessage } from "@hitch/ui-core";
+import { requestId } from "./uuid";
 import type { Gateway } from "./Bots";
 
 type Mode = "send" | "consult";
@@ -13,14 +14,6 @@ export type BotConversation = {
   pendingId?: string;
   error?: string;
 };
-
-function requestId() {
-  // LAN HTTP may lack randomUUID. The host accepts UUID strings only.
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  bytes[6] = (bytes[6]! & 15) | 64;
-  bytes[8] = (bytes[8]! & 63) | 128;
-  return Array.from(bytes, (b, i) => ([4, 6, 8, 10].includes(i) ? "-" : "") + b.toString(16).padStart(2, "0")).join("");
-}
 
 export function BotChat({ bot, gateway, hostLabel, online, onToggle, onMind, conversation, update }: {
   conversation?: BotConversation; update: (patch: BotConversation, settledId?: string) => void;

@@ -3823,3 +3823,344 @@ it("Bots shows the proposed reasoning effort even without a model override", asy
   await click("审批");
   expect(screen.getByText(/推理档位/).textContent).toBe("推理档位 · high");
 });
+
+const localBot = { ...bot, bot_id: "bot-2", name: "Author", slug: "author", host_node_id: "local" };
+const scribe = { group_id: "r", member_id: "bot-1", member_kind: "bot", slug: "scribe", bot_host_node_id: "remote",
+  muted: false, deleted: false, joined_at_ms: 1, last_hlc_key: "001" };
+const author = { ...scribe, member_id: "bot-2", slug: "author", bot_host_node_id: "local" };
+const room = { group_id: "r", name: "校对组", description: "一起校对", created_at_ms: 1, last_hlc_key: "001",
+  deleted: false, members: [scribe], reply_mode: "mentions", default_bot_id: null, max_root_turns: 12, paused: false, hold_id: "" };
+const otherRoom = { ...room, group_id: "s", name: "讨论组", members: [] };
+function roomMessage(seq: number, body_md: string, group_id = "r") {
+  return { group_id, message_id: "msg-" + seq, seq, body_md, sender_kind: "bot", sender_id: "bot-1",
+    sender_name: "Scribe", origin_node_id: "remote", created_at_ms: seq, message_kind: "message",
+    root_id: null, root_node_id: null, reply_to_id: null, chain_depth: 0, mentions: [] };
+}
+function mountRooms(replies: Record<string, unknown> = {}) {
+  return mountBots({ "bot.list": [bot, localBot], "group.list": [room], "group.get": room,
+    "group.list_messages": [], ...replies });
+}
+async function roomMenu(item: string, name = room.name) {
+  fireEvent.contextMenu(screen.getByRole("button", { name: "打开群聊 " + name }));
+  await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: item })));
+}
+
+it.each([false, undefined])("Rooms ignores pushes and timers when bots_enabled is %s", async enabled => {
+  vi.useFakeTimers();
+  const { push, calls } = await mount(false, undefined, [], { "group.list": [room] }, enabled);
+  push("event.group_updated", room);
+  push("event.group_message_received", roomMessage(1, "不能投递"));
+  push("event.group_resync", {});
+  fireEvent.focus(window);
+  await act(async () => vi.advanceTimersByTimeAsync(60_000));
+  expect(screen.queryByRole("region", { name: "群组" })).toBeNull();
+  expect(screen.queryByText("新建群组")).toBeNull();
+  expect(screen.queryByText("不能投递")).toBeNull();
+  expect(calls.filter(c => c.method.startsWith("group."))).toEqual([]);
+});
+
+it.each([false, true])("Rooms restores the exact context menu trigger on Escape (compact=%s)", async compact => {
+  await mount(compact, undefined, [], { "group.list": [room] }, true);
+  if (compact) await click("切换侧栏");
+  const link = screen.getByRole("button", { name: "打开群聊 校对组" });
+  const more = screen.getByRole("button", { name: "校对组 菜单" });
+  fireEvent.contextMenu(within(link).getByText("校对组"));
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  expect(document.activeElement).toBe(link);
+  fireEvent.keyDown(more, { key: "F10", shiftKey: true });
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  expect(document.activeElement).toBe(more);
+});
+
+it("Rooms creates a multi-host group, edits settings, stops, resumes and confirms soft deletion outside the session tree", async () => {
+  const created = { ...room, members: [scribe, author], reply_mode: "default_bot", default_bot_id: "bot-1", max_root_turns: 4 };
+  const renamed = { ...created, name: "复核组", last_hlc_key: "002", reply_mode: "all", default_bot_id: null };
+  const { calls, replies } = await mountRooms({ "group.list": [], "group.create": created, "group.get": created,
+    "group.update": renamed, "group.delete": { ...renamed, deleted: true } });
+  await click("新建群组");
+  const dialog = within(screen.getByRole("dialog"));
+  typeIn("群名", "校对组");
+  typeIn("简介", "一起校对");
+  typeIn("单根最大轮次", "4");
+  fireEvent.click(dialog.getByRole("checkbox", { name: /Scribe.*DevBox.*在线/ }));
+  fireEvent.click(dialog.getByRole("checkbox", { name: /Author.*本机.*在线/ }));
+  typeIn("回复模式", "default_bot");
+  typeIn("默认 Bot", "bot-1");
+  await click("创建群组");
+  expect(calls).toContainEqual({ method: "group.create", params: { name: "校对组", description: "一起校对",
+    members: ["bot-1", "bot-2"], reply_mode: "default_bot", default_bot_id: "bot-1", max_root_turns: 4 } });
+  const chat = within(screen.getByRole("region", { name: "群聊" }));
+  expect(chat.getByRole("heading").textContent).toBe("校对组");
+  expect(chat.getByText(/2 位成员.*2 在线/)).toBeTruthy();
+  await click("编辑设置");
+  typeIn("群名", "复核组");
+  typeIn("回复模式", "all");
+  await click("保存设置");
+  expect(calls).toContainEqual({ method: "group.update", params: expect.objectContaining({ group_id: "r",
+    name: "复核组", reply_mode: "all", default_bot_id: "", expected_last_hlc_key: "001" }) });
+  replies["group.update"] = { ...renamed, paused: true, last_hlc_key: "003" };
+  await click("暂停");
+  expect(calls.at(-1)).toEqual({ method: "group.update", params: { group_id: "r", paused: true, expected_last_hlc_key: "002" } });
+  expect(within(screen.getByRole("region", { name: "群组" })).getByText("已暂停")).toBeTruthy();
+  replies["group.update"] = { ...renamed, last_hlc_key: "004" };
+  await roomMenu("恢复", "复核组");
+  expect(calls.at(-1)).toEqual({ method: "group.update", params: { group_id: "r", paused: false, expected_last_hlc_key: "003" } });
+  await roomMenu("删除群组", "复核组");
+  expect(screen.getByRole("dialog").textContent).toMatch(/软删除.*保留/);
+  expect(calls.some(c => c.method === "group.delete")).toBe(false);
+  await click("确认删除");
+  expect(calls).toContainEqual({ method: "group.delete", params: { group_id: "r", expected_last_hlc_key: "004" } });
+  expect(screen.queryByRole("region", { name: "群聊" })).toBeNull();
+  expect(screen.queryByText("复核组")).toBeNull();
+  expect(calls.filter(c => ["thread.create", "thread.subscribe"].includes(c.method))).toEqual([]);
+});
+
+it("Rooms manages membership and mute independently by Bot ID on the bound host", async () => {
+  const both = { ...room, members: [scribe, author] };
+  const { calls, replies } = await mountRooms({ "group.add_member": both, "group.remove_member": room,
+    "group.set_member_muted": { ...room, members: [{ ...scribe, muted: true }, author] } });
+  await roomMenu("成员管理");
+  expect(screen.getByRole("dialog").textContent).toMatch(/Scribe.*DevBox.*在线/);
+  await click("添加 Author");
+  expect(calls).toContainEqual({ method: "group.add_member", params: { group_id: "r", bot_id: "bot-2", bot_host_node_id: "local" } });
+  await click("静音 Scribe");
+  expect(calls).toContainEqual({ method: "group.set_member_muted", params: { group_id: "r", bot_id: "bot-1", muted: true } });
+  replies["group.set_member_muted"] = both;
+  await click("取消静音 Scribe");
+  expect(calls).toContainEqual({ method: "group.set_member_muted", params: { group_id: "r", bot_id: "bot-1", muted: false } });
+  await click("移除 Author");
+  expect(calls).toContainEqual({ method: "group.remove_member", params: { group_id: "r", bot_id: "bot-2" } });
+  expect(screen.getByRole("button", { name: "添加 Author" })).toBeTruthy();
+});
+
+it("Rooms completes @slug and @all, preserves failed drafts and retries status with the same request and message IDs", async () => {
+  const { calls, replies, push } = await mountRooms({ "group.post_message": new Error("Ambiguous bot. Candidates: bot-1") });
+  await click("打开群聊 校对组");
+  const input = screen.getByLabelText<HTMLTextAreaElement>("群消息");
+  const key = (key: string) => fireEvent.keyDown(input, { key });
+  typeIn("群消息", "你好 @");
+  key("Escape");
+  expect(screen.queryByRole("listbox")).toBeNull();
+  typeIn("群消息", "你好 @sc");
+  key("Tab");
+  expect(input.value).toBe("你好 @scribe ");
+  typeIn("群消息", input.value + "@");
+  key("ArrowDown");
+  expect(within(screen.getByRole("listbox")).getByRole("option", { selected: true }).textContent).toContain("@scribe");
+  key("ArrowUp");
+  key("Enter");
+  expect(input.value).toBe("你好 @scribe @all ");
+  typeIn("消息类型", "status");
+  await click("发送");
+  const params = { group_id: "r", body_md: "你好 @scribe @all", message_kind: "status",
+    request_id: expect.stringMatching(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/),
+    message_id: expect.stringMatching(/^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/) };
+  const posts = () => calls.filter(c => c.method === "group.post_message").map(c => c.params);
+  expect(posts()).toEqual([params]);
+  expect(screen.getByRole("alert").textContent).toContain("Ambiguous bot");
+  expect(input.value).toBe("你好 @scribe @all ");
+  const result = { ...roomMessage(1, "你好 @scribe @all"), sender_kind: "human", message_kind: "status",
+    message_id: (posts()[0] as { message_id: string }).message_id };
+  replies["group.post_message"] = result;
+  await click("发送");
+  expect(posts()[1]).toEqual(posts()[0]);
+  push("event.group_message_received", result);
+  expect(input.value).toBe("");
+  expect(screen.getAllByText("你好 @scribe @all")).toHaveLength(1);
+  expect(screen.getByRole("log").textContent).toContain("仅同步状态");
+  typeIn("群消息", "@sc");
+  fireEvent.click(screen.getByRole("option", { name: /@scribe/ }));
+  expect(input.value).toBe("@scribe ");
+  typeIn("消息类型", "handoff");
+  replies["group.post_message"] = new Error("Unknown or non-member bot");
+  await click("发送");
+  expect(posts()[2]).toMatchObject({ message_kind: "handoff", body_md: "@scribe" });
+  expect(posts()[2]).not.toMatchObject({ request_id: (posts()[0] as { request_id: string }).request_id });
+  expect(screen.getByRole("alert").textContent).toContain("Unknown or non-member");
+  expect(input.value).toBe("@scribe ");
+});
+
+it("Rooms reconciles Lagged and reconnect with paged history, live events and deletion", async () => {
+  const first = roomMessage(1, "最早一条");
+  const history = [first, ...Array.from({ length: 50 }, (_, i) => roomMessage(i + 2, "回复 " + (i + 2)))];
+  const { calls, push, socket, replies } = await mountRooms({
+    "group.list_messages": ({ since, limit }: { since: number; limit: number }) => history.filter(m => m.seq > since).slice(0, limit),
+  });
+  await roomMenu("打开群聊");
+  const log = within(screen.getByRole("log"));
+  expect(log.queryByText("最早一条")).toBeNull();
+  expect(log.getByText("回复 51")).toBeTruthy();
+  await click("加载更早消息");
+  expect(log.getByText("最早一条")).toBeTruthy();
+  const live = roomMessage(53, "来自远端");
+  push("event.group_message_received", live);
+  push("event.group_message_received", live);
+  expect(log.getAllByText("来自远端")).toHaveLength(1);
+  expect(screen.getByRole("log").textContent).toMatch(/Scribe.*@scribe.*DevBox/);
+  history.push(roomMessage(52, "丢帧补齐"), live);
+  const paused = { ...room, paused: true, last_hlc_key: "002" };
+  replies["group.list"] = [paused, otherRoom];
+  replies["group.get"] = paused;
+  await act(async () => push("event.group_resync", {}));
+  expect(log.getAllByText("来自远端")).toHaveLength(1);
+  expect(log.getByText("丢帧补齐").compareDocumentPosition(log.getByText("来自远端")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(screen.getByRole("button", { name: "恢复" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "打开群聊 讨论组" })).toBeTruthy();
+  history.push({ ...roomMessage(54, "Room turn limit reached"), sender_kind: "system", message_kind: "status" });
+  vi.useFakeTimers();
+  act(() => socket.onclose!());
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
+  vi.useRealTimers();
+  expect(log.getAllByText("Room turn limit reached")).toHaveLength(1);
+  expect(log.getAllByText("来自远端")).toHaveLength(1);
+  expect(calls.filter(c => c.method === "group.get").map(c => c.params)).toEqual([{ group_id: "r" }, { group_id: "r" }, { group_id: "r" }]);
+  push("event.group_updated", { ...paused, deleted: true, last_hlc_key: "003" });
+  push("event.group_updated", paused);
+  expect(screen.queryByRole("region", { name: "群聊" })).toBeNull();
+  expect(screen.queryByText("校对组")).toBeNull();
+});
+
+it("Rooms isolates drafts, late reads, hidden-room events and stale lists across switches", async () => {
+  let finish!: (value: object) => void;
+  let finishList!: (value: object) => void;
+  const { replies, push } = await mountRooms({ "group.list": [room, otherRoom],
+    "group.get": ({ group_id }: { group_id: string }) => group_id === "r" ? room : otherRoom,
+    "group.list_messages": new Promise(resolve => { finish = resolve; }) });
+  await click("打开群聊 校对组");
+  typeIn("群消息", "第一份草稿");
+  replies["group.list_messages"] = [roomMessage(1, "第二个群", "s")];
+  await click("打开群聊 讨论组");
+  push("event.group_message_received", roomMessage(3, "隐藏群消息"));
+  await act(async () => finish([roomMessage(1, "迟到历史")]));
+  expect(screen.getByRole("log").textContent).toContain("第二个群");
+  expect(screen.getByRole("log").textContent).not.toMatch(/隐藏群消息|迟到历史/);
+  expect(screen.getByLabelText<HTMLTextAreaElement>("群消息").value).toBe("");
+  replies["group.list_messages"] = [];
+  await click("打开群聊 校对组");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("群消息").value).toBe("第一份草稿");
+  replies["group.list"] = new Promise(resolve => { finishList = resolve; });
+  push("event.group_resync", {});
+  push("event.group_updated", { ...room, deleted: true });
+  await act(async () => finishList([room, otherRoom]));
+  expect(screen.queryByText("校对组")).toBeNull();
+  expect(screen.getByRole("button", { name: "打开群聊 讨论组" })).toBeTruthy();
+});
+
+it("Rooms edits multi-host membership in order without depending on a push for each receipt", async () => {
+  const both = { ...room, members: [scribe, author] };
+  const switched = { ...both, last_hlc_key: "002", reply_mode: "default_bot", default_bot_id: "bot-2" };
+  const { calls } = await mountRooms({ "group.add_member": both, "group.update": switched,
+    "group.remove_member": { ...switched, members: [author] } });
+  await roomMenu("编辑群设置");
+  const form = within(screen.getByRole("dialog"));
+  fireEvent.click(form.getByRole("checkbox", { name: /Scribe/ }));
+  fireEvent.click(form.getByRole("checkbox", { name: /Author/ }));
+  typeIn("回复模式", "default_bot");
+  typeIn("默认 Bot", "bot-2");
+  await click("保存设置");
+  expect(calls.filter(c => c.method.startsWith("group.") && c.method !== "group.list")).toEqual([
+    { method: "group.add_member", params: { group_id: "r", bot_id: "bot-2", bot_host_node_id: "local" } },
+    { method: "group.update", params: expect.objectContaining({ group_id: "r", expected_last_hlc_key: "001",
+      reply_mode: "default_bot", default_bot_id: "bot-2" }) },
+    { method: "group.remove_member", params: { group_id: "r", bot_id: "bot-1" } },
+  ]);
+  await roomMenu("成员管理");
+  expect(screen.getByRole("button", { name: "添加 Scribe" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "移除 Author" })).toBeTruthy();
+});
+
+it("Rooms retains settings and reconciles partial writes before retrying", async () => {
+  const both = { ...room, members: [scribe, author] };
+  const { calls, replies } = await mountRooms({ "group.add_member": both, "group.update": new Error("Busy") });
+  await roomMenu("编辑群设置");
+  typeIn("群名", "临时改名");
+  fireEvent.click(screen.getByRole("checkbox", { name: /Author/ }));
+  replies["group.list"] = [both];
+  await click("保存设置");
+  expect(screen.getByRole("alert").textContent).toContain("Busy");
+  expect(screen.getByLabelText<HTMLInputElement>("群名").value).toBe("临时改名");
+  expect(screen.getByRole<HTMLInputElement>("checkbox", { name: /Author/ }).checked).toBe(true);
+  replies["group.update"] = { ...both, name: "临时改名", last_hlc_key: "002" };
+  await click("保存设置");
+  expect(calls.filter(c => c.method === "group.add_member").map(c => c.params)).toEqual([
+    { group_id: "r", bot_id: "bot-2", bot_host_node_id: "local" },
+  ]);
+  expect(screen.getByRole("button", { name: "打开群聊 临时改名" }).textContent).toContain("2 位成员");
+});
+
+it("Rooms preserves the committed pause after a stop-confirmation failure and ignores a stale get", async () => {
+  let finish!: (result: object) => void;
+  const { replies, push } = await mountRooms({ "group.update": new Error("Missing stop confirmation"),
+    "group.get": new Promise(resolve => { finish = resolve; }) });
+  await click("打开群聊 校对组");
+  push("event.group_updated", { ...room, members: [{ ...scribe, muted: true }] });
+  await act(async () => finish(room));
+  await click("成员");
+  expect(screen.getByRole("button", { name: "取消静音 Scribe" })).toBeTruthy();
+  await act(async () => fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "关闭" })));
+  const paused = { ...room, paused: true, last_hlc_key: "002" };
+  replies["group.list"] = [paused];
+  replies["group.get"] = paused;
+  await click("暂停");
+  expect(screen.getByRole("alert").textContent).toContain("Missing stop confirmation");
+  expect(screen.getByRole("button", { name: "恢复" })).toBeTruthy();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("群消息").disabled).toBe(false);
+});
+
+it("Rooms clears the active chat and listeners when a new health snapshot drops the gate", async () => {
+  const { push, calls, socket } = await mountRooms();
+  await click("打开群聊 校对组");
+  const before = calls.filter(c => c.method.startsWith("group."));
+  vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ node_id: "local", display_name: "Local" })));
+  vi.useFakeTimers();
+  act(() => socket.onclose!());
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
+  vi.useRealTimers();
+  push("event.group_updated", room);
+  push("event.group_resync", {});
+  expect(screen.queryByRole("region", { name: "群聊" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "群组" })).toBeNull();
+  expect(calls.filter(c => c.method.startsWith("group."))).toEqual(before);
+});
+
+it("Rooms seeks the latest window of a large, non-contiguous history before loading older pages", async () => {
+  const history = Array.from({ length: 5000 }, (_, i) => roomMessage(2 * i + 3, "历史 " + i));
+  let fetched = 0;
+  await mountRooms({ "group.list_messages": ({ since, limit }: { since: number; limit: number }) => {
+    const rows = history.filter(m => m.seq > since).slice(0, limit);
+    fetched += rows.length;
+    return rows;
+  } });
+  await click("打开群聊 校对组");
+  const log = within(screen.getByRole("log"));
+  expect(log.getAllByRole("article")).toHaveLength(50);
+  expect(log.getByText("历史 4999")).toBeTruthy();
+  expect(log.queryByText("历史 4949")).toBeNull();
+  expect(fetched).toBeLessThan(1500);
+  await click("加载更早消息");
+  expect(log.getAllByRole("article")).toHaveLength(100);
+  expect(log.getByText("历史 4900")).toBeTruthy();
+  expect(log.getAllByText("历史 4950")).toHaveLength(1);
+});
+
+it("Rooms keeps an in-flight failure with its original group and leaves the next draft alone", async () => {
+  let rejectPost!: (value: Error) => void;
+  const { calls } = await mountRooms({ "group.list": [room, otherRoom],
+    "group.get": ({ group_id }: { group_id: string }) => group_id === "r" ? room : otherRoom,
+    "group.post_message": new Promise(resolve => { rejectPost = resolve; }) });
+  await click("打开群聊 校对组");
+  typeIn("消息类型", "question");
+  typeIn("群消息", "请求复核");
+  await act(async () => fireEvent.keyDown(screen.getByLabelText("群消息"), { key: "Enter" }));
+  expect(calls.find(c => c.method === "group.post_message")?.params).toMatchObject({
+    group_id: "r", message_kind: "question", body_md: "请求复核",
+  });
+  await click("打开群聊 讨论组");
+  typeIn("群消息", "另一个群的草稿");
+  await act(async () => rejectPost(new Error("Room turn limit reached")));
+  expect(screen.queryByText(/Room turn limit reached/)).toBeNull();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("群消息").value).toBe("另一个群的草稿");
+  await click("打开群聊 校对组");
+  expect(screen.getByRole("alert").textContent).toContain("Room turn limit reached");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("群消息").value).toBe("请求复核");
+});

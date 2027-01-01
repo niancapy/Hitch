@@ -12,12 +12,12 @@ export type Gateway = ReturnType<typeof useGateway>;
 type MenuEvent = MouseEvent | KeyboardEvent;
 type BotDialog = { kind: "create" } | { kind: "edit" | "delete" | "mind"; id: string };
 
-function identity(gateway: Gateway, bot: BotDetails) {
-  const host = gateway.nodes.find(node => node.id === bot.host_node_id);
-  const local = bot.host_node_id === gateway.local?.node_id;
+export function hostIdentity(gateway: Gateway, hostId: string) {
+  const host = gateway.nodes.find(node => node.id === hostId);
+  const local = hostId === gateway.local?.node_id;
   const reachable = gateway.botsReady && !!host?.online;
-  const online = reachable && !gateway.unconfirmed.has(bot.host_node_id);
-  const label = local ? "本机" : "远端 " + (host?.name || bot.host_node_id);
+  const online = reachable && !gateway.unconfirmed.has(hostId);
+  const label = local ? "本机" : "远端 " + (host?.name || hostId);
   return { online, hostLabel: label + (online ? " · 在线" : reachable ? " · 未确认" : " · 离线") };
 }
 
@@ -64,7 +64,7 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
   function menuItems(id: string, onAction: () => void): ContextMenuEntry[] {
     const bot = bots.find(row => row.bot_id === id);
     if (!bot) return [];
-    const disabled = busy || !identity(gateway, bot).online;
+    const disabled = busy || !hostIdentity(gateway, bot.host_node_id).online;
     const select = (action: () => void) => () => { onAction(); action(); };
     return [
       { type: "item", id: "dm", label: "打开对话", onSelect: select(() => open(id)) },
@@ -88,7 +88,7 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
     </div>
     {gateway.botsError && <p role="alert">{gateway.botsError}</p>}
     {bots.map(bot => {
-      const { hostLabel, online } = identity(gateway, bot);
+      const { hostLabel, online } = hostIdentity(gateway, bot.host_node_id);
       return <div key={bot.bot_id} className="bot-row" data-active={active && selected === bot.bot_id}
         onContextMenu={event => menu(event, bot)}
         onKeyDown={event => {
@@ -106,7 +106,7 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
     })}
   </section>;
 
-  const online = target && identity(gateway, target).online;
+  const online = target && hostIdentity(gateway, target.host_node_id).online;
   const modal = dialog?.kind === "mind" && target
     ? <BotMind key={target.bot_id} bot={target} gateway={gateway} online={!!online} close={close} />
     : dialog?.kind === "delete" && target
@@ -122,7 +122,7 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
         return new Map(previous).set(selected, { ...chat, ...patch });
       });
     }}
-    {...identity(gateway, current)} onToggle={() => toggle(current)}
+    {...hostIdentity(gateway, current.host_node_id)} onToggle={() => toggle(current)}
     onMind={() => setDialog({ kind: "mind", id: current.bot_id })} />;
   return { sidebar, modal, chat, menuItems };
 }
