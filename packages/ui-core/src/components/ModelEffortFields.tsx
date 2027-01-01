@@ -21,8 +21,9 @@ export function nodeEntry<T>(entries: Record<string, T> | undefined, id: string)
   return entries && Object.hasOwn(entries, id) ? entries[id] : undefined;
 }
 
-function Choice({ label, name, value, options, placeholder, custom, disabled, onChange, onSelect }: {
+function Choice({ label, name, value, options, placeholder, custom, disabled, onChange, onSelect, onCustomRevert }: {
   label: string; name: string; value: string; options: Map<string, string>; placeholder: string;
+  onCustomRevert?: () => void;
   custom?: string; disabled?: boolean; onChange: (value: string) => void; onSelect?: (value: string) => void;
 }) {
   const [previous, setPrevious] = useState<string>();
@@ -40,7 +41,10 @@ function Choice({ label, name, value, options, placeholder, custom, disabled, on
     </label>
     {disabled && <input type="hidden" name={name} value={value} />}
     {custom && <Button aria-label={action} title={action} onClick={() => {
-      if (previous !== undefined) onChange(previous);
+      if (previous !== undefined) {
+        onChange(previous);
+        if (previous.trim() !== value.trim()) onCustomRevert?.();
+      }
       setPrevious(previous === undefined ? value : undefined);
     }}>{manual ? <IconClose size={14} /> : <IconPencil size={14} />}</Button>}
   </div>;
@@ -53,10 +57,11 @@ type Props = ModelSources & {
   online?: boolean;
   prefix?: string;
   defaults?: boolean;
+  onCustomRevert?: () => void;
   initial?: { model: string | null; effort: string | null };
 };
 
-export function ModelEffortFields({ nodeId, slotKey, snapshot, connected = true, online = true, prefix = "", defaults, initial,
+export function ModelEffortFields({ nodeId, slotKey, snapshot, connected = true, online = true, prefix = "", defaults, initial, onCustomRevert,
   capabilitiesByNode, degradedCapabilitiesByNode, loadingCapabilities, onLoadCapabilities, onRefreshCapabilities }: Props) {
   const slot = snapshot?.agent_configs.find(s => adapterKey(s.adapter) === slotKey);
   const capability = nodeEntry(capabilitiesByNode, nodeId)?.find(c => c.adapter_slot === slotKey);
@@ -120,13 +125,13 @@ export function ModelEffortFields({ nodeId, slotKey, snapshot, connected = true,
       }} />}
     <Choice key={provider} name={prefix + "model"} label={defaults ? "默认模型" : "模型"} options={choices}
       placeholder={defaultModel ? `跟随引擎默认（${defaultModel}）` : "跟随引擎默认"}
-      value={model} custom="自定义模型 ID" onChange={setModel} onSelect={value => {
+      value={model} custom="自定义模型 ID" onCustomRevert={onCustomRevert} onChange={setModel} onSelect={value => {
         setModel(value);
         setEffort(current);
       }} />
     <Choice name={prefix + "effort"} label={defaults ? "默认档位" : "推理档位"} options={levels}
       disabled={unsupported && !current} placeholder={unsupported && !current ? "该模型不支持推理档位" : "跟随默认"}
-      value={current} onChange={setEffort} custom={explicit ? undefined : "自定义推理档位"} />
+      value={current} onCustomRevert={onCustomRevert} onChange={setEffort} custom={explicit ? undefined : "自定义推理档位"} />
     {unsupported && current && <p className="meta">该模型不支持推理档位，已保留原值，可选择跟随默认清除。</p>}
     {hint && <div className="row flex-wrap col-span-full">
       <span className="meta" aria-live="polite">{hint}</span>

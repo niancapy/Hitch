@@ -1429,6 +1429,39 @@ describe("sidebar session lifecycle", () => {
       expect(calls.some(c => c.method === "pty.kill" || JSON.stringify(c.params).includes("private tail"))).toBe(false);
     });
 
+    it("asks to verify a changed handoff target instead of reporting a write lock", async () => {
+      await mountApp({ ...setup, replies: { ...setup.replies,
+        "workspace.handoff": Object.assign(new Error("Handoff target changed"), { code: 409 }),
+      } });
+      menu("打开会话 shell");
+      await choose("交接…");
+      await change("交接简报", "keep");
+      await click("确认交接");
+      expect(dialog().getByRole("alert").textContent).toMatch(/目标.*核实/);
+      expect(dialog().getByDisplayValue("keep")).toBeTruthy();
+    });
+
+    it.each(["manual-id", "local-fast "])("keys retries by the confirmed value after cancelling a custom model %j", async custom => {
+      const { calls } = await mountApp({ ...setup, replies: { ...setup.replies,
+        "workspace.handoff": new Error("timeout"),
+      } });
+      menu("打开会话 shell");
+      await choose("交接…");
+      await change("交接简报", "keep");
+      await change("模型", "local-fast");
+      await click("自定义模型 ID");
+      await change("模型", custom);
+      await click("确认交接");
+      await click("取消自定义模型 ID");
+      await click("确认交接");
+      await click("确认交接");
+      const attempts = calls.filter(c => c.method === "workspace.handoff")
+        .map(c => c.params as { model: string; handoff_id: string });
+      expect(attempts.map(p => p.model)).toEqual([custom.trim(), "local-fast", "local-fast"]);
+      expect(attempts[1]?.handoff_id === attempts[0]?.handoff_id).toBe(custom === "local-fast ");
+      expect(attempts[2]).toEqual(attempts[1]);
+    });
+
     it("explains a truncated empty export without overwriting the manual draft", async () => {
       await mountApp({ ...setup, replies: { ...setup.replies, "pty.export_excerpt": {
         origin_node_id: "local", pty_id: "p", excerpt: "", truncated: true, touched_files: [],
@@ -1666,6 +1699,136 @@ describe("sidebar session lifecycle", () => {
       ...shell, origin_node_id: target_node_id, project_id: "repo", title: target_node_id + " shell",
       mount_id: target_node_id === "local" ? "here" : "there",
     }];
+
+    it("tombstones remote/p before either late list can restore it over local/p", async () => {
+      let release!: (rows: PtySessionSummary[]) => void;
+      const pending = new Promise<PtySessionSummary[]>(resolve => { release = resolve; });
+      const { calls, push } = await mountApp({ ...setup, initialStorage: {
+        "hitch.handoff.v1.local": JSON.stringify([{ from: { kind: "chat", thread_id: "chat", origin_node_id: "local" },
+          to: { kind: "terminal", origin_node_id: "remote", pty_id: "p" } }]),
+      }, replies: { ...setup.replies,
+        "pty.list": ({ target_node_id }: { target_node_id: string }) => target_node_id === "local" ? [shell] : pending,
+      } });
+      await click("打开会话 Codex · chat");
+      const label = /已交接至 Lab/;
+      await click("已交接至 Lab · 重新核实");
+      expect(calls.filter(c => c.method === "pty.list" && (c.params as { target_node_id: string }).target_node_id === "remote"))
+        .toHaveLength(2);
+      menu("打开会话 shell");
+      await act(async () => push("event.pty_removed", { origin_node_id: "remote", pty_id: "p" }));
+      expect.soft(screen.getByRole<HTMLButtonElement>("button", { name: label }).disabled).toBe(true);
+      expect.soft(screen.queryByRole("menuitem", { name: "交接…" }) !== null).toBe(true);
+      await act(async () => release(sameIdList({ target_node_id: "remote" })));
+      expect.soft(screen.queryByLabelText("打开会话 remote shell")).toBeNull();
+      expect.soft(screen.queryByLabelText("切换到 remote shell")).toBeNull();
+      expect(calls.filter(c => c.method === "pty.attach")).toEqual([]);
+      expect(button("Codex · chat").getAttribute("aria-pressed")).toBe("true");
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: /已交接至 Lab.*已删除/ }).disabled).toBe(true);
+      await choose("交接…");
+      expect(dialog().getByText("终端 · MacBook-Pro · shell")).toBeTruthy();
+    });
+
+    it("retains both denied peers across links and sessions until reconnect", async () => {
+      const first = { kind: "chat", origin_node_id: "local", thread_id: "chat" };
+      const local = { kind: "terminal", origin_node_id: "local", pty_id: "p" };
+      const remote = { ...local, origin_node_id: "remote" };
+      const { replies, socket, calls } = await mountApp({ ...setup, threads: [chat, { ...chat, thread_id: "other" }],
+        initialStorage: { "hitch.handoff.v1.local": JSON.stringify([
+          { from: first, to: local }, { from: first, to: remote }, { from: local, to: { ...first, thread_id: "other" } },
+        ]) }, replies: { ...setup.replies, "pty.list": sameIdList },
+      });
+      await click("打开会话 Codex · chat");
+      replies["pty.list"] = Object.assign(new Error("revoked"), { code: 403 });
+      await click("已交接至 MacBook-Pro · local shell");
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: /local shell.*无权访问/ }).disabled).toBe(true);
+      replies["pty.list"] = Object.assign(new Error("gone"), { code: 404 });
+      await click("已交接至 Lab · remote shell");
+      const disabled = () => screen.getAllByRole<HTMLButtonElement>("button", { name: /交接(自|至).*shell/ }).map(b => b.disabled);
+      expect.soft(disabled()).toEqual([true, true]);
+      await click("打开会话 Codex · other");
+      expect.soft(disabled()).toEqual([true]);
+      expect(calls.filter(c => c.method === "pty.attach")).toEqual([]);
+      replies["pty.list"] = sameIdList;
+      vi.useFakeTimers();
+      try {
+        await act(async () => socket.onclose!());
+        await act(async () => vi.advanceTimersByTimeAsync(500));
+        await act(async () => socket.onopen!());
+      } finally {
+        vi.useRealTimers();
+      }
+      await click("切换到 Codex · chat");
+      expect(disabled()).toEqual([false, false]);
+    });
+
+    it.each(["remote", "local"])("keeps review drafts bound to the owner after removing %s/p", async removed => {
+      const { push } = await mountApp({ ...setup, replies: { ...setup.replies,
+        "pty.list": (params: { target_node_id: string }) => sameIdList(params).map(t => ({ ...t,
+          session_kind: { kind: "agent_tui_worker", adapter: { slot: "codex" }, model: null, effort: null, extra_args: [] },
+        })),
+        "workspace.diff": [{ old_path: "a.ts", new_path: "a.ts", binary: false, hunks: [{
+          header: "@@ -0,0 +1 @@", old_start: 0, old_lines: 0, new_start: 1, new_lines: 1,
+          lines: [{ kind: "addition", old_line: null, new_line: 1, content: "added" }],
+        }] }],
+      } });
+      await click("打开会话 local shell");
+      await click("查看 Diff");
+      fireEvent.change(screen.getByLabelText("总评"), { target: { value: "local review" } });
+      await act(async () => push("event.pty_removed", { origin_node_id: removed, pty_id: "p" }));
+      if (removed === "local") {
+        await click("打开会话 remote shell");
+        if (!screen.queryByLabelText("总评")) await click("查看 Diff");
+      }
+      expect(screen.getByLabelText<HTMLTextAreaElement>("总评").value).toBe(removed === "local" ? "" : "local review");
+    });
+
+    it("sends inline cleanup only to the selected exited terminal owner", async () => {
+      const { calls } = await mountApp({ ...setup, replies: { ...setup.replies,
+        "pty.list": (params: { target_node_id: string }) => sameIdList(params).map(t => ({ ...t, running: false, exit_code: 0 })),
+        "pty.remove": { removed: true, pty_id: "p" },
+      } });
+      await click("彻底清除 remote shell");
+      expect(calls.filter(c => c.method === "pty.remove")).toEqual([
+        { method: "pty.remove", params: { target_node_id: "remote", pty_id: "p" } },
+      ]);
+      expect(screen.queryByLabelText("打开会话 remote shell")).toBeNull();
+      expect(button("打开会话 local shell").textContent).toContain("已退出");
+    });
+
+    it("restores a mounted legacy tab from its own device while a peer list is pending", async () => {
+      let release!: (rows: PtySessionSummary[]) => void;
+      const pending = new Promise<PtySessionSummary[]>(resolve => { release = resolve; });
+      const { storage, calls } = await mountApp({ ...setup, initialStorage: {
+        [ACTIVE_WORKSPACE_STORAGE_KEY]: "here",
+        [WORKSPACE_TABS_STORAGE_KEY]: JSON.stringify({ here: {
+          tabs: [{ kind: "terminal", id: "pty/p", ptyId: "p", title: "mounted" }], activeTabId: "pty/p",
+        } }),
+      }, replies: { ...setup.replies, "pty.list": (params: { target_node_id: string }) =>
+        params.target_node_id === "remote" ? pending : sameIdList(params) } });
+      expect(JSON.parse(storage.get(WORKSPACE_TABS_STORAGE_KEY)!).here?.tabs[0]?.nodeId).toBe("local");
+      await act(async () => release(sameIdList({ target_node_id: "remote" })));
+      expect(button("mounted").getAttribute("aria-pressed")).toBe("true");
+      await waitFor(() => expect(calls.filter(c => c.method === "pty.attach").map(c => c.params)).toEqual([
+        { target_node_id: "local", pty_id: "p", last_byte_offset: 0 },
+      ]));
+    });
+
+    it.each([false, true])("preserves an unowned Home tab across duplicate mounted IDs (remote delayed %s)", async delayed => {
+      let release!: (rows: PtySessionSummary[]) => void;
+      const pending = new Promise<PtySessionSummary[]>(resolve => { release = resolve; });
+      const { storage, calls } = await mountApp({ ...setup, initialStorage: {
+        [WORKSPACE_TABS_STORAGE_KEY]: JSON.stringify({ [HOME_WORKSPACE_ID]: {
+          tabs: [{ kind: "terminal", id: "pty/p", ptyId: "p", title: "legacy" }], activeTabId: "pty/p",
+        } }),
+      }, replies: { ...setup.replies, "hosts.list": { servers: [hosts.servers[0]], ssh_targets: [] },
+        "pty.list": (params: { target_node_id: string }) =>
+          delayed && params.target_node_id === "remote" ? pending : sameIdList(params),
+      } });
+      if (delayed) await act(async () => release(sameIdList({ target_node_id: "remote" })));
+      expect(button("legacy").getAttribute("aria-pressed")).toBe("true");
+      expect(JSON.parse(storage.get(WORKSPACE_TABS_STORAGE_KEY)!)[HOME_WORKSPACE_ID].tabs[0].nodeId).toBeUndefined();
+      expect(calls.some(c => c.method === "pty.attach" || c.method === "pty.kill")).toBe(false);
+    });
 
     it.each(["关闭", "关闭其他"])("targets only the remote same-ID shell for tab action %s", async action => {
       const { calls } = await mountApp({ ...setup, replies: { ...setup.replies,

@@ -170,7 +170,7 @@ export type OrcaSidebarProps = {
   onSelectSession?: (workspaceId: string, tabId: string, nodeId?: string) => void;
   onCloseSession?: (workspaceId: string, tabId: string) => void;
   onSessionContextMenu?: (workspaceId: string, item: WorkspaceTabItem, isTab: boolean, event: MouseEvent | React.KeyboardEvent) => void;
-  onRemoveTerminal?: (ptyId: string) => void;
+  onRemoveTerminal?: (ptyId: string, nodeId?: string) => void;
   onQuickCreate?: (workspaceId: string, event: MouseEvent) => void;
   onManageProject?: (project: ProjectSummary) => void;
   onOpenHosts?: () => void;
@@ -395,7 +395,7 @@ export function OrcaSidebar({
         </button>
         {!isTab && exited && onRemoveTerminal && <button type="button" className="orca-reveal"
           aria-label={"彻底清除 " + item.label} title="彻底清除已退出的终端"
-          onClick={() => onRemoveTerminal(item.id.slice(4))}><IconTrash size={13} /></button>}
+          onClick={() => onRemoveTerminal(item.id.slice(4), item.nodeId)}><IconTrash size={13} /></button>}
         {isTab && onCloseSession && <button type="button" className="orca-reveal"
           title={item.kind === "terminal" && item.status === "running" ? "停止终端并关闭标签" : "关闭标签"}
           aria-label={"关闭标签 " + item.label} onClick={() => onCloseSession(id, item.id)}>

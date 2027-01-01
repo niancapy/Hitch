@@ -242,7 +242,7 @@ describe("OrcaSidebar 2-layer hierarchy (Projects -> Workspaces)", () => {
     ]);
     expect(button("打开会话 bash").textContent).toContain("已退出");
     fireEvent.click(button("彻底清除 bash"));
-    expect(remove).toHaveBeenCalledWith("done");
+    expect(remove).toHaveBeenCalledWith("done", "remote-1");
     expect(select).not.toHaveBeenCalled();
   });
 

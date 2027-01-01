@@ -117,13 +117,6 @@ const shell: PtySessionKind = { kind: "plain_shell", shell_override: null };
 
 function terminalKey(session: Pick<PtySessionSummary, "pty_id">) { return "pty/" + session.pty_id; }
 
-function terminalForTab(rows: PtySessionSummary[], { id, nodeId }: { id: string; nodeId?: string }) {
-  if (nodeId) return rows.find(t => terminalKey(t) === id && t.origin_node_id === nodeId);
-  // Legacy tabs without an owner are ambiguous across devices.
-  const matches = rows.filter(t => terminalKey(t) === id);
-  return matches.length === 1 ? matches[0] : undefined;
-}
-
 // Previewing a different mount must never commit a chat node or advance its navigation epoch.
 function useCreationNode(client: HitchRpcClient, target: string | undefined, snapshot?: NodeSettingsSnapshot, previewNeeded = true) {
   const [preview, setPreview] = useState<{ id: string; node?: NodeSettingsSnapshot; error?: string }>();
@@ -238,6 +231,10 @@ const navigation = [
 type RemovedSession = ThreadDeletedNotification | PtyRemovedNotification;
 function sessionKey(session: RemovedSession) {
   return "pty_id" in session ? terminalKey(session) : session.thread_id;
+}
+
+function endpointKey(peer: RemovedSession) {
+  return JSON.stringify(["pty_id" in peer ? "terminal" : "chat", peer.origin_node_id, sessionKey(peer)]);
 }
 
 type SessionMenu = { wsId: string; item: WorkspaceTabItem; isTab: boolean; returnFocusTo?: HTMLElement };
@@ -789,11 +786,20 @@ export function App({ socketFactory, onBackgroundPermission }: {
   activeMountRef.current = activeMount;
   const activeWorkspaceName = activeMount ? getWorkspaceDisplayName(activeMount) : "Home";
 
+  // A partial list can make an ambiguous legacy tab look unique.
+  const ptyOwnersReady = !!hosts && online.every(node => gateway.confirmedPtyNodes.has(node.id));
+  function terminalForTab(rows: PtySessionSummary[], { id, nodeId }: { id: string; nodeId?: string }) {
+    if (nodeId) return rows.find(t => terminalKey(t) === id && t.origin_node_id === nodeId);
+    if (!ptyOwnersReady) return;
+    const matches = rows.filter(t => terminalKey(t) === id);
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
   useEffect(() => {
     if (state !== "connected" || !local) return;
     if (!gateway.threadsHydrated || !gateway.mountsHydrated) return;
     const validThreads = new Set(threads.map(t => t.thread_id));
-    const validPtys = new Set(terminals.map(t => t.pty_id));
+    const validPtys = new Set<string>();
     const validWorkspaces = new Set(activeMounts.map(m => m.mount_id));
     const threadWorkspaceById = new Map<string, string>();
     const threadNodeIdById = new Map<string, string>();
@@ -801,27 +807,28 @@ export function App({ socketFactory, onBackgroundPermission }: {
       threadWorkspaceById.set(t.thread_id, resolveWorkspaceForThread(t, activeMounts));
       threadNodeIdById.set(t.thread_id, t.origin_node_id);
     }
+    const workspaceNodeIdByWorkspaceId = new Map(activeMounts.map(m => [m.mount_id, m.node_id]));
     const tabOwners = new Map<string, string>();
-    for (const ws of Object.values(workspaceTabsByIdRef.current)) {
+    for (const [wsId, ws] of Object.entries(workspaceTabsByIdRef.current)) {
       for (const tab of ws.tabs) {
-        if (tab.kind === "terminal" && tab.nodeId) tabOwners.set(tab.ptyId, tab.nodeId);
+        if (tab.kind !== "terminal") continue;
+        const owner = tab.nodeId ?? workspaceNodeIdByWorkspaceId.get(wsId);
+        if (owner) tabOwners.set(tab.ptyId, owner);
       }
     }
     const ptyWorkspaceById = new Map<string, string>();
     const ptyNodeIdById = new Map<string, string>();
     for (const p of terminals) {
       const owner = tabOwners.get(p.pty_id);
-      if (owner && owner !== p.origin_node_id) continue;
-      if (ptyWorkspaceById.has(p.pty_id)) {
+      if (owner ? owner !== p.origin_node_id : !ptyOwnersReady) continue;
+      if (validPtys.has(p.pty_id)) {
         ptyNodeIdById.delete(p.pty_id);
+        ptyWorkspaceById.delete(p.pty_id);
         continue;
       }
+      validPtys.add(p.pty_id);
       ptyWorkspaceById.set(p.pty_id, resolveWorkspaceForTerminal(p, activeMounts));
       ptyNodeIdById.set(p.pty_id, p.origin_node_id);
-    }
-    const workspaceNodeIdByWorkspaceId = new Map<string, string>();
-    for (const m of activeMounts) {
-      workspaceNodeIdByWorkspaceId.set(m.mount_id, m.node_id);
     }
     const knownNodeIds = new Set<string>([local.node_id]);
     for (const server of gateway.hosts?.servers ?? []) {
@@ -904,6 +911,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     gateway.threadsHydrated,
     gateway.mountsHydrated,
     gateway.confirmedPtyNodes,
+    ptyOwnersReady,
     threads,
     terminals,
     activeMounts,
@@ -948,7 +956,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         activate(pty);
       }
     }
-  }, [state, gateway.threadsHydrated, gateway.mountsHydrated, gateway.terminalsHydrated, threads, terminals]);
+  }, [state, gateway.threadsHydrated, gateway.mountsHydrated, gateway.terminalsHydrated, ptyOwnersReady, threads, terminals]);
 
   // P0-2: Ensure remote workspace draft / empty views automatically sync snapshot to mount.node_id once mount.list resolves.
   useEffect(() => {
@@ -1036,9 +1044,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const { links, remember } = useHandoffLinks(local?.node_id);
   const transferRef = useRef(transfer);
   transferRef.current = transfer;
-  const [deniedPeer, setDeniedPeer] = useState<Endpoint>();
+  const [deniedPeers, setDeniedPeers] = useState<ReadonlySet<string>>(() => new Set());
   useEffect(() => {
-    setDeniedPeer(undefined);
+    setDeniedPeers(new Set());
     setTransfer(cur => cur?.controller === local?.node_id ? cur : undefined);
   }, [local?.node_id, gateway.reconnectEpoch]);
   const transferNode = useCreationNode(client, state === "connected" && transfer && onlineNodeIdsRef.current.has(transfer.targetId)
@@ -1383,7 +1391,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const [drafts, setDrafts] = useState<Record<string, string>>(() => createNullDict<string>());
   const [reviews, setReviews] = useState<Record<string, ReviewDraft>>(() => createNullDict<ReviewDraft>());
   const [sent, setSent] = useState("");
-  const review = ownGet(reviews, id) ?? { annotations: [], summary: "" };
   const thread = threads.find(t => t.thread_id === id);
   useEffect(() => {
     gateway.setActiveQueueThread(thread?.thread_id ?? "", chatNavEpochRef.current);
@@ -1393,6 +1400,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const terminal = id.startsWith("pty/") ? terminalForTab(terminals, {
     id, nodeId: activeWsTab?.kind === "terminal" ? activeWsTab.nodeId : undefined,
   }) : undefined;
+  const reviewId = terminal ? endpointKey(terminal) : id;
+  const review = ownGet(reviews, reviewId) ?? { annotations: [], summary: "" };
   const terminalIssue = terminal?.session_kind.kind === "agent_tui_worker" &&
     (!terminal.running ? "终端已退出" : state !== "connected" ? "连接已断开" : "");
   const workspace = terminal?.cwd ?? thread?.workspace_path;
@@ -2619,7 +2628,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     void openEndpoint(peer, epoch).catch(cause => {
       if (epoch !== chatNavEpochRef.current) return;
       const { code, message } = cause as Error & { code?: number };
-      if (code === 403 || code === 404) setDeniedPeer(peer);
+      if (code === 403 || code === 404) setDeniedPeers(prev => new Set(prev).add(endpointKey(peer)));
       else setError(message);
     });
   }
@@ -2971,18 +2980,22 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const key = sessionKey(session);
     const wsId = activeWorkspaceIdRef.current;
     const current = workspaceTabsByIdRef.current;
-    const next = removeSessionFromAllWorkspaces(current, session, gateway.getLocalNodeId() ?? local?.node_id);
-    if ("pty_id" in session && next === current && terminalsRef.current.some(t =>
-      t.pty_id === session.pty_id && t.origin_node_id !== session.origin_node_id)) return;
-    const wasActive = idRef.current === key || (next !== current && current[wsId]?.activeTabId === key);
+    const shared = "pty_id" in session && terminalsRef.current.some(t =>
+      t.pty_id === session.pty_id && t.origin_node_id !== session.origin_node_id);
+    const next = removeSessionFromAllWorkspaces(current, session, gateway.getLocalNodeId() ?? local?.node_id, shared);
+    if (shared && next === current) return;
+    const wasActive = (!shared && idRef.current === key) ||
+      (current[wsId]?.activeTabId === key && next[wsId]?.activeTabId !== key);
     if (next !== current) {
       workspaceTabsByIdRef.current = next;
       setWorkspaceTabsById(next);
       writeWorkspaceTabsStore(next);
     }
-    clearDrawerKeysEverywhere(new Set([key]));
-    openIdsRef.current = openIdsRef.current.filter(id => id !== key);
-    setOpenIds(ids => ids.filter(id => id !== key));
+    if (!shared) clearDrawerKeysEverywhere(new Set([key]));
+    if (!shared || !Object.values(next).some(ws => ws.tabs.some(t => t.id === key))) {
+      openIdsRef.current = openIdsRef.current.filter(id => id !== key);
+      setOpenIds(ids => ids.filter(id => id !== key));
+    }
     if (wasActive && pageRef.current !== "studio") {
       bumpChatNavEpoch();
       detachActiveSubForCommit("");
@@ -2997,11 +3010,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   const pendingThreadDeletes = useRef<ThreadDeletedNotification[]>([]);
   function applyRemoval(session: RemovedSession) {
+    let shared = false;
     if ("pty_id" in session) {
       if (!gateway.forgetPty(session)) return;
       const id = session.pty_id;
       terminalsRef.current = terminalsRef.current.filter(t => t.pty_id !== id || t.origin_node_id !== session.origin_node_id);
-      if (!terminalsRef.current.some(t => t.pty_id === id)) {
+      shared = terminalsRef.current.some(t => t.pty_id === id);
+      if (!shared) {
         setRenamingTerminal(current => current?.ptyId === id ? null : current);
         updateSidebarPrefs(cur => ({
           ...cur,
@@ -3050,10 +3065,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const key = sessionKey(session);
     setTransfer(cur => cur && sessionKey(cur.session) === key &&
       (!("pty_id" in session) || cur.session.origin_node_id === session.origin_node_id) ? undefined : cur);
-    setReviews(rows => ownDelete(rows, key));
-    setSent(current => current === key ? "" : current);
+    const removedReviewId = "pty_id" in session ? endpointKey(session) : key;
+    setReviews(rows => ownDelete(rows, removedReviewId));
+    setSent(current => current === removedReviewId ? "" : current);
+    if (!shared) setContextMenu(null);
     setRemoval(cur => cur && sessionKey(cur.session) === key && cur.session.origin_node_id === session.origin_node_id ? null : cur);
-    setContextMenu(null);
     closeSessionViews(session);
   }
 
@@ -4175,7 +4191,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (filePath) {
       const relativePath = toWorkspaceRelativePath(filePath, thread?.workspace_path ?? terminal?.cwd);
       setFile(previous => ({ path: relativePath, request: (previous?.request ?? 0) + 1 }));
-      const activeId = idRef.current;
+      const activeId = terminal ? endpointKey(terminal) : idRef.current;
       if (activeId) {
         setReviews(current => {
           const existing = current[activeId];
@@ -4212,7 +4228,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }
       if (terminal ? gateway.isPtyRemoved(terminal) : gateway.isThreadDeleted(id)) return;
       setReviews(current => {
-        const draft = current[id];
+        const draft = current[reviewId];
         if (terminal && draft && draft !== review) {
           // AnnotateDiffView replaces an annotation on edit, so only unchanged objects were sent.
           const submitted = new Set(review.annotations);
@@ -4220,13 +4236,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
           const active = draft.editing === undefined ? undefined : draft.annotations[draft.editing];
           const editing = active && !submitted.has(active) ? annotations.indexOf(active) : undefined;
           const summary = draft.summary === review.summary ? "" : draft.summary;
-          return { ...current, [id]: { annotations, editing, summary } };
+          return { ...current, [reviewId]: { annotations, editing, summary } };
         }
         const next = { ...current };
-        delete next[id];
+        delete next[reviewId];
         return next;
       });
-      setSent(id);
+      setSent(reviewId);
     });
   }
 
@@ -4257,7 +4273,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       onBindWorkspace={goBindWorkspace}
     />
   ) : (
-    <WorkspaceReview key={id + "/" + turn?.turn_id + "/" + file?.request} client={client}
+    <WorkspaceReview key={reviewId + "/" + turn?.turn_id + "/" + file?.request} client={client}
       target_node_id={remoteId}
       thread_id={reviewThread?.thread_id ?? terminal!.pty_id} turn_id={turn?.turn_id ?? terminal!.pty_id}
       live={!!terminal?.running} initialPath={file?.path}
@@ -4266,13 +4282,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
       onBindWorkspace={goBindWorkspace}
       onDraft={next => {
         setSent("");
-        setReviews(current => ({ ...current, [id]: next }));
+        setReviews(current => ({ ...current, [reviewId]: next }));
       }} onSubmitReviewBatch={submitReview} />
   );
 
   const feedback = terminalIssue && review.annotations.length > 0
     ? <div role="alert">{terminalIssue}，批注草稿已保留</div>
-    : sent && sent === id && <div className="row review-sent" role="status">
+    : sent && sent === reviewId && <div className="row review-sent" role="status">
     <span className="grow">{terminal ? "已粘贴到终端输入框" : "已打回原会话"}</span>
     <Button onClick={() => {
       pinned.current = true;
@@ -5516,7 +5532,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       } };
     }
     return new Map(Object.entries(workspaceTabsById).map(([wsId, state]) => [wsId, state.tabs.map(projectTab)]));
-  }, [workspaceTabsById, terminals, sidebarThreadItems, snapshot, sidebarPrefs]);
+  }, [workspaceTabsById, terminals, ptyOwnersReady, sidebarThreadItems, snapshot, sidebarPrefs]);
   const workspaceTabEntries = workspaceEntries.get(activeWorkspaceId) ?? [];
   const sessions = useMemo(() => new Map(Array.from(workspaceEntries, ([wsId, entries]) =>
     [wsId, entries.map(e => e.item)])), [workspaceEntries]);
@@ -5534,12 +5550,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
       const row = peer.kind === "chat" ? threads.find(t => matches(t, peer)) : terminals.find(t => matches(t, peer));
       const deleted = peer.kind === "chat" ? gateway.isThreadDeleted(peer.thread_id, node) : gateway.isPtyRemoved(peer);
       const reason = state !== "connected" || !onlineNodeIdsRef.current.has(node) ? "设备离线"
-        : deleted || deniedPeer === peer ? "已删除或无权访问" : undefined;
+        : deleted || deniedPeers.has(endpointKey(peer)) ? "已删除或无权访问" : undefined;
       const ws = row && ("thread_id" in row ? resolveWorkspaceForThread(row, activeMounts) : resolveWorkspaceForTerminal(row, activeMounts));
       const tab = ws && sessions.get(ws)?.find(item => item.id === sessionKey(peer) && item.nodeId === node);
       const label = tab ? tab.label : row && "thread_id" in row ? title(row)
         : row ? sidebarPrefs.terminalCustomTitles?.[row.pty_id]?.trim() || row.title : reason ? sessionKey(peer) : "重新核实";
-      return <div className="handoff-banner" key={JSON.stringify([to.origin_node_id, sessionKey(to)])}>
+      return <div className="handoff-banner" key={endpointKey(to)}>
         <HandoffSummary direction={incoming ? "from" : "to"} peer={peer} device={deviceName(node)}
           title={label} reason={reason} onOpen={() => followHandoff(peer)} />
         {incoming && to.kind === "terminal" && (manual || path) && <div className="handoff-brief">
@@ -5720,7 +5736,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
           if (idRef.current !== key) activate(t);
           const relativePath = toWorkspaceRelativePath(path, t.cwd);
           setFile(previous => ({ path: relativePath, request: (previous?.request ?? 0) + 1 }));
-          setReviews(current => ({ ...current, [key]: { ...(current[key] ?? { annotations: [], summary: "" }), editing: undefined } }));
+          const target = endpointKey(t);
+          setReviews(current => ({ ...current, [target]: { ...(current[target] ?? { annotations: [], summary: "" }), editing: undefined } }));
           setInspector(true);
           setTab("diff");
         }} />

@@ -119,6 +119,7 @@ function handoffError(error: unknown) {
   const { code, message = "" } = error as { code?: number; message?: string };
   if (code === 409) {
     if (/pending|handoff id|conflict.*link/i.test(message)) return "交接结果待核实，请保留原参数重试，避免重复启动。";
+    if (/handoff target changed/i.test(message)) return "交接目标已变更，请先核实上次交接结果，再重新选择目标。";
     if (/mount changed/i.test(message)) return "挂载已变更，请重新确认目标目录。";
     if (/turn|session|thread/i.test(message) && !/workspace/i.test(message)) return "来源有活跃任务，请先停止任务再交接。";
     return "目标工作区写锁被占用，请等待任务结束或选择其他目录。";
@@ -264,7 +265,7 @@ function WorkspaceHandoff({ source, sourceActive, origin, title, nodes, mounts, 
               {adapterDisplayName(adapter, { fallbackLabel: label })}</option>)}
           </select></label>
           {slotKey && <ModelEffortFields {...models} key={JSON.stringify([targetId, slotKey])}
-            online={!!online && !!preview.node} nodeId={targetId} snapshot={target} slotKey={slotKey} />}
+            onCustomRevert={changed} online={!!online && !!preview.node} nodeId={targetId} snapshot={target} slotKey={slotKey} />}
         </div>}
         <label>交接简报<Textarea rows={4} value={brief} onChange={e => setBrief(e.target.value)}
           placeholder={terminal ? "填写要交接的内容，确认后发送" : "可选，补充到对话摘要之前"} /></label>

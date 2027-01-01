@@ -416,7 +416,7 @@ export function reconcileWorkspaceTabsStore(
             continue;
           }
           // Legacy terminal tab without nodeId (e.g. in Home): never treat as local before ALL known nodes confirm pty.list.
-          if (options.allKnownPtyNodesConfirmed === true) {
+          if (options.allKnownPtyNodesConfirmed === true && !validPtyIds.has(tab.ptyId)) {
             tabsChanged = true;
             continue;
           }
@@ -820,13 +820,14 @@ export function removeSessionFromAllWorkspaces(
   store: WorkspaceTabsStore,
   session: ThreadDeletedNotification | PtyRemovedNotification,
   localNodeId?: string,
+  requirePtyOwner = false,
 ): WorkspaceTabsStore {
   let next = store;
   for (const [workspaceId, state] of Object.entries(store)) {
     for (const tab of state.tabs) {
       if ("pty_id" in session) {
         if (tab.kind !== "terminal" || tab.ptyId !== session.pty_id) continue;
-        if (tab.nodeId && tab.nodeId !== session.origin_node_id) continue;
+        if ((tab.nodeId || requirePtyOwner) && tab.nodeId !== session.origin_node_id) continue;
       } else {
         if (tab.kind !== "chat" || tab.threadId !== session.thread_id) continue;
         const host = threadStorageNodeId(tab.threadId, localNodeId, tab.nodeId ?? session.origin_node_id);
