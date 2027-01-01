@@ -1320,7 +1320,7 @@ impl GatewayState {
                 .map_err(lody_bot_error)?;
         }
         // Refresh at the turn boundary. The router still rejects mid-turn revocations.
-        if let Some((_, router)) = &*session.tool_broker.lock().unwrap() {
+        if let Some((_, Some(router))) = &*session.tool_broker.lock().unwrap() {
             router.refresh_visibility(&bot);
         }
         let binding_key = format!(

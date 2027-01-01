@@ -4,7 +4,7 @@ use hitchd_storage::{SecretRedactor, Storage};
 use serde_json::json;
 use std::{collections::HashMap, path::Path};
 
-pub struct HandoffEngine(WorkerOrchestrator);
+pub struct HandoffEngine(std::sync::Arc<WorkerOrchestrator>);
 
 fn env_file(path: &str) -> bool {
     path.split(['/', '\\']).any(|part| {
@@ -123,8 +123,8 @@ pub fn format_handoff_prompt(context: &HandoffContext) -> String {
 }
 
 impl HandoffEngine {
-    pub fn new(service: WorkerOrchestrator) -> Self {
-        Self(service)
+    pub fn new(service: impl Into<std::sync::Arc<WorkerOrchestrator>>) -> Self {
+        Self(service.into())
     }
     pub async fn execute_handoff(
         &self,

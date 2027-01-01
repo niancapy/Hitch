@@ -143,6 +143,9 @@ macro_rules! methods {
             #[serde(rename = "mesh.handoff")]
             #[ts(skip)]
             MeshHandoff(Value),
+            #[serde(rename = "mesh.worker")]
+            #[ts(skip)]
+            MeshWorker(Value),
         }
 
         #[derive(TS)]
@@ -241,6 +244,8 @@ methods! {
     QuotaStatusGet: "quota.status_get" (QuotaStatusGetParams) -> NodeQuotaSummary,
     QuotaCooldownClear: "quota.cooldown_clear" (QuotaCooldownClearParams) -> NodeQuotaSummary,
     WorkspaceHandoff: "workspace.handoff" (WorkspaceHandoffParams) -> WorkspaceHandoffResult,
+    OrchestratorHoldSet: "orchestrator.hold_set" (OrchestratorHoldSetParams) -> OrchestratorSnapshot,
+    OrchestratorTasksList: "orchestrator.tasks_list" (OrchestratorTasksListParams) -> OrchestratorSnapshot,
     ThreadHandoff: "thread.handoff" (ThreadHandoffParams) -> ThreadHandoffResult,
     MeshSyncWorkspace: "mesh.sync_workspace" (SyncWorkspaceParams) -> SyncWorkspaceResult,
     MeshPushArtifact: "mesh.push_artifact" (PushArtifactParams) -> RunArtifact,

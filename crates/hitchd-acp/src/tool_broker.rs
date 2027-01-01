@@ -1,4 +1,4 @@
-//! One listener per root BotHome endpoint. Its handler owns the host's immutable caller
+//! One listener per endpoint. Its handler owns the host's immutable caller
 //! scope and loaded packs. Dropping the endpoint cancels even pending HTTP connections.
 use async_trait::async_trait;
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -65,6 +65,9 @@ static TOOLS: LazyLock<Value> = LazyLock::new(|| {
 /// The gateway implements this boundary and redacts the result with its SecretRedactor.
 #[async_trait]
 pub trait BotToolHandler: Send + Sync {
+    fn tools(&self) -> Value {
+        TOOLS.clone()
+    }
     async fn call(&self, name: &str, arguments: Value) -> Value;
 }
 
@@ -82,6 +85,24 @@ impl BotToolBroker {
                 "root BotHome required",
             ));
         }
+        Self::listen(handler).await
+    }
+
+    pub async fn reports(handler: Arc<dyn BotToolHandler>) -> io::Result<Self> {
+        let tools = handler.tools();
+        let names = tools["tools"]
+            .as_array()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        if !names
+            .iter()
+            .all(|t| matches!(t["name"].as_str(), Some("worker_ask" | "worker_done")))
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Self::listen(handler).await
+    }
+
+    async fn listen(handler: Arc<dyn BotToolHandler>) -> io::Result<Self> {
         let socket = TcpListener::bind(("127.0.0.1", 0)).await?;
         let url = format!("http://{}", socket.local_addr()?);
         // Only the first six UUID bytes precede both fixed fields. Use a redactor-recognized prefix.
@@ -183,7 +204,7 @@ async fn handle(
         return error(StatusCode::UNAUTHORIZED);
     }
     let result = match (req.method(), req.uri().path()) {
-        (&Method::GET, "/internal/bot-tools") => TOOLS.clone(),
+        (&Method::GET, "/internal/bot-tools") => handler.tools(),
         (&Method::POST, "/internal/bot-tool") => {
             let Ok(body) = timeout(
                 Duration::from_secs(10),

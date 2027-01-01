@@ -128,6 +128,8 @@ pub struct GatewayState {
     active_version: Mutex<String>,
     upgrade: Arc<tokio::sync::Mutex<m6::UpgradeController>>,
     lody: lody::LodyRuntime,
+    workers: std::sync::OnceLock<Arc<hitchd_orchestrator::WorkerOrchestrator>>,
+    dispatch: orchestration::direct::Scheduler,
 }
 
 impl GatewayState {
@@ -148,6 +150,13 @@ impl GatewayState {
     pub fn open(home: HitchHomePaths) -> Result<Self, Box<dyn std::error::Error>> {
         let redactor = SecretRedactor::default();
         let storage = Storage::open(home.state_sqlite().parent().unwrap(), redactor.clone())?;
+        storage.transaction(|tx| {
+            tx.execute_batch(include_str!("../../../hitchd-storage/migrations/0014_orchestration.sql"))?;
+            // A process handle cannot survive the gateway. Never reclaim a possibly live writer.
+            tx.execute_batch("UPDATE worker_dispatches SET state='unverifiable' WHERE state IN ('running','stopping');
+                              UPDATE orchestration_tasks SET reachability='unreachable',retry_at=0 WHERE status='dispatched';")?;
+            Ok(())
+        })?;
         let hub = Arc::new(ThreadEventHub::new(storage));
         let registry = Arc::new(NodeAgentRegistry::load(home.clone())?);
         let pty = Arc::new(hitchd_pty::PtySessionManager::new(
@@ -178,6 +187,8 @@ impl GatewayState {
             active_version: Mutex::new(VERSION.to_owned()),
             upgrade,
             lody,
+            workers: Default::default(),
+            dispatch: Default::default(),
             capability_warmup: Default::default(),
             registry,
             hub,
@@ -285,6 +296,7 @@ impl GatewayServer {
         let state = self.state.clone();
         tokio::select! {
             result = self.serve_listeners() => result,
+            () = state.schedule_workers() => unreachable!(),
             () = state.reap_idle_sessions() => unreachable!(),
             () = state.run_capability_warmups() => unreachable!(),
         }

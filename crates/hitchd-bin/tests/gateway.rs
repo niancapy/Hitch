@@ -1790,3 +1790,6 @@ mod tool_broker;
 
 #[path = "gateway/handoff.rs"]
 mod handoff;
+
+#[path = "gateway/orchestration.rs"]
+mod orchestration;

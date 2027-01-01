@@ -302,6 +302,14 @@ impl GatewayState {
                 encode(self.publish_quota()?)
             }
             RpcCall::WorkspaceHandoff(p) => encode(self.workspace_handoff(p).await?),
+            RpcCall::OrchestratorTasksList(p) => {
+                self.check_parent_target(p.target_node_id.as_ref())?;
+                encode(self.orchestration_snapshot(&p.parent_thread_id, None)?)
+            }
+            RpcCall::OrchestratorHoldSet(p) => {
+                self.check_parent_target(p.target_node_id.as_ref())?;
+                encode(self.orchestration_snapshot(&p.parent_thread_id, Some(p.hold))?)
+            }
             RpcCall::ThreadHandoff(p) => encode(self.handoff(p).await?),
             RpcCall::MeshListArtifacts(p) => encode(
                 self.artifacts()?

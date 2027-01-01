@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn fixture(pi: bool) -> Arc<TempDir> {
+pub(super) fn fixture(pi: bool) -> Arc<TempDir> {
     let dir = Arc::new(tempfile::tempdir().unwrap());
     let home = HitchHomePaths::new(dir.path());
     let mut config = NodeLocalConfig::load_or_default(&home).unwrap();

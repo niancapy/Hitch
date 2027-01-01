@@ -1,3 +1,4 @@
+pub(super) mod direct;
 mod remote;
 pub(super) use remote::MeshStream;
 
@@ -47,14 +48,18 @@ fn today() -> String {
 }
 
 impl GatewayState {
-    pub fn orchestrator(self: &Arc<Self>) -> WorkerOrchestrator {
-        // Each target checks its live cap. A fixed local cap would also penalize remote Pi.
-        WorkerOrchestrator::new(
-            self.hub.storage.clone(),
-            Arc::new(GatewayOrchestratorBackend(Arc::downgrade(self))),
-            self.redactor.clone(),
-            0.0,
-        )
+    pub fn orchestrator(self: &Arc<Self>) -> Arc<WorkerOrchestrator> {
+        self.workers
+            .get_or_init(|| {
+                // Each target checks its live cap. A fixed local cap would also penalize remote Pi.
+                Arc::new(WorkerOrchestrator::new(
+                    self.hub.storage.clone(),
+                    Arc::new(GatewayOrchestratorBackend(Arc::downgrade(self))),
+                    self.redactor.clone(),
+                    0.0,
+                ))
+            })
+            .clone()
     }
 
     fn cap(&self) -> f64 {
@@ -232,8 +237,15 @@ impl GatewayState {
         let turn = event.turn_id.clone();
         let resume = async {
             self.release_for_handoff(&source, active).await?;
-            self.prompt(id.clone(), Prompt::Handoff(event, fallbacks, Some(Box::new(result.handoff_context.clone()))))
-                .await
+            self.prompt(
+                id.clone(),
+                Prompt::Handoff(
+                    event,
+                    fallbacks,
+                    Some(Box::new(result.handoff_context.clone())),
+                ),
+            )
+            .await
         };
         if let Err(err) = resume.await {
             self.hub
@@ -375,6 +387,21 @@ impl WorkerExecutor for GatewayWorker<'_> {
         mailbox: WorkerMailboxHandle,
     ) -> hitchd_orchestrator::Result<WorkerRawOutcome> {
         let state = self.backend.state()?;
+        if req.depth != 1 || !req.strip_orchestration_mcp {
+            return Err(OrchestratorError::MaxDepthExceeded);
+        }
+        let _permit = if !state.remote(&req.node_id) {
+            Some(
+                state
+                    .dispatch
+                    .permits
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| OrchestratorError::Unavailable("Worker busy".into()))?,
+            )
+        } else {
+            None
+        };
         if req.bot_id.is_some() || req.bot_capability_token.is_some() {
             state.require_bots().map_err(backend_error)?;
         }
@@ -463,7 +490,7 @@ impl WorkerExecutor for GatewayWorker<'_> {
                 .local_turn(
                     launch,
                     prepared.path(),
-                    req.strip_orchestration_mcp || req.depth >= 1,
+                    None,
                     Arc::new(WorkerPermission(Some(mailbox))),
                     &mut self.workspace,
                     None,
@@ -476,7 +503,7 @@ impl WorkerExecutor for GatewayWorker<'_> {
                 .local_turn(
                     launch,
                     &root,
-                    req.strip_orchestration_mcp || req.depth >= 1,
+                    None,
                     Arc::new(WorkerPermission(Some(mailbox))),
                     &mut self.workspace,
                     None,
@@ -661,12 +688,18 @@ fn child_registry(registry: &NodeAgentRegistry) -> NodeAgentRegistry {
     )
 }
 
+struct DispatchControl<'a> {
+    tools: Option<&'a hitchd_acp::tool_broker::BotToolBroker>,
+    cancel: &'a mut oneshot::Receiver<()>,
+    settled: &'a mut oneshot::Receiver<bool>,
+}
+
 impl GatewayState {
     async fn local_turn(
         &self,
         launch: Launch,
         root: &Path,
-        strip: bool,
+        mut control: Option<DispatchControl<'_>>,
         handler: Arc<dyn AcpPermissionHandler>,
         workspace: &mut Option<WorkerWorkspace>,
         remote: Option<(&mut runtime::TurnEvents, &mut oneshot::Receiver<()>)>,
@@ -694,13 +727,7 @@ impl GatewayState {
         self.redactor
             .load_workspace_env_files(root)
             .map_err(internal)?;
-        let restricted;
-        let registry = if strip {
-            restricted = child_registry(&self.registry);
-            &restricted
-        } else {
-            &self.registry
-        };
+        let registry = &child_registry(&self.registry);
         let slot = registry
             .ensure_enabled(&launch.adapter)
             .map_err(disabled)?
@@ -712,19 +739,36 @@ impl GatewayState {
         } else {
             launch.text
         };
-        let config = self.session_config(
+        let mut config = self.session_config(
             slot,
             root.to_owned(),
             launch.permission_mode.unwrap_or(PermissionMode::Ask),
             launch.model,
             launch.effort,
         );
-        let mut engine = Some(
-            self.spawner
-                .spawn(registry, config, handler)
-                .await
-                .map_err(|err| self.diagnostic("ACP CLI startup or handshake", err))?,
-        );
+        if control
+            .as_mut()
+            .is_some_and(|c| c.cancel.try_recv().is_ok())
+        {
+            return Err(error(409, "Worker cancelled"));
+        }
+        let spawned = if let Some(tools) = control.as_ref().and_then(|c| c.tools) {
+            if config.adapter == AdapterKind::BuiltinPi {
+                self.spawner
+                    .spawn_builtin_bot(registry, config, handler, tools)
+                    .await
+            } else {
+                runtime::attach_proxy(&mut config, tools, "hitch-report")?;
+                self.spawner.spawn(registry, config, handler).await
+            }
+        } else {
+            self.spawner.spawn(registry, config, handler).await
+        };
+        let mut engine = Some(spawned.map_err(|err| {
+            let mut failure = self.diagnostic("ACP CLI startup or handshake", err);
+            failure.data = Some(json!({"stage":"startup"}));
+            failure
+        })?);
         let (_cancel, mut rx) = oneshot::channel();
         let (mut events, cancel) = match remote {
             Some((events, cancel)) => (Some(events), cancel),
@@ -733,23 +777,56 @@ impl GatewayState {
         let mut streamed = String::new();
         let guard = AcpTurnGuardState::new(launch.end_at_reply);
         guard.mark_prompt_start();
-        let result = runtime::drive_inner(
-            &mut engine,
-            &text,
-            cancel,
-            &guard,
-            (self, root),
-            events.as_deref_mut(),
-            |event| {
-                self.charge(&launch.adapter, &event, &mut budget)?;
-                if let AcpTurnEvent::AssistantDelta { text } = &event {
-                    streamed.push_str(text);
+        let direct = control.is_some();
+        let result = {
+            let drive = runtime::drive_inner(
+                &mut engine,
+                &text,
+                cancel,
+                &guard,
+                (self, root),
+                events.as_deref_mut(),
+                |event| {
+                    self.charge(&launch.adapter, &event, &mut budget)?;
+                    if let AcpTurnEvent::AssistantDelta { text } = &event {
+                        streamed.push_str(text);
+                    }
+                    Ok(launch.stream.then_some(event))
+                },
+            );
+            if let Some(c) = control {
+                tokio::pin!(drive);
+                let stopped = || {
+                    Ok(AcpTurnResult {
+                        stop_reason: AcpStopReason::Cancelled,
+                        final_text: String::new(),
+                    })
+                };
+                tokio::select! {
+                    biased;
+                    _=c.cancel => stopped(),
+                    result=&mut drive=>result,
+                    signal=c.settled, if c.tools.is_some()=>{
+                        if signal==Ok(true) {stopped()}
+                        else {tokio::time::timeout(std::time::Duration::from_secs(2),&mut drive).await.unwrap_or_else(|_|stopped())}
+                    }
                 }
-                Ok(launch.stream.then_some(event))
-            },
-        )
-        .await;
+            } else {
+                drive.await
+            }
+        };
         guard.mark_prompt_settled();
+        if direct
+            && let Some(engine) = engine
+            && !matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(4), engine.shutdown()).await,
+                Ok(Ok(()))
+            )
+        {
+            let mut failure = error(409, "Worker exit unverified");
+            failure.data = Some(json!({"stage":"unverifiable"}));
+            return Err(failure);
+        }
         if let Some(events) = events {
             events.flush().await?;
         }

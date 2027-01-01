@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-fn tools() -> Value {
+pub fn tools() -> Value {
     let string = json!({"type":"string","minLength":1});
     let run = json!({"run_id":string});
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
@@ -87,7 +87,7 @@ struct Run {
     run_id: WorkerRunId,
 }
 
-async fn call(
+pub async fn call(
     service: &WorkerOrchestrator,
     scope: &CallerScope,
     name: &str,
@@ -185,9 +185,10 @@ pub async fn handle_mcp_request(
 pub async fn serve_stdio(
     reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
-    service: WorkerOrchestrator,
+    service: impl Into<std::sync::Arc<WorkerOrchestrator>>,
     scope: CallerScope,
 ) -> Result<()> {
+    let service = service.into();
     const LIMIT: u64 = 1024 * 1024;
     let (tx, mut responses) = tokio::sync::mpsc::channel::<Value>(32);
     let dispatch = async move {

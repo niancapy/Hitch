@@ -36,7 +36,21 @@ quota.status_get 与 quota.cooldown_clear 省略 target_node_id 时查询本机�
 
 ## 跨节点执行
 
-[远端执行](../../../crates/hitchd-bin/src/gateway/orchestration/remote.rs) 使用经过认证的 Mesh 事件、每次执行独立的传输 ID 和连接世代。对端在隔离的临时目录执行，远端权限请求默认拒绝。发起端释放任务时发送结束信号，断开连接也会终止远端执行。接收确认限时 30 秒，单次远端执行限时一小时。
+[远端执行](../../../crates/hitchd-bin/src/gateway/orchestration/remote.rs) 使用经过认证的 Mesh 事件、旧版交接或 Bot 每次执行独立的传输 ID 和连接世代。对端在隔离的临时目录执行，远端权限请求默认拒绝。发起端释放任务时发送结束信号，旧流式交接断开连接也会终止远端执行。阶段 3A 的 Direct 子任务改用下述持久派发通道。接收确认限时 30 秒，单次远端执行限时一小时。
+
+## 3A · Direct 父线程调度与反馈
+
+[网关](../../../crates/hitchd-bin/src/gateway/orchestration.rs) 通过 OnceLock 惰性创建每个网关唯一的 `Arc<WorkerOrchestrator>`。后端弱引用网关。交接、Bot、Direct 工具、取消、在途任务和等待者共享实例。独立 worker-mcp 仍保留原有 CLI 行为。Direct 和 BotHome 的会话代理只转发请求，不打开数据库。Bot 默认关闭，原有可见范围、宿主与能力令牌门禁保持生效。
+
+[Direct 工具](../../../crates/hitchd-bin/src/gateway/orchestration/direct/tools.rs) 仅绑定本机持有的无 Bot 的 Direct 根线程。每次调用重新校验父线程、远端控制者的配对、父挂载和同工程目标挂载。worker_spawn 接受 prompt、可选 task_id 和 deps、node_id、target_mount_id、workspace_strategy 及 profile_id 或 adapter。工种冻结主引擎和预算，派单固定在一个执行节点，不自动跨机降级。本机未选挂载时使用独立目录。远端要求同工程挂载。3B 前 Direct 和 Bot 均拒绝远端可写 GitWorktree。ReadOnly 不能提权，InPlaceExclusive 在目标端校验租约。worker_list、worker_inspect、worker_reply、worker_cancel 和兼容的 worker_wait、worker_release 受父线程限制。
+
+- 主人 RPC `orchestrator.tasks_list` 与 `orchestrator.hold_set` 接受 parent_thread_id 和可选 target_node_id，后者另传 hold。返回父线程、Hold、任务与 Run。跨机走原 Direct 控制者授权，Bot 无权代调。Hold 持久化，停止新派发和父反馈 Turn，保留执行、收件和取消。解除时立即重扫。
+- 网关启动在单实例 Storage::transaction 中执行[附表迁移 0014](../../../crates/hitchd-storage/migrations/0014_orchestration.sql)，沿用 Mesh 附表的安装方式，核心 user_version 仍为 13。父线程的空 batch_id 行保存 Hold。任务和依赖由一次写事务保存，递归检查本父图，全成功才变为 ready。失败、取消和熔断阻塞下游。每次 attempt 对父宿主、父线程、任务 ID、次数的 JSON 数组取 SHA-256 作为 dispatch_id，发送前存盘。
+- [调度器](../../../crates/hitchd-bin/src/gateway/orchestration/direct/scheduler.rs) 通过内部认证 Mesh RPC `mesh.worker` 传输，旧端不支持时拒绝。每次传输使用独立请求 ID。执行端核对来源、目标、有效期和摘要，向父宿主反查派发授权，按来源与 dispatch_id 登记。重放返回原 Run，载荷冲突 409。最多 32 项等待，满时 429 返回 accepted=false 与 retry_after_ms。执行节点共享 4 个许可，取得许可后复查授权，再建工作区和启动 ACP。断线不释放进程和写权。失联先记 unreachable，再记 unverifiable，只向原节点对账。重启对缺失进程句柄的在跑派发冻结处理，禁止未核实重启或移交写权。确认启动失败的链重试至第 3 次熔断，业务失败和配额不计数。
+- [子任务](../../../crates/hitchd-bin/src/gateway/orchestration/direct/execution.rs) 固定 depth 1。child_registry 剥离编排参数和凭据。独立的短期代理绑定 Run、派发和轮次，仅接收 worker_ask 和 worker_done。提问与 waiting_reply 同事务提交，停止该轮并交还许可。精确答复后同一 Run 重新排队，带着已回答的问题继续。专用工具不可用时（如 SystemPi），网关按 ACP 终态生成报告。显式与兜底结果互斥，轮末不覆盖挂起问题。远程 ACP 权限提请及 Git 交付留待 3B。
+- [回执](../../../crates/hitchd-bin/src/gateway/orchestration/direct/feedback.rs) 与执行 Run、邮箱同事务写入发件箱，按执行节点和派发 ID 递增 seq。父端去重缓存乱序项，仅对已连续投影的前缀 ACK。执行端按 ACK 清 owed，链路变化补发。问题与终态在父端单独保留 owed。调度器等首条 5 秒，在 Lody 锁内复查用户队列、权限、预算和 Hold。合并正文限 8192 UTF-8 字节，超限提供 truncated 与 run_id。系统来源 worker_feedback 随 TurnStarted 保存，正文按不可信数据传入，不写 UserMessage 或解析提及。事件插入触发器在同一事务检查队列和 Hold，唯一登记父线程与水位摘要的批次，按纳入水位逐流清 owed。提交失败和随后到达的回执保留待办。
+
+[网关回归](../../../crates/hitchd-bin/tests/gateway/orchestration.rs) 通过真实 tool-proxy 和回环节点检查隔离、问答、取消、熔断与断网恢复。[事务测试](../../../crates/hitchd-bin/src/gateway/orchestration/direct/tests.rs) 覆盖乱序高水位、并发解锁、限流和崩溃时的写权冻结。
 
 ## 交接与回放
 

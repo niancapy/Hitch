@@ -199,14 +199,21 @@ struct WireWorkerLaunch {
     workspace_strategy: Option<WorkspaceStrategyKind>,
 }
 
+pub(super) fn delivery_required() -> JsonRpcError {
+    error(
+        403,
+        "Remote writable GitWorktree requires 3B delivery protection",
+    )
+}
+
 const REMOTE_WORKER_LEASE_TTL_MS: i64 = 3_600_000;
 
 pub(super) struct ExclusiveLeaseGuard {
     data_dir: PathBuf,
     storage: Arc<hitchd_storage::Storage>,
     mount_id: MountId,
-    run_id: RunId,
-    lease_epoch: u64,
+    pub(super) run_id: RunId,
+    pub(super) lease_epoch: u64,
     released: bool,
 }
 
@@ -371,6 +378,10 @@ impl PreparedMountWorkspace {
             ));
         }
 
+        if state.remote(holder_node_id) && effective_strategy == WorkspaceStrategyKind::GitWorktree
+        {
+            return Err(delivery_required());
+        }
         match effective_strategy {
             WorkspaceStrategyKind::GitWorktree => {
                 let worktree_root = PathBuf::from(&state.registry.config().worktree_root);
@@ -392,9 +403,7 @@ impl PreparedMountWorkspace {
                     .map_err(|err| {
                         error(
                             400,
-                            &format!(
-                                "GitWorktree strategy requires a valid Git repository: {err}"
-                            ),
+                            &format!("GitWorktree strategy requires a valid Git repository: {err}"),
                         )
                     })?;
                 Ok(Self::Worktree(EphemeralWorktree {
@@ -491,6 +500,12 @@ impl GatewayState {
         bot_auth: Option<RemoteBotAuth>,
         mut interactive: Option<(&mut runtime::TurnEvents, &mut oneshot::Receiver<()>)>,
     ) -> RpcResult<(AcpTurnResult, AttemptReport)> {
+        if workspace_target
+            .as_ref()
+            .is_some_and(|m| m.workspace_strategy == Some(WorkspaceStrategyKind::GitWorktree))
+        {
+            return Err(delivery_required());
+        }
         let router = &self.mesh.router;
         let (_, mut link) = self.mesh.link(peer)?;
         let run = RemoteRun {
@@ -663,7 +678,19 @@ impl GatewayState {
     }
 
     pub(in crate::gateway) fn receive_worker(self: &Arc<Self>, route: Route, mut value: Value) {
-        if !(route.is_direct() || route.is_origin_verified()) {
+        if !(route.is_direct() || route.is_origin_verified())
+            || self
+                .mesh
+                .peers
+                .get_peer(&route.origin_node_id)
+                .ok()
+                .flatten()
+                .is_none()
+            || value.get("dispatch_id").is_some()
+            || value
+                .get("worker")
+                .is_some_and(|w| w.get("dispatch_id").is_some())
+        {
             return;
         }
         let peer = route.origin_node_id;
@@ -737,6 +764,12 @@ impl GatewayState {
             let streaming = launch.stream;
             let control_link = link.clone();
             let execute = async {
+                let _permit = state
+                    .dispatch
+                    .permits
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| error(429, "Worker busy"))?;
                 let ready = if streaming {
                     json!({"stream":true})
                 } else {
@@ -798,7 +831,7 @@ impl GatewayState {
                         .local_turn(
                             launch,
                             &root,
-                            true,
+                            None,
                             Arc::new(WorkerPermission(None)),
                             &mut None,
                             events.as_mut().map(|events| (events, &mut cancel_rx)),

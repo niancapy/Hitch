@@ -782,6 +782,14 @@ export class HitchRpcClient implements RpcClient {
     return this.call("workspace.handoff", params);
   }
 
+  orchestratorHoldSet(params: Params<"orchestrator.hold_set">) {
+    return this.call("orchestrator.hold_set", params);
+  }
+
+  orchestratorTasksList(params: Params<"orchestrator.tasks_list">) {
+    return this.call("orchestrator.tasks_list", params);
+  }
+
   threadHandoff(params: Params<"thread.handoff">) {
     return this.call("thread.handoff", params);
   }

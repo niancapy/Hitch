@@ -881,7 +881,7 @@ async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_onl
     let scope = build_caller_scope(&bot, None);
     let orchestrator = a.state.orchestrator();
 
-    // === 1. GitWorktree via binding_id: runs in isolated real worktree, reports diff, redacts secrets, cleans up ===
+    // Remote writes must wait for 3B delivery protection.
     let wt_run = orchestrator
         .worker_spawn(
             &scope,
@@ -893,7 +893,21 @@ async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_onl
         )
         .await
         .unwrap();
-    let wt_report = orchestrator
+    let denied = orchestrator.worker_wait(&scope, &[wt_run.run_id], 10_000)
+        .await.unwrap().remove(0);
+    assert_eq!(denied.status, WorkerRunStatus::Failed);
+    assert!(denied.error_summary.unwrap().contains("3B delivery protection"));
+    assert_eq!(spawner.count.load(Ordering::SeqCst),0);
+    assert!(!repo_b.join("wt_change.txt").exists());
+
+    let local = b.state.orchestrator();
+    let wt_run = local.worker_spawn(&scope, WorkerSpawnRequest {
+        prompt: "edit worktree".into(),
+        target_mount_id: Some(MountId("mnt-b-git".into())),
+        adapter: Some(AdapterKind::Codex),
+        ..Default::default()
+    }).await.unwrap();
+    let wt_report = local
         .worker_wait(&scope, &[wt_run.run_id], 10_000)
         .await
         .unwrap()
@@ -929,18 +943,19 @@ async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_onl
 
     // === 2. GitWorktree on non-Git directory fails cleanly without spawning ===
     let before_count = spawner.count.load(Ordering::SeqCst);
-    let nongit_run = orchestrator
+    let nongit_run = local
         .worker_spawn(
             &scope,
             WorkerSpawnRequest {
                 prompt: "edit worktree".into(),
-                binding_id: Some(BindingId("bind-nongit".into())),
+                target_mount_id: Some(MountId("mnt-b-nongit".into())),
+                adapter: Some(AdapterKind::Codex),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-    let nongit_report = orchestrator
+    let nongit_report = local
         .worker_wait(&scope, &[nongit_run.run_id], 10_000)
         .await
         .unwrap()

@@ -120,6 +120,7 @@ pub trait WorkerExecutor: Send {
 }
 
 struct ActiveRun {
+    stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
     reply: Option<oneshot::Sender<String>>,
     persistence_error: Option<String>,
@@ -209,6 +210,40 @@ impl WorkerOrchestrator {
             active: Default::default(),
             changes: watch::channel(()).0,
         }
+    }
+
+    pub fn notify_change(&self) {
+        self.changes.send_replace(());
+    }
+
+    /// Register before polling the executor so cancellation can never miss a new process.
+    pub async fn track_dispatch<F, Fut>(&self, run: WorkerRunId, start: F) -> bool
+    where
+        F: FnOnce(oneshot::Receiver<()>) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send,
+    {
+        let mut active = self.active.lock().await;
+        if active.contains_key(&run) {
+            return false;
+        }
+        let (stop, cancel) = oneshot::channel();
+        let service = self.clone();
+        let key = run.clone();
+        let task = tokio::spawn(async move {
+            start(cancel).await;
+            service.active.lock().await.remove(&key);
+            service.notify_change();
+        });
+        active.insert(
+            run,
+            ActiveRun {
+                task,
+                stop: Some(stop),
+                reply: None,
+                persistence_error: None,
+            },
+        );
+        true
     }
 
     pub async fn worker_catalog(&self, scope: &CallerScope) -> Result<Vec<WorkerCatalogEntry>> {
@@ -363,9 +398,7 @@ impl WorkerOrchestrator {
             && let Some(mount) = self.storage.get_mount(mount_id)?
         {
             request.node_id = Some(mount.node_id);
-            request.workspace_strategy = request
-                .workspace_strategy
-                .or(Some(mount.strategy_kind));
+            request.workspace_strategy = request.workspace_strategy.or(Some(mount.strategy_kind));
         }
         let plan = self.plan(scope, request).await?;
         self.start(scope, plan, WorkerRunId(id()), ThreadId(id()))
@@ -423,6 +456,7 @@ impl WorkerOrchestrator {
         active.insert(
             run_id,
             ActiveRun {
+                stop: None,
                 task,
                 reply: None,
                 persistence_error: None,
@@ -731,6 +765,18 @@ impl WorkerOrchestrator {
     pub async fn worker_release(&self, scope: &CallerScope, id: &WorkerRunId) -> Result<()> {
         let mut active = self.active.lock().await;
         let mut run = self.authorized(scope, id)?;
+        if let Some(stop) = active.get_mut(id).and_then(|entry| entry.stop.take()) {
+            let _ = stop.send(());
+            let mut changes = self.changes.subscribe();
+            drop(active);
+            while self.active.lock().await.contains_key(id) {
+                changes
+                    .changed()
+                    .await
+                    .map_err(|_| OrchestratorError::Invalid("dispatch closed"))?;
+            }
+            return Ok(());
+        }
         if !matches!(
             run.status,
             WorkerRunStatus::Completed | WorkerRunStatus::Failed | WorkerRunStatus::Cancelled

@@ -420,7 +420,7 @@ impl GatewayState {
                 }
                 let call: RpcCall =
                     serde_json::from_value(req["call"].clone()).map_err(|_| invalid())?;
-                if matches!(call, RpcCall::MeshHandoff(_) | RpcCall::WorkspaceHandoff(_) | RpcCall::PtyExportExcerpt(_)) {
+                if matches!(call, RpcCall::MeshWorker(_) | RpcCall::OrchestratorTasksList(_) | RpcCall::OrchestratorHoldSet(_) | RpcCall::MeshHandoff(_) | RpcCall::WorkspaceHandoff(_) | RpcCall::PtyExportExcerpt(_)) {
                     return Err(error(403, "Manual interaction required"));
                 }
                 if matches!(call, RpcCall::PtyRemove(_) | RpcCall::ThreadDelete(_)) {

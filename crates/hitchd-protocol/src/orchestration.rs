@@ -356,3 +356,65 @@ pub struct WorkspaceHandoffResult {
     pub handoff_id: Option<String>,
     pub handoff_context: WorkspaceHandoffSummary,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct OrchestratorTasksListParams {
+    pub parent_thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct OrchestratorHoldSetParams {
+    pub parent_thread_id: ThreadId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+    pub hold: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestrationTaskStatus {
+    Blocked,
+    Ready,
+    Dispatched,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerReachability {
+    Reachable,
+    Unreachable,
+    Unverifiable,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct OrchestrationTask {
+    pub task_id: String,
+    pub deps: Vec<String>,
+    pub dispatch_id: String,
+    pub run_id: WorkerRunId,
+    pub node_id: NodeId,
+    pub target_mount_id: Option<MountId>,
+    pub status: OrchestrationTaskStatus,
+    pub reason: Option<String>,
+    pub attempt: u32,
+    pub failure_streak: u8,
+    pub circuit_broken: bool,
+    pub reachability: WorkerReachability,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct OrchestratorSnapshot {
+    pub parent_thread_id: ThreadId,
+    pub hold: bool,
+    pub tasks: Vec<OrchestrationTask>,
+    pub runs: Vec<WorkerRunSummary>,
+}

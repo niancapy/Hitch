@@ -59,6 +59,17 @@ pub trait EndpointSpawner: Send + Sync {
     }
 }
 
+pub(super) fn attach_proxy(config: &mut AcpSessionConfig, tools: &BotToolBroker, name: &str) -> RpcResult<()> {
+    if config.adapter != AdapterKind::BuiltinPi {
+        config.mcp_servers.push(json!({
+            "name":name,"command":std::env::current_exe().map_err(internal)?.to_str().ok_or_else(invalid)?,
+            "args":["tool-proxy","--url",tools.url(),"--token-env",HITCH_TOOL_BROKER_TOKEN],
+            "env":[{"name":HITCH_TOOL_BROKER_TOKEN,"value":tools.token()}]
+        }));
+    }
+    Ok(())
+}
+
 pub(super) struct DefaultSpawner;
 
 #[async_trait]
@@ -232,7 +243,7 @@ pub(super) struct Session {
     pub(super) last_idle_since: Mutex<Option<Instant>>,
     thread_compaction_mark: Mutex<String>,
     spawned: Mutex<Option<SpawnedConfig>>,
-    pub(super) tool_broker: Mutex<Option<(BotToolBroker, Arc<BotToolRouter>)>>,
+    pub(super) tool_broker: Mutex<Option<(BotToolBroker, Option<Arc<BotToolRouter>>)>>,
     admission: Arc<RwLock<()>>,
     active: Mutex<Option<Active>>,
 }
@@ -611,20 +622,18 @@ impl GatewayState {
             self.registry.config().config_revision,
             mind_access_mode,
         );
-        // Worker launches use session_config directly, never this verified BotHome path.
-        let broker = if self.bots_enabled && config.adapter != AdapterKind::SystemPi {
-            BotToolRouter::start(self, thread, mind_access_mode).await?
+        let broker = if config.adapter == AdapterKind::SystemPi {
+            None
+        } else if thread.thread_kind == ThreadKind::Direct && thread.bot_id.is_none()
+            && !self.remote(&thread.origin_node_id) {
+            Some((self.direct_broker(thread).await?, None))
+        } else if self.bots_enabled {
+            BotToolRouter::start(self, thread, mind_access_mode).await?.map(|(b, r)| (b, Some(r)))
         } else {
             None
         };
-        if let Some((tools, _)) = &broker
-            && config.adapter != AdapterKind::BuiltinPi
-        {
-            config.mcp_servers.push(json!({
-                "name":"hitch","command":std::env::current_exe().map_err(internal)?.to_str().ok_or_else(invalid)?,
-                "args":["tool-proxy","--url",tools.url(),"--token-env",HITCH_TOOL_BROKER_TOKEN],
-                "env":[{"name":HITCH_TOOL_BROKER_TOKEN,"value":tools.token()}]
-            }));
+        if let Some((tools, _)) = &broker {
+            attach_proxy(&mut config, tools, "hitch")?;
         }
         // A standby has already captured an empty MCP configuration.
         *endpoint = Some(
@@ -878,7 +887,11 @@ impl GatewayState {
         };
         let effective_mode = mode_override.unwrap_or_else(|| *session.mode.lock().unwrap());
         let user_message = !matches!(prompt, Prompt::Handoff(..));
-        let append_user_message = user_message && !matches!(prompt, Prompt::StoredBotDm(_));
+        let feedback = match &prompt {
+            Prompt::WorkerFeedback(_, batch) => Some(batch.clone()),
+            _ => None,
+        };
+        let append_user_message = user_message && feedback.is_none() && !matches!(prompt, Prompt::StoredBotDm(_));
         let resident = self.bots_enabled
             && user_message
             && thread.thread_kind == ThreadKind::BotHome
@@ -969,12 +982,20 @@ impl GatewayState {
                     let mut frozen = overrides.frozen_config.clone().unwrap_or_default();
                     frozen.permission_mode =
                         Some(super::lody::canonical_permission_mode(effective_mode).into());
-                    let turn_started_payload = json!(TurnStartedPayload {
+                    let mut turn_started_payload = json!(TurnStartedPayload {
                         has_checkpoint: Some(has_checkpoint),
                         queue_id: overrides.queue_id.clone(),
                         frozen_config: Some(frozen),
                         continuation: overrides.is_continuation.then_some(true),
                     });
+                    if let Some(batch) = &feedback {
+                        state.authorize_parent(&thread.thread_id)?;
+                        state.check_quota(&thread.adapter)?;
+                        turn_started_payload["source"] = json!("worker_feedback");
+                        turn_started_payload["batch_id"] = batch["batch_id"].clone();
+                        turn_started_payload["watermarks"] = batch["watermarks"].clone();
+                        turn_started_payload["text"] = json!(text);
+                    }
                     hub.append(
                         &thread.thread_id,
                         &id,
@@ -996,9 +1017,11 @@ impl GatewayState {
                         hub.append(&thread.thread_id, &id, Kind::UserMessage, &user_payload)
                             .map_err(|err| state.diagnostic("Record user message", err))?;
                     }
-                    hub.storage
-                        .update_thread_status(&thread.thread_id, ThreadStatus::Running, now_ms())
-                        .map_err(|err| state.diagnostic("Start turn", err))?;
+                    if feedback.is_none() {
+                        hub.storage
+                            .update_thread_status(&thread.thread_id, ThreadStatus::Running, now_ms())
+                            .map_err(|err| state.diagnostic("Start turn", err))?;
+                    }
                     Ok::<_, JsonRpcError>((text, wire_text, injected_mind))
                 };
                 let prepared = prepare().inspect_err(|_| {
