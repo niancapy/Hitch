@@ -784,6 +784,11 @@ async fn worker_drop_reopen_and_corrupt_artifact_never_prune() {
     assert!(root.exists());
     s.db(|tx| Ok(tx.execute("UPDATE worker_dispatches SET state='completed'", [])?))
         .unwrap();
+    let busy = s
+        .claim_root(&root, ThreadId("another-session".into()))
+        .unwrap();
+    assert!(s.prune_after_ack(&o.id(), &json!(artifact)).await.is_err());
+    drop(busy);
     assert!(s.prune_after_ack(&o.id(), &Value::Null).await.is_err());
     assert!(root.exists());
     for (len, hash) in [(1, artifact.sha256_hex.clone()), (0, "0".repeat(64))] {
@@ -830,4 +835,109 @@ async fn worker_drop_reopen_and_corrupt_artifact_never_prune() {
         std::fs::read_to_string(root.join("note")).unwrap(),
         "recovery"
     );
+}
+
+#[test]
+fn worker_missing_push_cannot_block_terminal_receipt_or_unlock_dependents() {
+    let (_tmp, s, mut o) = fixture();
+    let peer = NodeId("remote".into());
+    let mount = MountId("remote-tree".into());
+    s.hub
+        .storage
+        .upsert_project(&serde_json::from_value(json!({"project_id":"p","name":"Test"})).unwrap())
+        .unwrap();
+    s.hub.storage.upsert_mount(&serde_json::from_value(json!({"mount_id":mount,"project_id":"p","node_id":peer,"role":"primary-dev","local_path":"remote","strategy_kind":"git_worktree"})).unwrap()).unwrap();
+    o.spec.node = peer.clone();
+    o.spec.mount = Some(mount.clone());
+    o.spec.project = Some(ProjectId("p".into()));
+    o.spec.strategy = Some(WorkspaceStrategyKind::GitWorktree);
+    o.spec.delivery_mode = Some(WorkerDeliveryMode::Patch);
+    s.submit(o.clone(), vec![]).unwrap();
+    let mut dep = o.clone();
+    dep.spec.task_id = "dep".into();
+    s.submit(dep, vec![o.spec.task_id.clone()]).unwrap();
+    s.claim_orders(0).unwrap();
+    let mut meta = s
+        .artifacts()
+        .unwrap()
+        .store_artifact(
+            peer.clone(),
+            None,
+            Some(o.spec.parent.clone()),
+            &format!("{}.patch", o.run().0),
+            "text/x-diff",
+            b"hello",
+            now_ms(),
+        )
+        .unwrap();
+    meta.sha256_hex = "0".repeat(64);
+    let tree = WorkerDelivery {
+        run_id: o.run(),
+        exec_node_id: peer.clone(),
+        mount_id: mount,
+        branch: format!("hitch-worker-{}", o.run().0),
+        worktree_path_ref: format!("worker-{}", o.run().0),
+        retained: true,
+        baseline_sha: Some("a".repeat(40)),
+        commit_sha: None,
+        artifact: Some(meta),
+        verified: true,
+        omitted: vec![],
+    };
+    assert_eq!(
+        s.receive_feedback(
+            &peer,
+            &o.id(),
+            2,
+            o.report(WorkerRunStatus::Completed),
+            false
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        s.receive_change(
+            &peer,
+            &o.id(),
+            1,
+            o.run(),
+            Box::new(feedback::Change::Tree(tree))
+        )
+        .unwrap(),
+        2
+    );
+    assert!(s.delivery_ack(&peer, &o.id(), 2).unwrap()["verified_artifact"].is_null());
+    let snap = s.orchestration_snapshot(&o.spec.parent, None).unwrap();
+    let task = snap.tasks.iter().find(|t| t.run_id == o.run()).unwrap();
+    assert_eq!(task.status, OrchestrationTaskStatus::Failed);
+    assert!(!task.delivery.as_ref().unwrap().verified);
+    assert!(task.delivery.as_ref().unwrap().retained);
+    assert!(s.claim_orders(0).unwrap().is_empty());
+}
+
+#[test]
+fn worker_dispatch_and_verification_reject_legacy_gate_protocol() {
+    let (_tmp, _s, o) = fixture();
+    for command in [
+        scheduler::Command::Submit {
+            dispatch_id: o.id(),
+            order: Box::new(o.clone()),
+            expires_ms: now_ms() + 1000,
+        },
+        scheduler::Command::Verify {
+            dispatch_id: o.id(),
+            payload_digest: digest(&o),
+            delivery: false,
+        },
+    ] {
+        let mut wire = json!(command);
+        let legacy = wire["op"]
+            .as_str()
+            .unwrap()
+            .strip_suffix("_v2")
+            .unwrap()
+            .to_owned();
+        wire["op"] = json!(legacy);
+        assert!(serde_json::from_value::<scheduler::Command>(wire).is_err());
+    }
 }

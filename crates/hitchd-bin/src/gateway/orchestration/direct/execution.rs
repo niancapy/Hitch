@@ -120,6 +120,7 @@ impl BotToolHandler for Reporter {
                 )? == 1,
             )?;
             if let Some(q) = &report.pending_question {
+                gates::check_mount(tx, &order.run())?;
                 let card = order.question_card(q, question.unwrap());
                 change(tx, order, self.turn, Change::Gate(card))?;
                 record(tx, order, self.turn, report, false)?;
@@ -423,6 +424,22 @@ impl GatewayState {
         self.validate_worker_target(s)?;
         self.registry.ensure_enabled(&s.adapter).map_err(disabled)?;
         self.check_quota(&s.adapter)?;
+        self.require_worker_scope(&o.run())?;
+        if let Some(mount) = &s.mount {
+            let source = self
+                .hub
+                .storage
+                .get_mount(mount)
+                .map_err(internal)?
+                .ok_or_else(invalid)?;
+            let root = Path::new(&source.local_path)
+                .canonicalize()
+                .map_err(internal)?;
+            self.db(|tx| validate(tx.execute(
+                "UPDATE worker_scopes SET root_hash=?2 WHERE run_id=?1 AND (root_hash IS NULL OR root_hash=?2)",
+                params![o.run().0, digest(root.as_os_str().as_encoded_bytes())],
+            )? == 1))?;
+        }
         let resume_tree = turn > 1 && s.strategy == Some(WorkspaceStrategyKind::GitWorktree);
         if turn == 1 && s.strategy == Some(WorkspaceStrategyKind::GitWorktree) {
             self.reserve_tree(o, turn)?;
@@ -474,8 +491,6 @@ impl GatewayState {
             }
             let identity = digest((source, tree, std::fs::read(git).map_err(internal)?));
             self.db(|tx| validate(tx.execute("UPDATE worker_dispatches SET tree_identity=?2 WHERE dispatch_id=?1 AND state='running' AND (turn=1 OR tree_identity=?2)", params![o.id(),identity])? == 1))?;
-        }
-        if s.strategy == Some(WorkspaceStrategyKind::GitWorktree) {
             self.pin_tree(o, turn).await?;
         }
         let mut text = s.prompt.clone();
@@ -534,7 +549,10 @@ impl GatewayState {
                 )
             })?;
         }
+        self.require_worker_scope(&o.run())?;
+        let mut delivery_guard = None;
         let control = DispatchControl {
+            delivery_guard: &mut delivery_guard,
             tools: broker.as_ref(),
             cancel,
             settled: &mut settled,

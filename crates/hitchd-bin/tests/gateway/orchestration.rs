@@ -272,15 +272,23 @@ async fn direct_without_bots_dag_reports_and_sleep() {
             .is_err()
     );
     assert!(child.finish.is_closed());
+    let card = &m.tool("worker_list", json!({})).await["tasks"][0]["pending_gate"];
+    assert_eq!(card["request_id"], *q);
     m.reject(
         "worker_reply",
-        json!({"run_id":a["run_id"],"question_id":"stale","reply":"no"}),
+        json!({"run_id":a["run_id"],"question_id":"stale","content_id":card["content_id"],"reply":"no"}),
+        "question_mismatch",
+    )
+    .await;
+    m.reject(
+        "worker_reply",
+        json!({"run_id":a["run_id"],"question_id":q,"reply":"blue"}),
         "question_mismatch",
     )
     .await;
     m.tool(
         "worker_reply",
-        json!({"run_id":a["run_id"],"question_id":q,"reply":"blue"}),
+        json!({"run_id":a["run_id"],"question_id":q,"content_id":card["content_id"],"reply":"blue"}),
     )
     .await;
     let resumed = turn(&mut rx).await;
@@ -455,11 +463,12 @@ async fn worker_remote_reconnect_replays_only_receipts() {
     })
     .await
     .unwrap();
+    let card = gate(&mut ws, &id, &Value::Null).await;
     assert_eq!(
         tools
             .tool(
                 "worker_reply",
-                json!({"run_id":asking["run_id"],"question_id":question,"reply":"continue here"})
+                json!({"run_id":asking["run_id"],"question_id":question,"content_id":card["content_id"],"reply":"continue here"})
             )
             .await["replied"],
         true
@@ -476,6 +485,10 @@ async fn worker_remote_reconnect_replays_only_receipts() {
     status(&mut ws, &id, "ask-then-cancel", "cancelled").await;
     let accepted = tools.tool("worker_spawn", request.clone()).await;
     let child = turn(&mut remote).await;
+    assert_eq!(
+        ask_permission(&child).await.unwrap(),
+        AcpPermissionResolution::RejectOnce { reason: None }
+    );
     let replay = tools.tool("worker_spawn", request).await;
     assert_eq!(accepted["run_id"], replay["run_id"]);
     assert!(accepted["dispatch_id"].is_string());
@@ -623,7 +636,8 @@ async fn worker_local_worktree_preserved_through_question_and_terminal() {
     let question = tools
         .tool("worker_inspect", json!({"run_id":run["run_id"]}))
         .await;
-    tools.tool("worker_reply",json!({"run_id":run["run_id"],"question_id":question["pending_question"]["question_id"],"reply":"yes"})).await;
+    let card = gate(&mut ws, &id, &Value::Null).await;
+    tools.tool("worker_reply",json!({"run_id":run["run_id"],"question_id":question["pending_question"]["question_id"],"content_id":card["content_id"],"reply":"yes"})).await;
     let resumed = turn(&mut rx).await;
     assert_eq!(child.root, resumed.root);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
@@ -836,7 +850,7 @@ async fn worker_remote_live_permission_only_once_and_reject_continues() {
         assert_eq!(card["run_id"], run["run_id"]);
         assert_eq!(card["content_id"].as_str().unwrap().len(), 64);
         let params = json!({"parent_thread_id":id,"dispatch_id":run["dispatch_id"],"run_id":run["run_id"],"request_id":card["request_id"],"content_id":card["content_id"],"decision":if choice=="revoked" {"allow_once"}else{choice}});
-        tools.reject("worker_reply",json!({"run_id":run["run_id"],"question_id":card["request_id"],"reply":"allow_once"}),"question_mismatch").await;
+        tools.reject("worker_reply",json!({"run_id":run["run_id"],"question_id":card["request_id"],"content_id":card["content_id"],"reply":"allow_once"}),"question_mismatch").await;
         for field in ["run_id", "dispatch_id", "content_id", "request_id"] {
             let mut wrong = params.clone();
             wrong[field] = if field == "content_id" && previous.is_string() {
@@ -857,10 +871,15 @@ async fn worker_remote_live_permission_only_once_and_reject_continues() {
                 .delete_mount(&MountId("exclusive".into()))
                 .unwrap();
             assert_eq!(
-                call(&mut ws, "orchestrator.gate_resolve", params).await["error"]["code"],
+                call(&mut ws, "orchestrator.gate_resolve", params.clone()).await["error"]["code"],
                 403
             );
             assert!(!live.is_finished());
+            peer.hub.storage.upsert_mount(&serde_json::from_value(json!({"mount_id":"exclusive","project_id":"project","node_id":peer.node,"role":"primary-dev","local_path":child.root,"strategy_kind":"in_place_exclusive"})).unwrap()).unwrap();
+            assert_eq!(
+                call(&mut ws, "orchestrator.gate_resolve", params).await["error"]["code"],
+                403
+            );
             let result=call(&mut ws,"orchestrator.task_cancel",json!({"parent_thread_id":id,"run_id":run["run_id"],"dispatch_id":run["dispatch_id"]})).await;
             assert_eq!(result["result"]["cancelled"], true, "{result}");
             assert_ne!(live.await.unwrap(), AcpPermissionResolution::AllowOnce);
@@ -883,6 +902,26 @@ async fn worker_remote_live_permission_only_once_and_reject_continues() {
         assert!(!child.finish.is_closed());
     }
     status(&mut ws, &id, "permission", "cancelled").await;
+    let mut request = task("rebound");
+    request["target_mount_id"] = json!("exclusive");
+    tools.tool("worker_spawn", request).await;
+    let child = turn(&mut remote).await;
+    let mut mount = peer
+        .hub
+        .storage
+        .get_mount(&MountId("exclusive".into()))
+        .unwrap()
+        .unwrap();
+    mount.local_path = peer.dir.path().display().to_string();
+    peer.hub.storage.upsert_mount(&mount).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), ask_permission(&child))
+            .await
+            .unwrap()
+            .unwrap(),
+        AcpPermissionResolution::RejectOnce { reason: None }
+    );
+    child.finish.send(()).unwrap();
 }
 
 #[tokio::test]
@@ -1044,7 +1083,7 @@ async fn worker_panel_events_escalation_and_hold_cancellation() {
     tools
         .reject(
             "worker_reply",
-            json!({"run_id":run["run_id"],"question_id":card["request_id"],"reply":"proceed"}),
+            json!({"run_id":run["run_id"],"question_id":card["request_id"],"content_id":card["content_id"],"reply":"proceed"}),
             "question_mismatch",
         )
         .await;

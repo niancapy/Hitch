@@ -108,7 +108,7 @@ fn migration_and_thread_roundtrip() {
             |row| row.get::<_, i64>(0)
         )
         .unwrap(),
-        35
+        36
     );
     assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_oplog_hlc', 'idx_ssh_canonical_dedup')", [], |row| row.get::<_,i64>(0)).unwrap(), 2);
     conn.execute_batch("PRAGMA user_version=16").unwrap();
@@ -162,6 +162,9 @@ fn v14_orchestration_migration_is_atomic_and_reopens_without_gateway() {
                     "worker_feedback_inbox",
                     "worker_feedback_outbox",
                     "parent_wakeup_batches",
+                    "worker_gates",
+                    "worker_deliveries",
+                    "worker_scopes",
                 ][..],
             ),
             (
@@ -169,6 +172,8 @@ fn v14_orchestration_migration_is_atomic_and_reopens_without_gateway() {
                 &[
                     "accept_worker_feedback",
                     "protect_worker_fence",
+                    "revoke_worker_pair",
+                    "revoke_worker_mount",
                     "report_unverified_exit",
                 ],
             ),

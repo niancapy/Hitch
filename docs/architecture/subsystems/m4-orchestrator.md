@@ -54,12 +54,14 @@ quota.status_get 与 quota.cooldown_clear 省略 target_node_id 时查询本机�
 
 ## 3B · 跨机问答与交付
 
-[迁移 0015](../../../crates/hitchd-storage/migrations/0015_worker_gates_delivery.sql) 在原迁移事务内建立 worker_gates、worker_deliveries 和索引，推进 user_version 到 15。执行端在写卡片、答复或工作树引用的同一事务追加有序回执。父宿主按原有连续水位投影与去重，历史尝试的树仍以 Run 为键保留。
+[迁移 0015](../../../crates/hitchd-storage/migrations/0015_worker_gates_delivery.sql) 在原迁移事务内建立 worker_scopes、worker_gates、worker_deliveries 和索引，推进 user_version 到 15。执行端在写卡片、答复或工作树引用的同一事务追加有序回执。父宿主按原有连续水位投影与去重，历史尝试的树仍以 Run 为键保留。
+
+派单和反查分别使用 submit_v2 与 verify_v2，旧端在接单前拒绝不兼容的命令。父端提交、执行端接单时各自绑定 Run 授权，执行端在准备工作区前固定挂载规范路径摘要。挂载换址、配置换版、撤销挂载或解除配对会删除授权，重建同名挂载不会恢复。取消仍按原派发身份处理。
 
 ### 人工门禁
 
-- [请求处理](../../../crates/hitchd-bin/src/gateway/orchestration/direct/gates.rs) 将请求类型、版本、派发、Run、请求 ID、设备、引擎、动作、影响范围、选项和有效期纳入 content_id。权限还绑定原始工具输入和 ACP 选项 ID，卡片仅展示脱敏值。同一 Run 同时最多一张待答卡。普通问题到期后由执行端换版，旧版存量问题转人工。权限只有原 ACP 请求仍在等待才可重新提请，执行宿主重启时作废并保留退出围栏。
-- worker_ask 接收 prompt 和可选 options。escalate、irreversible、requires_permission、out_of_scope 任一为真，或给出 action、impact 时必须人工答复。父协调者通过 worker_list 获取当前版本，使用 worker_reply 传 run_id、question_id、content_id 和 reply，或传 escalate=true 交给人工。首次普通问题兼容仅传 question_id 和 run_id 的旧调用，换版后必须显式传当前 content_id。工具权限从不写进普通问答邮箱。
+- [请求处理](../../../crates/hitchd-bin/src/gateway/orchestration/direct/gates.rs) 将请求类型、版本、派发、Run、请求 ID、设备、引擎、动作、影响范围、选项和有效期纳入 content_id。权限还绑定原始工具输入和 ACP 选项 ID，卡片仅展示脱敏值。路径按目录组件校验，工作区外部或无法确认的路径显示隐去标记。同一 Run 同时最多一张待答卡。普通问题到期后由执行端换版，旧版存量问题转人工。权限只有原 ACP 请求仍在等待才可重新提请，执行宿主重启时作废并保留退出围栏。
+- worker_ask 接收 prompt 和可选 options。escalate、irreversible、requires_permission、out_of_scope 任一为真，或给出 action、impact 时必须人工答复。父协调者通过 worker_list 获取当前版本，使用 worker_reply 传 run_id、question_id、content_id 和 reply，或传 escalate=true 交给人工。缺少 content_id 的调用一律拒绝。工具权限从不写进普通问答邮箱。
 - 人工通过 orchestrator.gate_resolve 传 parent_thread_id、dispatch_id、run_id、request_id、content_id、decision 和可选 target_node_id。业务卡使用 reply 决策和 reply 字段，选项非空时必须精确命中。权限卡仅接受原请求提供的 allow_once 或 reject_once。父宿主逐次验证控制者、配对、父线程和挂载，执行端校验原派发来源、租约、挂载和版本。写事务只消费仍然待答的卡片，提交后向内存中匹配的 oneshot 交付一次。过期、错答和重复决策返回 409，越权返回 403。断线时只保留请求，禁止自动批准。权限卡五分钟换版，业务卡一天换版。
 
 ### 工作树与产物
@@ -69,10 +71,10 @@ quota.status_get 与 quota.cooldown_clear 省略 target_node_id 时查询本机�
 | worker_spawn 的 delivery_mode | 结果与保留条件 |
 | --- | --- |
 | keep_worktree（Git 默认） | 原地保留，凭 exec_node_id、mount_id、worktree_path_ref 和 branch 接手。 |
-| patch | 比较基线与索引和工作区，生成 unified diff。二进制、未跟踪、敏感、超过 1 MiB 的文件以及超出 8 MiB 总额度的部分写入 omitted。敏感名称隐藏。 |
-| commit | 在已授权的隔离分支提交已跟踪改动。若索引与工作区存在部分暂存等冲突则保留现场并失败。按原分支尖端条件更新具名引用，记录 baseline_sha 和 commit_sha，保留本地分支与工作树。 |
+| patch | 比较基线与索引和工作区，生成 unified diff。二进制、未跟踪、敏感、超过 1 MiB 的文件以及超出 8 MiB 总额度的部分写入 omitted。敏感名称隐藏。遗漏超过 128 项时交付失败并保留工作树。 |
+| commit | 在已授权的隔离分支提交已跟踪改动。若待写入内容命中凭证过滤，或索引与工作区存在部分暂存等冲突，则保留现场并失败。按原分支尖端条件更新具名引用，记录 baseline_sha 和 commit_sha，保留本地分支与工作树。 |
 
-补丁按 parent_thread_id 存入 run_artifacts，worker_deliveries 将其关联到 task_id 和 run_id。独立的 mesh.push_artifact 在源端读取、目标端写入及回读时按 byte_size 和 sha256_hex 校验，mesh.list_artifacts 只返回元数据。仅当接收端确认成功终态及同一完整产物，且执行端复验无遗漏、无本地新提交、无脏文件、忽略文件或未跟踪文件时，才可安全移除临时树。清理失败保持 retained，禁止强删。
+补丁按 parent_thread_id 存入 run_artifacts，worker_deliveries 将其关联到 task_id 和 run_id。独立的 mesh.push_artifact 在源端读取、目标端写入及回读时按 byte_size 和 sha256_hex 校验，mesh.list_artifacts 只返回元数据。仅当接收端确认成功终态及同一完整产物，且执行端复验无遗漏、无本地新提交、无脏文件、忽略文件或未跟踪文件时，才可安全移除临时树。产物生成沿用执行时的工作区锁，清理前重新独占，抢锁失败保持 retained。产物回执按顺序入库，即使缓存缺失或校验不符也要推进回执序号，任务按交付失败结算，禁止解锁依赖或清理。
 
 ### 父线程面板
 

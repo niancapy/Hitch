@@ -32,6 +32,17 @@ pub struct WorktreeManager {
     pub redactor: SecretRedactor,
 }
 
+pub fn worker_path_label<'a>(root: &Path, path: &'a Path) -> &'a str {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    if relative.as_os_str().is_empty() {
+        return ".";
+    }
+    if checked_path(root, relative, false).is_err() {
+        return "[outside or unverified path]";
+    }
+    relative.to_str().unwrap_or("[unverified path]")
+}
+
 fn safe_name(name: &str) -> Result<String> {
     if name.is_empty() || name.contains(['/', '\\', ':']) || name.contains("..") {
         return Err(WorkspaceError::UnsafePath);
@@ -212,7 +223,13 @@ impl WorktreeManager {
                     path,
                     false,
                 )?;
+                self.check_commit_bytes(&fs::read(
+                    repo.workdir().ok_or(WorkspaceError::UnsafePath)?.join(path),
+                )?)?;
                 index.add_path(path)?;
+            }
+            if let Some(entry) = index.get_path(path, 0) {
+                self.check_commit_bytes(repo.find_blob(entry.id)?.content())?;
             }
         }
         let tree = repo.find_tree(index.write_tree()?)?;
@@ -229,6 +246,14 @@ impl WorktreeManager {
         repo.reference_matching(&branch, commit, true, parent.id(), "Worker delivery")?;
         index.write()?;
         Ok(commit.to_string())
+    }
+
+    fn check_commit_bytes(&self, bytes: &[u8]) -> Result<()> {
+        let text = String::from_utf8_lossy(bytes);
+        if self.redactor.redact_credentials(&text) != text {
+            return Err(WorkspaceError::UnsafePath);
+        }
+        Ok(())
     }
 
     pub fn worker_patch(
@@ -290,6 +315,10 @@ impl WorktreeManager {
             } else {
                 "binary"
             };
+            // Omission metadata shares the bounded receipt frame with the task report.
+            if omitted.len() == 128 {
+                return Err(WorkspaceError::WorktreeBusy);
+            }
             omitted.push(WorkerOmission {
                 path: if sensitive {
                     "[REDACTED]".into()
@@ -320,22 +349,30 @@ impl WorktreeManager {
         {
             return Err(WorkspaceError::WorktreeBusy);
         }
-        self.remove_worktree(name)
+        self.prune_clean(name, true)
     }
 
-    /// Remove only a clean managed checkout. Preserve a branch that gained commits.
+    /// Explicit removal is for user-managed trees. Worker trees require a delivery ACK.
     pub fn remove_worktree(&self, name: &str) -> Result<()> {
+        if name.starts_with("worker-") {
+            return Err(WorkspaceError::WorktreeBusy);
+        }
+        self.prune_clean(name, false)
+    }
+
+    fn prune_clean(&self, name: &str, worker: bool) -> Result<()> {
         let linked = self.linked(name)?;
         let branch = format!("hitch-{}", safe_name(name)?);
         let repo = Repository::open(&self.source)?;
         let tree = repo.find_worktree(&branch)?;
         let initial = fs::read_to_string(linked.path().join("hitch-created"))?;
-        if !matches!(tree.is_locked()?, WorktreeLockStatus::Unlocked)
+        if (worker && linked.head()?.peel_to_commit()?.id().to_string() != initial)
+            || !matches!(tree.is_locked()?, WorktreeLockStatus::Unlocked)
             || !linked
                 .statuses(Some(
                     StatusOptions::new()
                         .include_untracked(true)
-                        .include_ignored(false),
+                        .include_ignored(worker),
                 ))?
                 .is_empty()
         {

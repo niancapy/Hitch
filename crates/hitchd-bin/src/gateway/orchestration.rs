@@ -597,19 +597,19 @@ pub(in crate::gateway) struct AttemptReport {
 }
 
 struct WorkerWorkspace {
-    _guard: runtime::WorkspaceGuard,
+    guard: runtime::WorkspaceGuard,
     root: PathBuf,
     baseline: Baseline,
 }
 
 impl WorkerWorkspace {
-    async fn fill_changes(self, report: &mut AttemptReport) -> RpcResult<()> {
+    async fn fill_changes(self, report: &mut AttemptReport) -> RpcResult<runtime::WorkspaceGuard> {
         let (files, stats) = tokio::task::spawn_blocking(move || self.baseline.changes(&self.root))
             .await
             .map_err(internal)??;
         report.files = files;
         report.stats = Some(stats);
-        Ok(())
+        Ok(self.guard)
     }
 }
 
@@ -692,6 +692,7 @@ fn child_registry(registry: &NodeAgentRegistry) -> NodeAgentRegistry {
 }
 
 struct DispatchControl<'a> {
+    delivery_guard: &'a mut Option<runtime::WorkspaceGuard>,
     tools: Option<&'a hitchd_acp::tool_broker::BotToolBroker>,
     cancel: &'a mut oneshot::Receiver<()>,
     settled: &'a mut oneshot::Receiver<bool>,
@@ -721,7 +722,7 @@ impl GatewayState {
                 .await
                 .map_err(internal)??;
             *workspace = Some(WorkerWorkspace {
-                _guard: guard,
+                guard,
                 root: root.to_owned(),
                 baseline,
             });
@@ -797,9 +798,9 @@ impl GatewayState {
                     Ok(launch.stream.then_some(event))
                 },
             );
-            if let Some(c) = control {
+            if let Some(c) = control.as_mut() {
                 let settle = async {
-                    match c.settled.await {
+                    match (&mut *c.settled).await {
                         Ok(true) => (),
                         // A done report can precede the adapter's final model round trip.
                         Ok(false) => tokio::time::sleep(std::time::Duration::from_secs(60)).await,
@@ -814,7 +815,7 @@ impl GatewayState {
                 };
                 tokio::select! {
                     biased;
-                    _ = c.cancel => stopped(),
+                    _ = &mut *c.cancel => stopped(),
                     result = drive => result,
                     _ = settle, if c.tools.is_some() => stopped(),
                 }
@@ -854,7 +855,10 @@ impl GatewayState {
             result.stop_reason,
             AcpStopReason::EndTurn | AcpStopReason::MaxTokens
         ) {
-            workspace.take().unwrap().fill_changes(&mut report).await?;
+            let guard = workspace.take().unwrap().fill_changes(&mut report).await?;
+            if let Some(c) = control {
+                *c.delivery_guard = Some(guard);
+            }
         }
         Ok((result, report))
     }

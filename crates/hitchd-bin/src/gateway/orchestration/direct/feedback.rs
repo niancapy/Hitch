@@ -47,7 +47,10 @@ impl Change {
                         && card.options.iter().all(|v| v.len() <= 512)
                         && (card.kind != WorkerGateKind::Permission || card.requires_human),
                 )?;
-                tx.execute("INSERT INTO worker_gates(run_id,content_id,card,mount_scope) VALUES(?1,?2,?3,?4)",params![run.0,card.content_id,serde_json::to_string(&card)?,gates::mount_scope(tx,&o.spec)?])?;
+                tx.execute(
+                    "INSERT INTO worker_gates(run_id,content_id,card) VALUES(?1,?2,?3)",
+                    params![run.0, card.content_id, serde_json::to_string(&card)?],
+                )?;
             }
             Self::Answer { content_id, answer } => {
                 validate(tx.execute("UPDATE worker_gates SET answer=?3 WHERE run_id=?1 AND content_id=?2 AND answer IS NULL",
@@ -259,7 +262,10 @@ impl GatewayState {
                 }
             }
             Change::Answer { answer, .. } => *answer = self.redactor.redact_str(answer),
-            Change::Tree(tree) => self.verify_received_tree(peer, id, tree)?,
+            Change::Tree(tree) => {
+                // An invalid cache must not leave a permanent gap ahead of the terminal report.
+                tree.verified = self.verify_received_tree(peer, id, tree)?;
+            }
         }
         self.receive_delivery(peer, id, seq, Delivery::Update { run_id, update })
     }
@@ -360,7 +366,16 @@ impl GatewayState {
                     .optional()?
             {
                 let (wake, stop) = match serde_json::from_str::<Delivery>(&payload)? {
-                    Delivery::Report(receipt) => {
+                    Delivery::Report(mut receipt) => {
+                        if receipt.report.status == WorkerRunStatus::Completed
+                            && order.spec.delivery_mode == Some(WorkerDeliveryMode::Patch)
+                            && !tx.query_row("SELECT EXISTS(SELECT 1 FROM worker_deliveries WHERE run_id=?1
+                                AND json_extract(delivery,'$.verified')=1)", [order.run().0], |r| r.get::<_,bool>(0))? {
+                            receipt.report.status = WorkerRunStatus::Failed;
+                            receipt.report.error_summary = Some("Patch verification failed; worktree retained".into());
+                            tx.execute("UPDATE worker_feedback_inbox SET payload=?4 WHERE exec_node_id=?1 AND dispatch_id=?2 AND seq=?3",
+                                params![peer.0,id,high+1,serde_json::to_string(&receipt)?])?;
+                        }
                         let terminal = matches!(receipt.report.status, WorkerRunStatus::Failed
                             | WorkerRunStatus::Completed | WorkerRunStatus::Cancelled);
                         (advance(tx, &order, &receipt)?, terminal)

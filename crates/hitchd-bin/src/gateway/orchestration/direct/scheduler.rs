@@ -25,11 +25,13 @@ impl Default for Scheduler {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Command {
+    #[serde(rename = "submit_v2")]
     Submit {
         dispatch_id: String,
         order: Box<Order>,
         expires_ms: i64,
     },
+    #[serde(rename = "verify_v2")]
     Verify {
         dispatch_id: String,
         payload_digest: String,
@@ -167,6 +169,7 @@ impl GatewayState {
             return Err(error(403, "Invalid dispatch grant"));
         }
         self.validate_worker_target(s)?;
+        self.require_worker_scope(&order.run())?;
         self.registry
             .ensure_enabled(&parent.adapter)
             .map_err(disabled)?;

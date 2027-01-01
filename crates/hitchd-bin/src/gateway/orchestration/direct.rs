@@ -80,6 +80,21 @@ impl Order {
                 now_ms()
             ],
         )?;
+        let peer = if remote_execution {
+            &s.parent_host
+        } else {
+            &s.node
+        };
+        let controller = chat::controller(&s.parent);
+        tx.execute(
+            "INSERT INTO worker_scopes(run_id,mount_id,peer,controller) VALUES(?1,?2,?3,?4)",
+            params![
+                self.run().0,
+                s.mount.as_ref().map(|m| &m.0),
+                peer.0,
+                controller.map(|n| n.0)
+            ],
+        )?;
         Ok(())
     }
 }

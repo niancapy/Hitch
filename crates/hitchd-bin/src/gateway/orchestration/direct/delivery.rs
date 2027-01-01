@@ -6,6 +6,7 @@ use hitchd_workspace::WorktreeManager;
 
 impl GatewayState {
     fn tree_manager(&self, o: &Order) -> RpcResult<WorktreeManager> {
+        self.require_worker_scope(&o.run())?;
         self.validate_worker_target(&o.spec)?;
         let mount = self
             .hub
@@ -51,6 +52,17 @@ impl GatewayState {
 
     pub(super) async fn pin_tree(&self, o: &Order, turn: u32) -> RpcResult<()> {
         let manager = self.tree_manager(o)?;
+        if turn > 1
+            && !self.db(|tx| {
+                Ok(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM worker_deliveries WHERE run_id=?1)",
+                    [o.run().0],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            })?
+        {
+            self.reserve_tree(o, turn)?;
+        }
         let mut tree = self.tree_record(o)?;
         let name = tree.worktree_path_ref.clone();
         let baseline = tokio::task::spawn_blocking(move || manager.worker_baseline(&name))
@@ -138,19 +150,21 @@ impl GatewayState {
         peer: &NodeId,
         id: &str,
         tree: &WorkerDelivery,
-    ) -> RpcResult<()> {
-        if tree.omitted.iter().any(|item| {
-            item.path.len() > 4096
-                || item.path.contains(['\\', ':'])
-                || item.path.split('/').any(|p| p == ".." || p.is_empty())
-                || !matches!(
-                    item.reason.as_str(),
-                    "sensitive" | "untracked" | "binary" | "too_large"
-                )
-        }) || [&tree.baseline_sha, &tree.commit_sha]
-            .into_iter()
-            .flatten()
-            .any(|s| s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+    ) -> RpcResult<bool> {
+        if tree.omitted.len() > 128
+            || tree.omitted.iter().any(|item| {
+                item.path.len() > 4096
+                    || item.path.contains(['\\', ':'])
+                    || item.path.split('/').any(|p| p == ".." || p.is_empty())
+                    || !matches!(
+                        item.reason.as_str(),
+                        "sensitive" | "untracked" | "binary" | "too_large"
+                    )
+            })
+            || [&tree.baseline_sha, &tree.commit_sha]
+                .into_iter()
+                .flatten()
+                .any(|s| s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             return Err(invalid());
         }
@@ -158,7 +172,7 @@ impl GatewayState {
             return if tree.verified {
                 Err(invalid())
             } else {
-                Ok(())
+                Ok(false)
             };
         };
         if &meta.origin_node_id != peer
@@ -174,17 +188,15 @@ impl GatewayState {
         let thread = meta.thread_id.as_ref().ok_or_else(invalid)?;
         self.db(|tx|validate(tx.query_row("SELECT EXISTS(SELECT 1 FROM worker_runs WHERE run_id=?1 AND thread_id=?2 AND parent_thread_id=?3 AND node_id=?4)",
             params![tree.run_id.0,id,thread.0,peer.0],|r|r.get(0))?))?;
-        if tree.verified
+        Ok(tree.verified
             && self
-                .artifacts()?
-                .read_artifact_bytes(&meta.artifact_id)
-                .map_err(internal)?
-                .0
-                != *meta
-        {
-            return Err(error(409, "Artifact checksum mismatch"));
-        }
-        Ok(())
+                .artifacts()
+                .and_then(|store| {
+                    store
+                        .read_artifact_bytes(&meta.artifact_id)
+                        .map_err(internal)
+                })
+                .is_ok_and(|(stored, _)| stored == *meta))
     }
 
     pub(super) fn delivery_ack(&self, peer: &NodeId, id: &str, ack: u32) -> RpcResult<Value> {
@@ -194,7 +206,7 @@ impl GatewayState {
         let mut result = json!({"dispatch_id":id,"ack":ack});
         if let Some(raw) = raw {
             let tree: WorkerDelivery = serde_json::from_str(&raw).map_err(internal)?;
-            if self.verify_received_tree(peer, id, &tree).is_ok() {
+            if matches!(self.verify_received_tree(peer, id, &tree), Ok(true)) {
                 result["verified_artifact"] = json!(tree.artifact);
             } else {
                 self.db(|tx|Ok(tx.execute("UPDATE worker_deliveries SET delivery=json_set(delivery,'$.verified',json('false')) WHERE run_id=?1",[tree.run_id.0])?))?;
@@ -229,10 +241,14 @@ impl GatewayState {
         let manager = self.tree_manager(&o)?;
         let name = tree.worktree_path_ref.clone();
         let base = tree.baseline_sha.clone().ok_or_else(invalid)?;
-        if tokio::task::spawn_blocking(move || manager.remove_delivered_patch(&name, &base))
-            .await
-            .map_err(internal)?
-            .is_ok()
+        let guard = self.claim_root(&manager.worktree_root.join(&name), ThreadId(id.to_owned()))?;
+        if tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            manager.remove_delivered_patch(&name, &base)
+        })
+        .await
+        .map_err(internal)?
+        .is_ok()
         {
             tree.retained = false;
             self.db(|tx| change(tx, &o, turn, Change::Tree(tree)))?;

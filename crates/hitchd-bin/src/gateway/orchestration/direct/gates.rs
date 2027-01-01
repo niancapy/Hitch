@@ -21,25 +21,48 @@ fn stale() -> JsonRpcError {
     error(409, "question_mismatch")
 }
 
-pub(super) fn mount_scope(tx: &Transaction, s: &Spec) -> DbResult<Option<String>> {
-    let Some(m) = &s.mount else { return Ok(None) };
-    let scope = tx
+pub(super) fn check_mount(tx: &Transaction, run: &WorkerRunId) -> DbResult<()> {
+    let row = tx
         .query_row(
-            "SELECT json_array(project_id,node_id,local_path,strategy_kind,last_hlc_key)
-        FROM project_mounts WHERE mount_id=?1 AND deleted=0",
-            [&m.0],
-            |r| r.get::<_, String>(0),
+            "SELECT s.mount_id, m.local_path, s.root_hash FROM worker_scopes s
+         LEFT JOIN project_mounts m ON s.mount_id=m.mount_id AND m.deleted=0 WHERE run_id=?1",
+            [&run.0],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
         )
-        .optional()?;
-    Ok(scope.map(digest))
+        .optional()?
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    validate(row.0.is_none() || row.1.is_some())?;
+    if let Some(hash) = row.2 {
+        let root = row
+            .1
+            .and_then(|path| PathBuf::from(path).canonicalize().ok());
+        validate(root.is_some_and(|p| digest(p.as_os_str().as_encoded_bytes()) == hash))?;
+    }
+    Ok(())
 }
 
 pub(super) fn check_scope(tx: &Transaction, o: &Order, card: &WorkerGate) -> DbResult<()> {
-    let scope = mount_scope(tx, &o.spec)?;
-    validate(card.expires_at_ms>now_ms() && (o.spec.mount.is_none() || scope.is_some()) &&
-        tx.query_row("SELECT EXISTS(SELECT 1 FROM worker_gates WHERE run_id=?1 AND content_id=?2
-         AND answer IS NULL AND mount_scope IS ?3 AND (?4=?5 OR EXISTS(SELECT 1 FROM mesh_peers WHERE peer_node_id=?4)))",
-         params![o.run().0,card.content_id,scope,o.spec.parent_host.0,o.spec.node.0],|r|r.get(0))?)
+    check_mount(tx, &o.run())?;
+    validate(
+        card.expires_at_ms > now_ms()
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM worker_gates WHERE run_id=?1 AND content_id=?2
+         AND answer IS NULL AND (?3=?4 OR EXISTS(SELECT 1 FROM mesh_peers WHERE peer_node_id=?3)))",
+                params![
+                    o.run().0,
+                    card.content_id,
+                    o.spec.parent_host.0,
+                    o.spec.node.0
+                ],
+                |r| r.get(0),
+            )?,
+    )
 }
 
 impl Order {
@@ -128,7 +151,7 @@ impl AcpPermissionHandler for Permission {
             || state.redactor.load_workspace_env_files(&self.root).is_err()
             || req.request_id.is_empty()
             || req.request_id.len() > 512
-            || req.request_id != state.redactor.redact_str(&req.request_id)
+            || req.request_id != state.redactor.redact_handoff(&req.request_id)
             || !req.options.iter().any(|x| x.kind == "reject_once")
         {
             return REJECT;
@@ -144,11 +167,16 @@ impl AcpPermissionHandler for Permission {
             .iter()
             .map(|x| (&x.kind, &x.option_id, &x.name))
             .collect();
-        let impact = state.redactor.redact_handoff(
-            &req.input
-                .to_string()
-                .replace(self.root.to_string_lossy().as_ref(), "."),
-        );
+        let mut display = req.input.clone();
+        for key in ["path", "file_path", "filePath", "cwd"] {
+            if let Some(path) = display.get(key).and_then(Value::as_str) {
+                display[key] = json!(hitchd_workspace::worktree::worker_path_label(
+                    &self.root,
+                    Path::new(path)
+                ));
+            }
+        }
+        let impact = state.redactor.redact_handoff(&display.to_string());
         let action = state.redactor.redact_handoff(&req.tool_name);
         let mut card = WorkerGate {
             dispatch_id: o.id(),
@@ -174,6 +202,7 @@ impl AcpPermissionHandler for Permission {
             {
                 let mut handles = state.dispatch.permissions.lock().unwrap();
                 if state.db(|tx|{
+                    check_mount(tx,&o.run())?;
                     validate(tx.query_row("SELECT EXISTS(SELECT 1 FROM worker_dispatches WHERE dispatch_id=?1 AND turn=?2 AND state='running' AND explicit_report IS NULL)",params![o.id(),self.turn],|r|r.get(0))?)?;
                     card.request_version=tx.query_row("SELECT count(*)+1 FROM worker_gates WHERE run_id=?1",[o.run().0],|r|r.get(0))?;
                     card.content_id=digest((&card,self.turn,&req.tool_name,&req.input,&raw_options,&o.spec.mount));
@@ -195,6 +224,11 @@ impl AcpPermissionHandler for Permission {
 }
 
 impl GatewayState {
+    pub(super) fn require_worker_scope(&self, run: &WorkerRunId) -> RpcResult<()> {
+        self.db(|tx| check_mount(tx, run))
+            .map_err(|_| error(403, "Worker authorization revoked"))
+    }
+
     pub(super) fn refresh_questions(&self, now: i64) -> RpcResult<()> {
         self.db(|tx| {
             let mut stmt = tx.prepare(
@@ -337,14 +371,7 @@ impl GatewayState {
             .map_err(internal)?;
         p.reply = p.reply.map(|s| self.redactor.redact_str(&s));
         let card = self.gate_scope(&p, human)?;
-        let scope=self.db(|tx|{
-            let scope=mount_scope(tx,&s)?;
-            Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM worker_gates WHERE run_id=?1 AND content_id=?2 AND mount_scope IS ?3)",
-                params![p.run_id.0,card.content_id,scope],|r|r.get::<_,bool>(0))?)
-        })?;
-        if !scope {
-            return Err(error(403, "Worker mount changed"));
-        }
+        self.require_worker_scope(&card.run_id)?;
         self.worker_request(
             &s.node,
             Command::Resolve {
@@ -369,6 +396,7 @@ impl GatewayState {
         {
             return Err(stale());
         }
+        self.require_worker_scope(&p.run_id)?;
         let card = self.gate_scope(p, human)?;
         self.validate_worker_target(&o.spec)
             .map_err(|_| error(403, "Worker mount revoked"))?;

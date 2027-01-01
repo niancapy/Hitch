@@ -205,9 +205,7 @@ impl GatewayState {
                             c.kind == WorkerGateKind::Question
                                 && !c.requires_human
                                 && c.request_id == r.question_id
-                                && r.content_id
-                                    .as_ref()
-                                    .map_or(c.request_version == 1, |id| id == &c.content_id)
+                                && r.content_id.as_ref() == Some(&c.content_id)
                         })
                         .ok_or_else(|| error(409, "question_mismatch"))?;
                     return self
