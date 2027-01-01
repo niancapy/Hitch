@@ -221,6 +221,31 @@ describe("Orca ContextMenu component", () => {
 });
 
 describe("OrcaSidebar 2-layer hierarchy (Projects -> Workspaces)", () => {
+  it("targets the right open or available session without selecting it and exposes exited cleanup", () => {
+    const menu = vi.fn();
+    const select = vi.fn();
+    const remove = vi.fn();
+    const exited = { ...runningPty, pty_id: "done", running: false, exit_code: 0, title: "bash" };
+    render(<OrcaSidebar projects={[sampleProject]} mounts={[sampleMount]} onlineDevices={[]}
+      threads={[{ thread: projectThread, title: "main", status: "running" }]} terminals={[runningPty, exited]}
+      activeWorkspaceId="m-1" busy={false} shortcutLabel="⌘K" onSelectWorkspace={vi.fn()}
+      onOpenCommandPalette={vi.fn()} onSelectSession={select} onSessionContextMenu={menu}
+      onRemoveTerminal={remove} sessions={new Map([["m-1", [
+        { id: "d", kind: "chat", label: "草稿", isDraft: true },
+        { id: "pty/pty-1", kind: "terminal", label: "zsh" },
+      ]]])} />);
+    const button = (name: string) => screen.getByRole("button", { name });
+    fireEvent.keyDown(button("切换到 草稿"), { key: "F10", shiftKey: true });
+    for (const name of ["切换到 zsh", "打开会话 main", "打开会话 bash"]) fireEvent.contextMenu(button(name));
+    expect(menu.mock.calls.map(([ws, item, open]) => [ws, item.id, open])).toEqual([
+      ["m-1", "d", true], ["m-1", "pty/pty-1", true], ["m-1", "t-proj", false], ["m-1", "pty/done", false],
+    ]);
+    expect(button("打开会话 bash").textContent).toContain("已退出");
+    fireEvent.click(button("彻底清除 bash"));
+    expect(remove).toHaveBeenCalledWith("done", "remote-1");
+    expect(select).not.toHaveBeenCalled();
+  });
+
   it("keeps open sessions when the local device name matches and narrows title-only matches", () => {
     render(<OrcaSidebar
       projects={[sampleProject]} mounts={[{ ...sampleMount, node_id: "local" }]}

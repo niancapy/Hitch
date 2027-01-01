@@ -181,6 +181,7 @@ async function mountApp(options: MountOptions = {}) {
     "thread.list": options.threads ?? [],
     "thread.subscribe": [],
     "thread.unsubscribe": { unsubscribed: true },
+    "orchestrator.tasks_list": ({ parent_thread_id }: { parent_thread_id: string }) => ({ parent_thread_id, hold: false, tasks: [], runs: [] }),
     "thread.queue_list": { items: [] },
     "thread.prompt": "turn-1",
     "inbox.list": options.inbox ?? [],

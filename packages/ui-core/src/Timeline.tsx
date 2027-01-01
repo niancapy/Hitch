@@ -91,6 +91,7 @@ type ActivityItem =
 
 type RenderBlock =
   | { kind: "user"; key: number; text: string }
+  | { kind: "worker_feedback"; key: number; text: string }
   | { kind: "assistant"; key: number; text: string }
   | { kind: "activity"; groupId: string; items: ActivityItem[]; thoughtCount: number; thoughtMs: number; toolCount: number }
   | { kind: "failed"; key: number; event: ThreadEvent; text: string }
@@ -413,10 +414,18 @@ function buildProjectedTurn(
   turnIndex: number,
   isLast: boolean,
 ): ProjectedTurn {
-  const blocks = buildTurnBlocks(id, items);
+  const feedback = items.find(e => e.event_kind === "turn_started" && e.payload &&
+    typeof e.payload === "object" && !Array.isArray(e.payload) && e.payload.source === "worker_feedback");
+  const messages = feedback ? items.filter(e => e.event_kind !== "user_message") : items;
+  const blocks = buildTurnBlocks(id, messages);
+  if (feedback) {
+    const payload = feedback.payload;
+    const text = payload && typeof payload === "object" && !Array.isArray(payload) ? payload.text : null;
+    blocks.unshift({ kind: "worker_feedback", key: feedback.seq, text: typeof text === "string" ? text : "" });
+  }
   const touchedFiles = extractTouchedFiles(items);
-  const markdown = extractTurnMarkdown(items);
-  const preview = turnPromptPreview(items, turnIndex);
+  const markdown = extractTurnMarkdown(messages);
+  const preview = feedback ? "子任务汇总反馈" : turnPromptPreview(items, turnIndex);
   const live = isLast && isTurnLive(items);
   const hasCheckpoint = turnHasCheckpoint(items);
   return {
@@ -800,6 +809,28 @@ function UserMessage({ text, optimistic = false }: { text: string; optimistic?: 
   );
 }
 
+function WorkerFeedback({ text }: { text: string }) {
+  // The gateway prepends instructions for the parent agent to newline-delimited, untrusted reports.
+  const [header, ...lines] = text.trimEnd().split("\n");
+  const reports = header?.startsWith("worker_feedback — system event.") ? lines : [text];
+  return <div className="worker-feedback" role="note" aria-label="子任务汇总反馈">
+    <strong>子任务汇总反馈</strong> · 系统
+    {reports.map((line, index) => {
+      let row: JsonValue;
+      try { row = JSON.parse(line); } catch { return <p key={index}>{line}</p>; }
+      if (!row || typeof row !== "object" || Array.isArray(row) || typeof row.node !== "string" ||
+          typeof row.run_id !== "string" || typeof row.status !== "string") return <p key={index}>{line}</p>;
+      const question = row.question && typeof row.question === "object" && !Array.isArray(row.question)
+        ? row.question.prompt : null;
+      return <div key={index}>
+        <p>{row.node} · {row.run_id} · {row.status}{row.truncated === true && " · 已截断"}</p>
+        {[row.summary, question, row.error].map((value, i) => typeof value === "string" && value
+          ? <p key={i}>{value}</p> : null)}
+      </div>;
+    })}
+  </div>;
+}
+
 type TimelineTurnRowProps = {
   turn: ProjectedTurn;
   turnIndex: number;
@@ -856,6 +887,9 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
       )}
 
       {blocks.map((block, blockIdx) => {
+        if (block.kind === "worker_feedback") {
+          return <WorkerFeedback key={block.key} text={block.text} />;
+        }
         if (block.kind === "user") {
           return <UserMessage key={block.key} text={block.text} />;
         }
@@ -1234,7 +1268,7 @@ export function Timeline({
       if (item.turnId && turnIndexById.has(item.turnId)) {
         const target = turns[turnIndexById.get(item.turnId)!];
         if (target) {
-          if (target.blocks.some(b => b.kind === "user")) {
+          if (target.blocks.some(b => b.kind === "user" || b.kind === "worker_feedback")) {
             suppressed.add(item.id);
           } else if (!inline.has(item.turnId)) {
             inline.set(item.turnId, item);
