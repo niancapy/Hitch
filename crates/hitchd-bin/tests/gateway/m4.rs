@@ -1243,3 +1243,81 @@ async fn auto_approves_only_in_tree_and_prompt_replaces_policy() {
         assert_eq!(rpc(&mut ws, "inbox.list", json!({})).await, json!([]));
     }
 }
+
+#[tokio::test]
+async fn thread_delete_uses_local_storage_after_remote_handoff_and_fallback() {
+    let (host, peer) = (start(fixture(false)).await, start(fixture(false)).await);
+    let mut ws = host.connect().await;
+    mesh::pair(&mut ws, &peer).await;
+    let source = rpc(&mut ws, "thread.create", host.create_params()).await;
+    let handoff = rpc(
+        &mut ws,
+        "thread.handoff",
+        json!({
+            "thread_id":source["thread_id"],"target_node_id":peer.node,
+            "target_adapter":{"slot":"codex"},"extra_instruction":"continue"
+        }),
+    )
+    .await;
+    let id: ThreadId = serde_json::from_value(handoff["to_thread_id"].clone()).unwrap();
+    let mut stream = host.connect().await;
+    let mut history = subscribe(&mut stream, &id, 0).await;
+    while !history.iter().any(|e| {
+        matches!(
+            e.event_kind,
+            ThreadEventKind::TurnCompleted | ThreadEventKind::TurnFailed
+        )
+    }) {
+        history.push(event(&mut stream).await);
+    }
+    assert_eq!(
+        history.last().unwrap().event_kind,
+        ThreadEventKind::TurnCompleted
+    );
+    let db = &host.hub.storage;
+    let thread = db.get_thread(&id).unwrap().unwrap();
+    assert_eq!(thread.origin_node_id.0, peer.node);
+    assert_eq!(thread.thread_kind, ThreadKind::Direct);
+    let wrong = call(
+        &mut ws,
+        "thread.delete",
+        json!({"thread_id":id,"target_node_id":"unrelated"}),
+    )
+    .await;
+    assert_eq!(wrong["error"]["code"], 404, "{wrong}");
+    assert!(db.get_thread(&id).unwrap().is_some());
+    rpc(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"in progress"}),
+    )
+    .await;
+    let busy = call(&mut ws, "thread.delete", json!({"thread_id":id})).await;
+    assert_eq!(busy["error"]["code"], 409, "{busy}");
+    let result = rpc(
+        &mut ws,
+        "thread.delete",
+        json!({"thread_id":id,"target_node_id":peer.node,"force":true}),
+    )
+    .await;
+    assert_eq!(result, json!({"thread_id":id,"deleted":true}));
+    assert!(db.get_thread(&id).unwrap().is_none());
+    assert_eq!(
+        update(&mut stream, "event.thread_deleted").await,
+        json!({"thread_id":id,"origin_node_id":host.node})
+    );
+
+    for target in [None, Some(&host.node), Some(&peer.node)] {
+        let created = rpc(&mut ws, "thread.create", host.create_params()).await;
+        let id = serde_json::from_value(created["thread_id"].clone()).unwrap();
+        db.update_thread_target(&id, &thread.origin_node_id, &thread.adapter)
+            .unwrap();
+        let mut params = json!({"thread_id":id});
+        if let Some(node) = target {
+            params["target_node_id"] = json!(node);
+        }
+        let result = rpc(&mut ws, "thread.delete", params).await;
+        assert_eq!(result, json!({"thread_id":id,"deleted":true}));
+        assert!(db.get_thread(&id).unwrap().is_none());
+    }
+}

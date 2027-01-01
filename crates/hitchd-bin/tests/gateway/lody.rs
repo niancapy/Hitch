@@ -2850,3 +2850,51 @@ async fn dogfood_turn_started_reports_actual_checkpoint() {
         }
     }
 }
+
+#[tokio::test]
+async fn thread_delete_requires_force_for_stale_running_and_waiting_after_restart() {
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let node = enable_codex_on_disk(dir.path());
+    let stale = now_ms() - CONTINUATION_RECOVERY_WINDOW_MS - 60_000;
+    for name in ["running", "waiting"] {
+        seed_interrupted_thread(dir.path(), &node, name, "old", "interrupted", stale);
+    }
+    let waiting = ThreadId("waiting".into());
+    let db = hitchd_storage::Storage::open(dir.path(), hitchd_storage::SecretRedactor::default())
+        .unwrap();
+    db.update_thread_status(&waiting, ThreadStatus::AwaitingPermission, stale)
+        .unwrap();
+    drop(db);
+    let spawner = Arc::new(ScriptedSpawner::default());
+    let server = start_scripted(dir, spawner.clone()).await;
+    let mut ws = server.connect().await;
+    let db = &server.hub.storage;
+    for (id, status) in [
+        (ThreadId("running".into()), ThreadStatus::Running),
+        (waiting, ThreadStatus::AwaitingPermission),
+    ] {
+        let busy = call(
+            &mut ws,
+            "thread.delete",
+            json!({"thread_id":id,"force":false}),
+        )
+        .await;
+        assert_eq!(busy["error"]["code"], 409, "{busy}");
+        assert_eq!(db.get_thread(&id).unwrap().unwrap().status, status);
+        assert_eq!(db.query_events_after(&id, 0, None).unwrap().len(), 2);
+        let forced = call(
+            &mut ws,
+            "thread.delete",
+            json!({"thread_id":id,"force":true}),
+        )
+        .await;
+        assert_eq!(
+            forced["result"],
+            json!({"thread_id":id,"deleted":true}),
+            "{forced}"
+        );
+        assert!(db.get_thread(&id).unwrap().is_none());
+        assert!(db.query_events_after(&id, 0, None).unwrap().is_empty());
+    }
+    assert!(spawner.prompts.lock().unwrap().is_empty());
+}

@@ -720,12 +720,11 @@ impl GatewayState {
         }
     }
 
-    pub(super) fn lock_workspace(
-        &self,
-        thread: &ThreadSummary,
-    ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
-        let endpoint = self.session(thread).try_lock()?;
-        Ok((endpoint, self.claim_workspace(thread)?))
+    pub(super) fn lock_workspace(&self, thread: &ThreadSummary) -> RpcResult<LockedSession> {
+        let session = self.session(thread);
+        let admission = session.admit()?;
+        let endpoint = session.try_lock()?;
+        Ok((session, endpoint, self.claim_workspace(thread)?, admission))
     }
 
     pub(super) async fn prompt(
@@ -1169,6 +1168,7 @@ impl GatewayState {
         let session = self.session(&thread);
         let _admission = session.admit()?;
         self.thread(&params.thread_id)?;
+        let _ = self.cancel_pending_continuations(&params.thread_id, "user_steer");
         if let Some(active) = session.active.lock().unwrap().as_mut() {
             if active.steering.len() >= 16 {
                 return Err(error(409, "Steering queue full"));
@@ -1344,13 +1344,18 @@ impl GatewayState {
         params: ThreadDeleteParams,
         controller: Option<&NodeId>,
     ) -> RpcResult<ThreadDeleteResult> {
-        if let Some(node) = &params.target_node_id {
-            self.local(node)?;
-        }
         let id = params.thread_id;
         let force = params.force.unwrap_or(false);
         let thread = self.thread(&id)?;
-        self.local(&thread.origin_node_id)?;
+        // A handoff or quota fallback can change the executor without moving the local history.
+        if controller.is_some() {
+            self.local(&thread.origin_node_id)?;
+        }
+        if let Some(node) = &params.target_node_id
+            && node != &thread.origin_node_id
+        {
+            self.local(node)?;
+        }
         let protected = |e| match e {
             hitchd_storage::StorageError::ProtectedThread => {
                 error(403, "Protected thread or revoked deletion authority")
@@ -1381,9 +1386,11 @@ impl GatewayState {
                 "Thread busy. Confirm stop and deletion with force=true",
             )
         };
+        let mut cancelled_turn = false;
         let mut endpoint = if force {
             self.cancel_pending_continuations(&id, "thread_deleted")?;
             if let Some(turn) = session.active.lock().unwrap().take() {
+                cancelled_turn = true;
                 session.turn_guard.mark_cancel_requested();
                 let _ = turn.cancel.send(());
             }
@@ -1402,12 +1409,14 @@ impl GatewayState {
             }
             session.endpoint.try_lock().map_err(|_| busy())?
         };
+        // A restart can leave a busy status beyond the continuation recovery window.
         if session.turn_guard.is_in_flight()
             || session.active.lock().unwrap().is_some()
-            || matches!(
-                self.thread(&id)?.status,
-                ThreadStatus::Running | ThreadStatus::AwaitingPermission
-            )
+            || ((!force || cancelled_turn)
+                && matches!(
+                    self.thread(&id)?.status,
+                    ThreadStatus::Running | ThreadStatus::AwaitingPermission
+                ))
         {
             return Err(error(409, "Turn completion not confirmed"));
         }
@@ -2038,4 +2047,40 @@ pub(super) fn terminal(
     };
     payload["stop_reason"] = json!(reason);
     (kind, status, payload)
+}
+
+#[tokio::test(start_paused = true)]
+async fn thread_delete_and_rollback_exclude_each_other_with_an_idle_endpoint() {
+    use hitchd_acp::config::{HitchHomePaths, NodeLocalConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.codex.enabled = true;
+    config.save_atomic(&home).unwrap();
+    let state = GatewayState::open(home).unwrap();
+    let params = serde_json::from_value(json!({
+        "target_node_id":config.node_id,"adapter":{"slot":"codex"},
+        "thread_kind":"direct","permission_mode":"ask"
+    }))
+    .unwrap();
+    let thread = state.create(params, Some(dir.path().into()), None).unwrap();
+    let delete = ThreadDeleteParams {
+        thread_id: thread.thread_id.clone(),
+        target_node_id: None,
+        force: Some(true),
+    };
+    let rollback = state.lock_workspace(&thread).unwrap();
+    let denied = state.delete_thread(delete.clone(), None).await.unwrap_err();
+    assert_eq!(denied.code, 409);
+    drop(rollback);
+
+    let session = state.session(&thread);
+    let deleting = session.admission.write().await;
+    assert!(
+        state
+            .lock_workspace(&thread)
+            .is_err_and(|err| err.code == 409)
+    );
+    drop(deleting);
+    assert!(state.delete_thread(delete, None).await.unwrap().deleted);
 }

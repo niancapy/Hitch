@@ -930,15 +930,29 @@ async fn thread_delete_excludes_new_work_and_reaps_a_hung_agent() {
     .await
     .unwrap();
     assert!(server.hub.storage.get_thread(&id).unwrap().is_some());
+    // Insert after deletion's own cancellation to isolate side effects of rejected writers.
+    let pending = server
+        .hub
+        .storage
+        .schedule_turn_continuation(&id, &TurnId("interrupted".into()), 1)
+        .unwrap();
+    let mut observer = server.connect().await;
     for method in [
         "thread.prompt",
         "thread.steer",
+        "thread.cancel",
+        "thread.rollback",
+        "workspace.submit_review_batch",
         "thread.queue_enqueue",
         "thread.handoff",
         "thread.delete",
     ] {
         let params = if method == "thread.delete" {
             delete.clone()
+        } else if matches!(method, "thread.rollback" | "thread.cancel") {
+            json!({"thread_id":id,"turn_id":turn})
+        } else if method == "workspace.submit_review_batch" {
+            json!({"thread_id":id,"turn_id":turn,"git_tree_oid":"HEAD","annotations":[]})
         } else if method == "thread.handoff" {
             json!({"thread_id":id,"target_adapter":{"slot":"codex"}})
         } else {
@@ -946,6 +960,18 @@ async fn thread_delete_excludes_new_work_and_reaps_a_hung_agent() {
         };
         let denied = call(&mut ws, method, params).await;
         assert_eq!(denied["error"]["code"], 409, "{method} {denied}");
+        assert_eq!(
+            server.hub.storage.list_pending_continuations().unwrap(),
+            std::slice::from_ref(&pending),
+            "{method}"
+        );
+    }
+    loop {
+        let msg = next(&mut observer).await;
+        assert_ne!(msg["method"], "event.turn_continuation_updated", "{msg}");
+        if msg["method"] == "event.thread_deleted" && msg["params"]["thread_id"] == json!(id) {
+            break;
+        }
     }
     loop {
         let reply = next(&mut control).await;

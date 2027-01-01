@@ -250,6 +250,7 @@ impl GatewayState {
         p: ThreadPromptParams,
         mind_access_mode: BotMindAccessMode,
     ) -> RpcResult<Value> {
+        let _admission = self.admit_thread(&p.thread_id)?;
         let _ = self.cancel_pending_continuations(&p.thread_id, "user_message");
         let overrides = super::runtime::PromptOverrides {
             permission_mode: p.permission_mode,
@@ -379,13 +380,13 @@ impl GatewayState {
             RpcCall::ObservabilityMeshDashboard(p) => encode(self.mesh_dashboard(p, true).await?),
             RpcCall::ThreadPrompt(p) => self.dispatch_prompt(p, BotMindAccessMode::ReadWrite).await,
             RpcCall::ThreadSteer(p) => {
-                let _ = self.cancel_pending_continuations(&p.thread_id, "user_steer");
                 self.steer(p).await?;
                 Ok(Value::Null)
             }
             RpcCall::ThreadSetModel(p) => encode(self.set_model(p).await?),
             RpcCall::ThreadDelete(p) => encode(self.delete_thread(p, None).await?),
             RpcCall::ThreadCancel(p) => {
+                let _admission = self.admit_thread(&p.thread_id)?;
                 let cancelled_cont =
                     self.cancel_pending_continuations(&p.thread_id, "user_cancelled")?;
                 match self.cancel(p) {
@@ -400,6 +401,7 @@ impl GatewayState {
             }
             RpcCall::InboxResolveProposal(params) => encode(self.resolve_proposal(params).await?),
             RpcCall::ThreadRollback(p) => {
+                let _admission = self.admit_thread(&p.thread_id)?;
                 let _ = self.cancel_pending_continuations(&p.thread_id, "user_rollback");
                 encode(self.workspace()?.rollback(p).await?)
             }
@@ -408,6 +410,7 @@ impl GatewayState {
             ),
             RpcCall::WorkspaceDiff(p) => encode(self.workspace()?.diff(p).await?),
             RpcCall::WorkspaceSubmitReviewBatch(p) => {
+                let _admission = self.admit_thread(&p.thread_id)?;
                 let _ = self.cancel_pending_continuations(&p.thread_id, "user_review");
                 encode(self.workspace()?.submit_review_batch(p).await?)
             }
