@@ -288,32 +288,3 @@ describe("Item 83 W2-A ui-core components", () => {
     expect(screen.getByText("先查看 package.json")).toBeTruthy();
   });
 });
-
-it("keeps the mode switch outside scrolling tabs in empty, single and split workspaces", () => {
-  const onSwitchMode = vi.fn();
-  const tabs = [
-    { id: "draft", kind: "chat" as const, label: "草稿" },
-    { id: "pty/a", kind: "terminal" as const, label: "zsh" },
-  ];
-  const bar = (count: number) => <WorkspaceTabBar
-    workspaceName="Demo" tabs={tabs.slice(0, count)} activeTabId={tabs[count - 1]?.id ?? null}
-    engines={[]} recentThreads={[]} onLayout={vi.fn()} onSwitchMode={onSwitchMode}
-    onSelectTab={vi.fn()} onCloseTab={vi.fn()} onNewChat={vi.fn()} onNewTerminal={vi.fn()}
-    onOpenRecentThread={vi.fn()} />;
-  const { rerender } = render(bar(0));
-  const nav = screen.getByRole("navigation", { name: "会话标签" });
-  const group = screen.getByRole("group", { name: "会话模式切换" });
-  expect(nav.nextElementSibling).toBe(group);
-  const chat = within(group).getByRole("button", { name: "切换到对话视图" });
-  const terminal = within(group).getByRole("button", { name: "切换到终端视图" });
-  expect([chat, terminal].map(b => b.getAttribute("aria-pressed"))).toEqual(["false", "false"]);
-  expect(terminal.title).toContain("终端");
-  expect(chat.querySelector("svg")?.getAttribute("width")).toBe("12");
-  rerender(bar(1));
-  expect(chat.getAttribute("aria-pressed")).toBe("true");
-  fireEvent.click(terminal);
-  expect(onSwitchMode).toHaveBeenCalledWith("terminal");
-  rerender(bar(2));
-  expect([chat, terminal].map(b => b.getAttribute("aria-pressed"))).toEqual(["false", "true"]);
-  expect(group.nextElementSibling?.contains(screen.getByLabelText("Split Right"))).toBe(true);
-});

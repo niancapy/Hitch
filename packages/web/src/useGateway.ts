@@ -10,11 +10,12 @@ import {
   type SshBootstrapByTarget,
   type TurnWaitState,
 } from "@hitch/ui-core";
+import { threadStorageNodeId } from "./threadStorage";
 import { appendThreadEventsBatch, isBatchableDeltaEvent } from "./threadEventBatch";
 import {
   HitchRpcClient, type AgentCapabilitiesRefreshResult, type BuiltinPiProvidersSnapshot, type CachedAgentCapability, type HostsListResult, type ClientOptions, type ConnectionState,
   type InboxResolvePermissionParams, type NodeAgentProbeStatus, type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadPromptParams, type ThreadSummary,
-  type PtySessionSummary, type UiSurfacePreferences, type AdapterKind, type WorkerProfile, type NodeQuotaSummary,
+  type PtySessionSummary, type PtyRemovedNotification, type ThreadDeletedNotification, type UiSurfacePreferences, type AdapterKind, type WorkerProfile, type NodeQuotaSummary,
   type ProjectSummary, type ProjectMount,
   type InboxItem,
   type ProjectUpsertParams, type MountUpsertParams,
@@ -67,6 +68,13 @@ function modelChangeAdapter({ thread_id, payload }: ThreadEvent): AdapterKind | 
   if (slot === "custom_acp" && typeof slot_id === "string" && slot_id.trim()) return { slot, slot_id };
   if (slot === "codex" || slot === "claude" || slot === "omp" || slot === "antigravity" ||
     slot === "system_pi" || slot === "builtin_pi") return { slot };
+}
+
+function withoutThread<T>(rows: Record<string, T>, id: string) {
+  if (!Object.hasOwn(rows, id)) return rows;
+  const next = { ...rows };
+  delete next[id];
+  return next;
 }
 
 function normalizeQueueItems(items: QueuedMessage[]) {
@@ -162,10 +170,17 @@ export function useGateway(
   const [threads, setThreadsState] = useState<ThreadSummary[]>([]);
   const threadsRef = useRef<ThreadSummary[]>([]);
   const threadMutationSeqRef = useRef(0);
+  // IDs are never reused. An overlapping list can outlive the first post-delete refresh.
+  const deletedThreads = useRef(new Map<string, string>());
+  function isThreadDeleted(id: string, originNodeId?: string) {
+    const host = deletedThreads.current.get(id);
+    return host !== undefined && host === threadStorageNodeId(id, localNodeIdRef.current, originNodeId ?? host);
+  }
+  const visibleThread = (t: ThreadSummary) => isWorkspaceThread(t) && !isThreadDeleted(t.thread_id, t.origin_node_id);
   const locallyCreatedThreadsRef = useRef(new Map<string, { thread: ThreadSummary; seq: number }>());
   function setThreads(updater: ThreadSummary[] | ((current: ThreadSummary[]) => ThreadSummary[])) {
     const raw = typeof updater === "function" ? updater(threadsRef.current) : updater;
-    const next = raw.filter(isWorkspaceThread);
+    const next = raw.filter(visibleThread);
     threadsRef.current = next;
     setThreadsState(next);
   }
@@ -176,13 +191,13 @@ export function useGateway(
     return true;
   }
   function recordCreatedThread(created: ThreadSummary) {
-    if (!isWorkspaceThread(created)) return;
+    if (!visibleThread(created)) return;
     const seq = ++threadMutationSeqRef.current;
     locallyCreatedThreadsRef.current.set(created.thread_id, { thread: created, seq });
     setThreads(rows => [created, ...rows.filter(r => r.thread_id !== created.thread_id)]);
   }
   function mergeThreadListSnapshot(rows: ThreadSummary[], reqSeq: number): ThreadSummary[] {
-    const workspaceRows = rows.filter(isWorkspaceThread);
+    const workspaceRows = rows.filter(visibleThread);
     const seenIds = new Set(workspaceRows.map(r => r.thread_id));
     const preserved: ThreadSummary[] = [];
     for (const [threadId, entry] of Array.from(locallyCreatedThreadsRef.current.entries())) {
@@ -200,6 +215,33 @@ export function useGateway(
     setThreads(merged);
     return merged;
   }
+  function forgetThread({ thread_id: id, origin_node_id }: ThreadDeletedNotification) {
+    if (isThreadDeleted(id)) return false;
+    const current = threadsRef.current.find(t => t.thread_id === id);
+    const host = threadStorageNodeId(id, localNodeIdRef.current, current?.origin_node_id ?? origin_node_id);
+    if (host !== origin_node_id) return false;
+    deletedThreads.current.set(id, origin_node_id);
+    threadMutationSeqRef.current++;
+    locallyCreatedThreadsRef.current.delete(id);
+    setThreads(threadsRef.current);
+    deltaBufferByThreadRef.current.delete(id);
+    firstDeltaSeenRef.current.delete(id);
+    eventsRef.current = withoutThread(eventsRef.current, id);
+    setEvents(eventsRef.current);
+    for (const check of turnWaiters.current) check();
+    clearTurnStarted(id);
+    loadedQueueThreads.current.delete(id);
+    queueVersion.current.delete(id);
+    clearDeferredQueueError({ threadId: id });
+    if (activeQueueThread.current === id) setActiveQueueThread("");
+    setQueueByThread(rows => withoutThread(rows, id));
+    setQueueLoadedByThread(rows => withoutThread(rows, id));
+    inFlightContinuationOverlay.current?.delete(id);
+    setContinuationsByThread(rows => withoutThread(rows, id));
+    setRequests(rows => rows.filter(r => r.thread_id !== id));
+    return true;
+  }
+
   const [profiles, setProfiles] = useState<WorkerProfile[]>([]);
   const [quotaByNode, setQuotaByNode] = useState(new Map<string, NodeQuotaSummary>());
   const quotaVersion = useRef(new Map<string, number>());
@@ -217,7 +259,34 @@ export function useGateway(
   const ptyMutationSeqByNodeRef = useRef(new Map<string, number>());
   const spawnedPtysByNodeRef = useRef(new Map<string, Map<string, { session: PtySessionSummary; seq: number }>>());
   const exitedPtysByNodeRef = useRef(new Map<string, Map<string, { exit_code: number | null; seq: number }>>());
-  const removedPtysByNodeRef = useRef(new Map<string, Map<string, number>>());
+  const removedPtysByNodeRef = useRef(new Map<string, Map<string, number | "permanent">>());
+  const isPtyRemoved = ({ origin_node_id, pty_id }: PtyRemovedNotification) =>
+    removedPtysByNodeRef.current.get(origin_node_id)?.get(pty_id) === "permanent";
+
+  function recordPtyRemoval({ origin_node_id, pty_id }: PtyRemovedNotification, permanent: boolean) {
+    const seq = (ptyMutationSeqByNodeRef.current.get(origin_node_id) ?? 0) + 1;
+    ptyMutationSeqByNodeRef.current.set(origin_node_id, seq);
+    spawnedPtysByNodeRef.current.get(origin_node_id)?.delete(pty_id);
+    exitedPtysByNodeRef.current.get(origin_node_id)?.delete(pty_id);
+    let removed = removedPtysByNodeRef.current.get(origin_node_id);
+    if (!removed) {
+      removed = new Map();
+      removedPtysByNodeRef.current.set(origin_node_id, removed);
+    }
+    removed.set(pty_id, permanent ? "permanent" : seq);
+  }
+
+  function forgetPty(event: PtyRemovedNotification) {
+    if (isPtyRemoved(event)) return false;
+    const current = terminalsRef.current.find(t => t.pty_id === event.pty_id && t.origin_node_id === event.origin_node_id);
+    recordPtyRemoval(event, true);
+    // Linked banners also need to update when the removal precedes the first list response.
+    const next = current ? terminalsRef.current.filter(t => t !== current) : terminalsRef.current.slice();
+    terminalsRef.current = next;
+    setTerminalsState(next);
+    return true;
+  }
+
   const ptyListReqTokenByNodeRef = useRef(new Map<string, number>());
   const setTerminals = useCallback(
     (updater: PtySessionSummary[] | ((current: PtySessionSummary[]) => PtySessionSummary[])) => {
@@ -288,18 +357,7 @@ export function useGateway(
       }
       for (const t of prev) {
         const key = `${t.origin_node_id}\0${t.pty_id}`;
-        if (!nextKeys.has(key)) {
-          const seq = (ptyMutationSeqByNodeRef.current.get(t.origin_node_id) ?? 0) + 1;
-          ptyMutationSeqByNodeRef.current.set(t.origin_node_id, seq);
-          spawnedPtysByNodeRef.current.get(t.origin_node_id)?.delete(t.pty_id);
-          exitedPtysByNodeRef.current.get(t.origin_node_id)?.delete(t.pty_id);
-          let removedMap = removedPtysByNodeRef.current.get(t.origin_node_id);
-          if (!removedMap) {
-            removedMap = new Map();
-            removedPtysByNodeRef.current.set(t.origin_node_id, removedMap);
-          }
-          removedMap.set(t.pty_id, seq);
-        }
+        if (!nextKeys.has(key)) recordPtyRemoval(t, false);
       }
       const next = committed ?? rawNext;
       terminalsRef.current = next;
@@ -313,6 +371,27 @@ export function useGateway(
   const [confirmedPtyNodes, setConfirmedPtyNodes] = useState<ReadonlySet<string>>(() => new Set());
   const [events, setEvents] = useState<Record<string, ThreadEvent[]>>({});
   const eventsRef = useRef<Record<string, ThreadEvent[]>>({});
+  const turnWaiters = useRef(new Set<() => void>());
+
+  function waitForTurnEvent(id: string, matches: (event: ThreadEvent) => boolean) {
+    return new Promise<ThreadEvent | undefined>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        turnWaiters.current.delete(check);
+        reject(new Error("等待会话状态超时，请打开会话确认当前轮次"));
+      }, 5000);
+      function check() {
+        const last = eventsRef.current[id]?.at(-1);
+        const interrupted = isThreadDeleted(id) || stateRef.current !== "connected";
+        if (!interrupted && (!last || !matches(last))) return;
+        clearTimeout(timer);
+        turnWaiters.current.delete(check);
+        resolve(interrupted ? undefined : last);
+      }
+      turnWaiters.current.add(check);
+      check();
+    });
+  }
+
   const deltaBufferByThreadRef = useRef(new Map<string, ThreadEvent[]>());
   const firstDeltaSeenRef = useRef(new Map<string, Set<string>>());
   const flushRafRef = useRef<number | null>(null);
@@ -442,6 +521,7 @@ export function useGateway(
 
   function applyQueueUpdate(notification: QueueUpdatedNotification) {
     const id = notification.thread_id;
+    if (isThreadDeleted(id)) return;
     loadedQueueThreads.current.add(id);
     queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
     clearDeferredQueueError({ threadId: id });
@@ -450,12 +530,14 @@ export function useGateway(
   }
 
   function markThreadQueueConfirmedEmpty(thread_id: string) {
+    if (isThreadDeleted(thread_id)) return;
     loadedQueueThreads.current.add(thread_id);
     setQueueByThread(current => (thread_id in current ? current : { ...current, [thread_id]: [] }));
     setQueueLoadedByThread(current => (current[thread_id] ? current : { ...current, [thread_id]: true }));
   }
 
   function upsertContinuationState(record: TurnContinuationRecord) {
+    if (isThreadDeleted(record.thread_id)) return;
     const overlay = inFlightContinuationOverlay.current;
     if (overlay) {
       const prev = overlay.get(record.thread_id);
@@ -616,6 +698,7 @@ export function useGateway(
     if (next) {
       eventsRef.current = next;
       setEvents(next);
+      for (const check of turnWaiters.current) check();
     }
     updateTurnClock(currentClock => {
       let nextClock = currentClock;
@@ -667,6 +750,7 @@ export function useGateway(
 
   function handleIncomingThreadEvent(event: ThreadEvent) {
     const tid = event.thread_id;
+    if (isThreadDeleted(tid)) return;
     const buffer = deltaBufferByThreadRef.current;
 
     if (isBatchableDeltaEvent(event)) {
@@ -714,6 +798,7 @@ export function useGateway(
 
   function applyInboxItem(item: InboxItem) {
     if (item.kind === "permission") {
+      if (isThreadDeleted(item.thread_id)) return;
       flushPendingThreadEvents(item.thread_id);
       const { kind: _kind, ...request } = item;
       inboxVersion.current++;
@@ -731,6 +816,7 @@ export function useGateway(
       stateRef.current = nextState;
       if (nextState !== "connected") {
         flushPendingThreadEvents();
+        for (const check of turnWaiters.current) check();
         deferredQueueErrorRef.current = null;
         localNodeIdRef.current = null;
         localNodeEpochRef.current = 0;
@@ -782,6 +868,7 @@ export function useGateway(
         ? { ...current, [target_id]: { inFlight: true, stage, detail } } : current);
     },
     onInboxUpdated(pending) {
+      pending = pending.filter(req => !isThreadDeleted(req.thread_id));
       for (const req of pending) flushPendingThreadEvents(req.thread_id);
       inboxVersion.current++;
       setRequests(pending);
@@ -789,6 +876,7 @@ export function useGateway(
       pendingIds.current = new Set(pending.map(request => request.request_id));
     },
     onPermissionRequested(request) {
+      if (isThreadDeleted(request.thread_id)) return;
       flushPendingThreadEvents(request.thread_id);
       inboxVersion.current++;
       setRequests(rows => [...rows.filter(r => r.request_id !== request.request_id), request]);
@@ -1132,7 +1220,7 @@ export function useGateway(
       isStillCurrent?: () => boolean;
     },
   ) {
-    if (client.state !== "connected") return;
+    if (client.state !== "connected" || isThreadDeleted(thread_id)) return;
     loadedQueueThreads.current.add(thread_id);
     const version = (queueVersion.current.get(thread_id) ?? 0) + 1;
     queueVersion.current.set(thread_id, version);
@@ -1178,6 +1266,7 @@ export function useGateway(
     return run(async () => {
       const result = await client.threadQueueEnqueue(params);
       const id = params.thread_id;
+      if (isThreadDeleted(id)) return;
       loadedQueueThreads.current.add(id);
       queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
       clearDeferredQueueError({ threadId: id });
@@ -1192,6 +1281,7 @@ export function useGateway(
     return run(async () => {
       const result = await client.threadQueueEdit(params);
       const id = params.thread_id;
+      if (isThreadDeleted(id)) return;
       loadedQueueThreads.current.add(id);
       queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
       clearDeferredQueueError({ threadId: id });
@@ -1211,6 +1301,7 @@ export function useGateway(
       const result = await client.threadQueueRemove(params);
       if (!result.removed) return;
       const id = params.thread_id;
+      if (isThreadDeleted(id)) return;
       loadedQueueThreads.current.add(id);
       queueVersion.current.set(id, (queueVersion.current.get(id) ?? 0) + 1);
       clearDeferredQueueError({ threadId: id });
@@ -1770,7 +1861,7 @@ export function useGateway(
 
   async function refreshInbox() {
     const version = inboxVersion.current;
-    const pending = await client.inboxList();
+    const pending = (await client.inboxList()).filter(req => !isThreadDeleted(req.thread_id));
     if (version === inboxVersion.current) {
       pendingIds.current = new Set(pending.map(request => request.request_id));
       setRequests(pending);
@@ -1786,7 +1877,8 @@ export function useGateway(
   }, [client]);
 
   useEffect(() => {
-    return client.onPtyExited(({ origin_node_id, pty_id, exit_code }) => {
+    return client.onPtyExited(({ origin_node_id, pty_id, exit_code, reason }) => {
+      if (reason === "disconnected" || isPtyRemoved({ origin_node_id, pty_id })) return;
       const seq = (ptyMutationSeqByNodeRef.current.get(origin_node_id) ?? 0) + 1;
       ptyMutationSeqByNodeRef.current.set(origin_node_id, seq);
       let exitedMap = exitedPtysByNodeRef.current.get(origin_node_id);
@@ -1995,6 +2087,7 @@ export function useGateway(
             if (controller.signal.aborted) return;
             const map = new Map<string, TurnContinuationRecord>();
             for (const record of continuations) {
+              if (isThreadDeleted(record.thread_id)) continue;
               const prev = map.get(record.thread_id);
               if (!prev || record.updated_at_ms >= prev.updated_at_ms) {
                 map.set(record.thread_id, record);
@@ -2120,7 +2213,9 @@ export function useGateway(
       ptyMutationSeqByNodeRef.current.clear();
       spawnedPtysByNodeRef.current.clear();
       exitedPtysByNodeRef.current.clear();
-      removedPtysByNodeRef.current.clear();
+      for (const removals of removedPtysByNodeRef.current.values()) {
+        for (const [id, seq] of removals) if (seq !== "permanent") removals.delete(id);
+      }
       ptyListReqTokenByNodeRef.current.clear();
       return;
     }
@@ -2146,7 +2241,7 @@ export function useGateway(
             removedMap
               ? sessions.filter(s => {
                   const removedAt = removedMap.get(s.pty_id);
-                  return removedAt === undefined || removedAt <= reqSeq;
+                  return removedAt === undefined || (removedAt !== "permanent" && removedAt <= reqSeq);
                 })
               : sessions
           ).map(s => {
@@ -2182,7 +2277,7 @@ export function useGateway(
           }
           if (removedMap) {
             for (const [ptyId, removedAt] of Array.from(removedMap.entries())) {
-              if (removedAt <= reqSeq) removedMap.delete(ptyId);
+              if (removedAt !== "permanent" && removedAt <= reqSeq) removedMap.delete(ptyId);
             }
           }
           if (exitedMap) {
@@ -2247,10 +2342,11 @@ export function useGateway(
     profiles, saveProfile, deleteProfile, quotaByNode, readQuota,
     projects, mounts,
     upsertProject, deleteProject, upsertMount, deleteMount,
+    forgetThread, isThreadDeleted, forgetPty, isPtyRemoved, getLocalNodeId: () => localNodeIdRef.current,
     threads, setThreads, syncThreadModel, getThreadsSnapshot: () => threadsRef.current,
     getThreadMutationSeq: () => threadMutationSeqRef.current, recordCreatedThread, mergeThreadListSnapshot,
     getThreadListEpoch: () => threadListEpochRef.current, waitForThreadList,
-    events, flushPendingThreadEvents,
+    events, flushPendingThreadEvents, waitForTurnEvent,
     getThreadEventsSnapshot: (threadId: string) => eventsRef.current[threadId] ?? [],
     turnStartedAtMsByThread, turnClockByThread,
     getTurnClockSnapshot, sendPrompt, clearTurnStarted,
