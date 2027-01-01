@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { isWorkspaceModeShortcut, type DesktopPlatform } from "../desktopWindow";
+import type { DesktopPlatform } from "../desktopWindow";
 import { IconCheck, IconChevronRight } from "../icons";
 
 export type ContextMenuSwatch = {
@@ -29,6 +29,7 @@ export type ContextMenuItemEntry = {
   label: string;
   icon?: ReactNode;
   shortcut?: string;
+  description?: string;
   disabled?: boolean;
   danger?: boolean;
   checked?: boolean;
@@ -254,6 +255,7 @@ export type ContextMenuProps = {
   ariaLabel?: string;
   portalContainer?: HTMLElement | null;
   trigger?: HTMLElement;
+  compact?: boolean;
   onClose: () => void;
 };
 
@@ -272,6 +274,7 @@ export function ContextMenu({
   ariaLabel = "上下文菜单",
   portalContainer,
   trigger,
+  compact,
   onClose,
 }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
@@ -327,7 +330,7 @@ export function ContextMenu({
       }
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         const lower = e.key.toLowerCase();
-        if (e.key === "," || lower === "k" || lower === "b" || (!e.repeat && isWorkspaceModeShortcut(e))) {
+        if (e.key === "," || lower === "k" || lower === "b") {
           onClose();
         }
       }
@@ -436,7 +439,7 @@ export function ContextMenu({
         role="menu"
         aria-label={ariaLabel}
         tabIndex={-1}
-        className="hitch-context-menu"
+        className="hitch-context-menu" data-compact={compact}
         style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
         onKeyDown={handleMenuKeyDown}
         onContextMenu={e => e.preventDefault()}
@@ -498,6 +501,8 @@ export function ContextMenu({
               type="button"
               role="menuitem"
               data-menu-idx={idx}
+              title={entry.description}
+              aria-description={entry.description}
               className={className}
               disabled={entry.disabled}
               aria-disabled={entry.disabled ? "true" : undefined}

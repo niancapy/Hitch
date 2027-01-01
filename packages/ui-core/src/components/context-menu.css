@@ -24,6 +24,27 @@
   animation: hitch-menu-enter var(--duration-fast) var(--ease-standard) both;
 }
 
+.hitch-context-menu[data-compact="true"] {
+  min-width: min(176px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  padding: 5px;
+  border-radius: var(--radius-md);
+}
+
+.hitch-context-menu[data-compact="true"] .hitch-context-menu-item {
+  min-height: 30px;
+  height: 30px;
+  padding: 0 8px;
+  gap: 8px;
+  border-radius: 5px;
+}
+
+.hitch-context-menu[data-compact="true"] .hitch-context-menu-icon svg {
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.5;
+}
+
 .hitch-context-submenu {
   z-index: 1210;
   min-width: 184px;
@@ -146,6 +167,7 @@
 }
 
 .hitch-context-menu-separator {
+  flex: none;
   height: 1px;
   margin: 4px 8px;
   background: var(--border-subtle);

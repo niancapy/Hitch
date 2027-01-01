@@ -344,30 +344,9 @@ describe("unslop design system static contract", () => {
   });
 });
 
-it("keeps compact workspace mode controls legible on both palettes", async () => {
-  const { fs, path, repoRoot, lightTokens, darkTokens } = await loadStylesContext();
-  const css = fs.readFileSync(path.join(repoRoot, "packages/ui-core/src/components/workspace-tab-bar.css"), "utf8");
-  const group = extractBlock(css, ".ws-mode-switch");
-  expect(group).toContain("height: 26px");
-  expect(group).toContain("padding: 2px");
-  expect(group).toContain("border-radius: 7px");
-  expect(group).toContain("background: var(--bg-active)");
-  const button = extractBlock(css, ".ws-mode-switch button");
-  expect(button).toContain("height: 22px");
-  expect(button).toContain("border-radius: 5px");
-  expect(button).toContain("color: var(--text-secondary)");
-  const active = extractBlock(css, '.ws-mode-switch button[aria-pressed="true"]');
-  expect(active).toContain("background: var(--bg-surface)");
-  expect(active).toContain("color: var(--text-primary)");
-  expect(css).toMatch(/@container[^{}]+max-width:[^{}]+\{\s*\.ws-mode-switch span\s*\{\s*display: none/);
-  expect(css).toMatch(/@media \(max-width: 800px\)\s*\{\s*\.ws-mode-switch span\s*\{\s*display: none/);
-  expect(extractBlock(css, ':root[data-theme="dark"] .ws-mode-switch')).toContain("background: var(--bg-elevated)");
-  expect(extractBlock(css, ':root[data-theme="dark"] .ws-mode-switch button[aria-pressed="true"]'))
-    .toContain("background: var(--bg-active)");
-  expect(contrastRatio(darkTokens.get("--text-primary")!, darkTokens.get("--bg-active")!)).toBeGreaterThanOrEqual(4.5);
-  expect(contrastRatio(darkTokens.get("--text-secondary")!, darkTokens.get("--bg-elevated")!)).toBeGreaterThanOrEqual(4.5);
+it("keeps destructive session actions readable on both menus", async () => {
+  const { lightTokens, darkTokens } = await loadStylesContext();
   for (const tokens of [lightTokens, darkTokens]) {
-    expect(contrastRatio(tokens.get("--text-primary")!, tokens.get("--bg-surface")!)).toBeGreaterThanOrEqual(4.5);
-    expect(contrastRatio(tokens.get("--text-secondary")!, tokens.get("--bg-active")!)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(tokens.get("--status-danger")!, tokens.get("--bg-popover")!)).toBeGreaterThanOrEqual(4.5);
   }
 });

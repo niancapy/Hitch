@@ -629,7 +629,7 @@ it("Orca closes the compact sheet before opening project management or a quick-c
   expect(screen.getByDisplayValue("窄屏草稿")).toBeTruthy();
 });
 
-describe("workspace modes and creation", () => {
+describe("manual workspace creation", () => {
   const button = (name: string) => screen.getByRole("button", { name });
   const click = async (name: string) => act(async () => { fireEvent.click(button(name)); });
   const menuItem = (name: string) => screen.getByRole("menuitem", { name });
@@ -652,7 +652,7 @@ describe("workspace modes and creation", () => {
         target_node_id === "remote-win" ? remote : local },
     });
     await click("工作区 Win 构建机");
-    expect(button("切换到对话视图").getAttribute("aria-pressed")).toBe("true");
+    expect(button("对话 · unavaila").getAttribute("aria-pressed")).toBe("true");
     await click("新建标签页");
     expect(calls).toContainEqual({ method: "node.settings_get", params: { target_node_id: "remote-win" } });
     expect(menuItem("Claude 对话").textContent).toBe("Claude 对话");
@@ -672,12 +672,11 @@ describe("workspace modes and creation", () => {
   });
 
   it("dismisses the open menu in Composer before opening the terminal picker", async () => {
-    vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
     await mountApp();
     await click("新建 Agent 对话");
     await click("更多操作");
     const menu = screen.getByRole("menu", { name: "更多操作" });
-    fireEvent.keyDown(menu, { code: "Backslash", key: "|", ctrlKey: true, shiftKey: true });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: /选择终端或 TUI Agent/ }));
     expect(screen.getByRole("dialog", { name: "选择终端或 TUI Agent" })).toBeTruthy();
     expect(menu.isConnected).toBe(false);
   });
@@ -755,11 +754,11 @@ describe("workspace modes and creation", () => {
     await click("工作区");
     await click("Home");
     expect((button("新建 Agent 对话") as HTMLButtonElement).disabled).toBe(false);
-    await click("切换到终端视图");
+    await click("新建 Agent 对话");
+    await click("选择终端或 TUI Agent");
     const picker = screen.getByRole("dialog", { name: "选择终端或 TUI Agent" });
     expect(within(picker).getByRole("button", { name: "Codex" }).textContent).toContain("gpt-5.4");
     fireEvent.keyDown(picker, { key: "Escape" });
-    await click("切换到对话视图");
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "local only" } });
     await click("发送");
     expect(calls.find(c => c.method === "thread.create")?.params).toMatchObject({
@@ -772,25 +771,25 @@ describe("workspace modes and creation", () => {
     await act(async () => { fireEvent.keyDown(window, { ctrlKey: true, code: "Backquote", key: "`" }); });
     expect(calls.find(c => c.method === "pty.spawn")?.params).toMatchObject({ cwd: null, mount_id: null });
     expect(button("工作区 Mac 主仓库").getAttribute("aria-pressed")).toBe("true");
-    expect(button("切换到终端视图").getAttribute("aria-pressed")).toBe("true");
+    expect(button("zsh").getAttribute("aria-pressed")).toBe("true");
     expect(screen.queryByLabelText("终端抽屉")).toBeNull();
   });
 
   it("keeps a Home shell visible when its returned cwd belongs to a mount", async () => {
     const { calls } = await mountApp();
-    await click("切换到终端视图");
-    await click("普通终端 (Shell)");
+    await click("新建终端");
     expect(calls.find(c => c.method === "pty.spawn")?.params).toMatchObject({ mount_id: null, cwd: null });
     expect(button("工作区 Mac 主仓库").getAttribute("aria-pressed")).toBe("true");
-    expect(button("切换到终端视图").getAttribute("aria-pressed")).toBe("true");
+    expect(button("zsh").getAttribute("aria-pressed")).toBe("true");
     expect(await within(screen.getByRole("main")).findByTestId("terminal-view-pane")).toBeTruthy();
   });
 
   it("offers Shell first and only runnable TUIs, independently from the drawer", async () => {
     const { calls } = await mountApp({ replies: { "node.settings_get": local } });
     await click("工作区 Mac 主仓库");
+    await click("新建 Agent 对话");
     await click("打开终端");
-    await click("切换到终端视图");
+    await click("选择终端或 TUI Agent");
     const dialog = within(screen.getByRole("dialog", { name: "选择终端或 TUI Agent" }));
     const choices = dialog.getAllByRole("button").filter(b => b.getAttribute("aria-label") !== "关闭");
     expect(choices[0]?.textContent).toContain("普通终端 (Shell)");
@@ -806,32 +805,6 @@ describe("workspace modes and creation", () => {
     expect(await drawer.findByTestId("terminal-view-pane")).toBeTruthy();
     expect(screen.getAllByTestId("terminal-view-pane")).toHaveLength(2);
     expect(document.querySelectorAll(".session-pane")).toHaveLength(1);
-  });
-
-  it("remembers each mode's last active tab and falls back after closing it", async () => {
-    const { calls } = await mountApp();
-    await click("工作区 Mac 主仓库");
-    await click("切换到对话视图");
-    fireEvent.change(screen.getByLabelText("消息"), { target: { value: "first" } });
-    for (const action of ["新建 Agent 对话", "新建终端", "新建终端"]) {
-      await click("新建标签页");
-      await act(async () => { fireEvent.click(menuItem(action)); });
-    }
-    const tabs = within(screen.getByRole("navigation", { name: "会话标签" }));
-    fireEvent.click(tabs.getAllByRole("button", { name: "新对话" })[0]!);
-    fireEvent.click(tabs.getAllByRole("button", { name: "zsh" })[0]!);
-    await click("切换到对话视图");
-    expect(screen.getByDisplayValue("first")).toBe(document.activeElement);
-    await click("Home");
-    await click("切换到对话视图");
-    await click("工作区 Mac 主仓库");
-    await click("切换到终端视图");
-    expect(tabs.getAllByRole("button", { name: "zsh" })[0]!.getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(tabs.getAllByRole("button", { name: "关闭 新对话" })[0]!);
-    await click("切换到对话视图");
-    expect(tabs.getAllByRole("button", { name: "新对话" }).map(b => b.getAttribute("aria-pressed"))).toEqual(["true"]);
-    expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("");
-    expect(calls.filter(c => c.method === "pty.spawn")).toHaveLength(2);
   });
 
   it("shares enabled ACP, Shell and TUI choices across empty state, both plus menus and context menu", async () => {
@@ -913,26 +886,7 @@ describe("workspace modes and creation", () => {
     expect(within(screen.getByRole("menu")).queryAllByText(/Claude|Codex/)).toHaveLength(0);
   });
 
-  it("cancels a delayed remote draft when the user reselects terminal mode", async () => {
-    let resolve!: (node: NodeSettingsSnapshot) => void;
-    const pending = new Promise<NodeSettingsSnapshot>(done => { resolve = done; });
-    let delayed = false;
-    const { calls } = await mountApp({ replies: {
-      "node.settings_get": ({ target_node_id }: { target_node_id: string }) =>
-        target_node_id === "remote-win" ? (delayed ? pending : remote) : local,
-    } });
-    await click("在 Win 构建机 新建会话或终端");
-    await act(async () => { fireEvent.click(menuItem("Claude TUI")); });
-    delayed = true;
-    await click("切换到对话视图");
-    expect(calls).toContainEqual({ method: "node.builtin_pi_providers_get", params: { target_node_id: "remote-win" } });
-    await click("切换到终端视图");
-    await act(async () => { resolve(remote); });
-    expect(button("切换到终端视图").getAttribute("aria-pressed")).toBe("true");
-    expect(screen.queryByLabelText("消息")).toBeNull();
-  });
-
-  it("follows a draft promoted in the background instead of jumping to the last chat", async () => {
+  it("keeps the terminal active while a draft is promoted in the background", async () => {
     let resolve!: (thread: ThreadSummary) => void;
     const pending = new Promise<ThreadSummary>(done => { resolve = done; });
     const { calls } = await mountApp({ replies: { "thread.create": () => pending, "thread.prompt": "turn" } });
@@ -946,27 +900,12 @@ describe("workspace modes and creation", () => {
     fireEvent.click(tabs.getAllByRole("button", { name: "新对话" })[0]!);
     fireEvent.change(screen.getByLabelText("消息"), { target: { value: "first" } });
     await click("发送");
-    await click("切换到终端视图");
+    await click("zsh");
     await act(async () => { resolve({ ...existingMacThread, thread_id: "promoted" }); });
-    expect(button("切换到终端视图").getAttribute("aria-pressed")).toBe("true");
-    await click("切换到对话视图");
+    expect(button("zsh").getAttribute("aria-pressed")).toBe("true");
+    await click("Codex · promoted");
     expect(tabs.getByRole("button", { name: "Codex · promoted" }).getAttribute("aria-pressed")).toBe("true");
     expect(calls.find(c => c.method === "thread.subscribe")?.params).toMatchObject({ thread_id: "promoted" });
-  });
-
-  it("does not create a draft from the mode switch on an offline mount", async () => {
-    const { calls } = await mountApp({
-      initialStorage: { "hitch.workspace.tabs.v1": JSON.stringify({
-        "mnt-win": { activeTabId: "pty/r", tabs: [{ id: "pty/r", kind: "terminal", ptyId: "r", nodeId: "remote-win" }] },
-      }) },
-      replies: { "hosts.list": { local_node_id: "local", local_display_name: "Mac", servers: [], ssh_targets: [] } },
-    });
-    await click("工作区 Win 构建机");
-    expect(button("切换到终端视图").getAttribute("aria-pressed")).toBe("true");
-    const before = calls.length;
-    await click("切换到对话视图");
-    expect(calls.slice(before).some(c => c.method === "node.settings_get")).toBe(false);
-    expect(button("切换到终端视图").getAttribute("aria-pressed")).toBe("true");
   });
 
   it.each(["offline", "mismatched snapshot"])("never offers local engines on a remote mount with %s", async failure => {
@@ -982,30 +921,5 @@ describe("workspace modes and creation", () => {
     expect((menuItem("新建终端") as HTMLButtonElement).disabled).toBe(offline);
     expect(calls.some(c => c.method === "node.settings_get" &&
       (c.params as { target_node_id: string }).target_node_id === "remote-win")).toBe(!offline);
-  });
-
-  it.each(["MacIntel", "Win32"])("uses only the exact studio shortcut on %s and respects dialogs", async platform => {
-    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
-    await mountApp();
-    await click("工作区 Mac 主仓库");
-    const mac = platform === "MacIntel";
-    const keys = { code: "Backslash", key: "|", shiftKey: true, metaKey: mac, ctrlKey: !mac };
-    expect(fireEvent.keyDown(window, { ...keys, ctrlKey: !keys.ctrlKey, metaKey: !keys.metaKey })).toBe(true);
-    expect(fireEvent.keyDown(window, { code: "Backslash", ctrlKey: true })).toBe(true);
-    expect(fireEvent.keyDown(window, { ...keys, altKey: true })).toBe(true);
-    await click("打开命令面板");
-    expect(fireEvent.keyDown(window, keys)).toBe(true);
-    fireEvent.keyDown(screen.getByRole("dialog", { name: "命令面板" }), { key: "Escape" });
-    expect(fireEvent.keyDown(window, keys)).toBe(false);
-    const picker = screen.getByRole("dialog", { name: "选择终端或 TUI Agent" });
-    expect(fireEvent.keyDown(window, keys)).toBe(true);
-    await act(async () => { fireEvent.click(within(picker).getByRole("button", { name: "普通终端 (Shell)" })); });
-    expect(button("切换到终端视图").getAttribute("aria-pressed")).toBe("true");
-    expect(fireEvent.keyDown(window, keys)).toBe(false);
-    expect(button("切换到对话视图").getAttribute("aria-pressed")).toBe("true");
-    expect(fireEvent.keyDown(window, keys)).toBe(false);
-    expect(button("切换到终端视图").getAttribute("aria-pressed")).toBe("true");
-    await click("网格主机");
-    expect(fireEvent.keyDown(window, keys)).toBe(true);
   });
 });

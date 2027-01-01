@@ -7,7 +7,7 @@ import type {
 import { adapterDisplayName, adapterKey } from "./Composer";
 import { ModelEffortFields, type ModelSources } from "./components/ModelEffortFields";
 import {
-  detectDesktopPlatform, formatControlShortcut, formatShortcut, usesMacShortcuts, type DesktopPlatform,
+  detectDesktopPlatform, formatControlShortcut, formatShortcut, type DesktopPlatform,
 } from "./desktopWindow";
 import {
   IconArrowUpCircle, IconKeyboard, IconMoon, IconPlus, IconRefresh, IconScanSearch, IconSun,
@@ -542,10 +542,6 @@ function WorkbenchSettings({
         <div className="shortcut-row">
           <span>折叠 / 展开对话侧栏</span>
           <kbd>{formatShortcut("B", platform)}</kbd>
-        </div>
-        <div className="shortcut-row">
-          <span>切换对话 / 终端</span>
-          <kbd>{usesMacShortcuts(platform) ? formatShortcut("⇧\\", "macos") : formatShortcut("Shift \\", platform)}</kbd>
         </div>
         <div className="shortcut-row">
           <span>打开 / 折叠终端抽屉</span>

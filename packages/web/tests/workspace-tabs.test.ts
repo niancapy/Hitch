@@ -17,7 +17,7 @@ import {
   readActiveWorkspaceId,
   readWorkspaceTabsStore,
   reconcileWorkspaceTabsStore,
-  removePtysFromAllWorkspaces,
+  removeSessionFromAllWorkspaces,
   renameWorkspaceTab,
   resolveWorkspaceForTerminal,
   resolveWorkspaceForThread,
@@ -143,7 +143,7 @@ describe("workspaceTabs pure state", () => {
     let store: WorkspaceTabsStore = {};
     store = openTerminalTab(store, "mnt-1", "pty-1");
     store = openTerminalTab(store, "mnt-2", "pty-2");
-    store = removePtysFromAllWorkspaces(store, new Set(["pty-1"]));
+    store = removeSessionFromAllWorkspaces(store, { origin_node_id: "local", pty_id: "pty-1" });
     expect(getWorkspaceTabState(store, "mnt-1").tabs).toEqual([]);
     expect(getWorkspaceTabState(store, "mnt-1").activeTabId).toBeNull();
     expect(getWorkspaceTabState(store, "mnt-2").tabs.map(t => t.id)).toEqual(["pty/pty-2"]);

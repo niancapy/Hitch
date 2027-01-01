@@ -1,6 +1,6 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import type {
-  ClientOptions, DiffFile, HitchRpcClient, HostsListResult, InboxResolvePermissionParams, PermissionMode, PermissionRequest, ProjectMount, ProjectSummary, PtySessionKind, PtySessionSummary,
+  ClientOptions, DiffFile, HitchRpcClient, HostsListResult, InboxResolvePermissionParams, PermissionMode, PermissionRequest, ProjectMount, ProjectSummary, PtyRemovedNotification, ThreadDeletedNotification, PtySessionKind, PtySessionSummary,
   NodeSettingsSnapshot, QueuedMessageConfig, ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams, ThreadHandoffResult,
 } from "@hitch/protocol";
 import {
@@ -10,7 +10,7 @@ import {
   IconSidebarToggle, IconStop, IconSun, IconTerminal, IconTrash, SidebarApprovalPanel, type ApprovalReceipt, ProjectWorkspaceManagerModal, Input, isTerminalTurnEvent, type Message, OrcaSidebar, type OrcaSidebarPreferences, type ReviewDraft,
   HandoffDialog, HandoffSummary, QuotaPanel, sanitizeOrcaSidebarPreferences, shouldIgnoreContextMenuEvent,
   type SettingsSection, type SidebarProjectGroup, type SidebarThreadItem, type SidebarWorkspaceItem, TAB_COLOR_SWATCHES, ThreadApprovalBar, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
-  supportsTui, isWorkspaceModeShortcut, workspaceCreateMenu, type WorkspaceDirectoryCandidate, WorkspaceEmptyState, type WorkspaceRecentThreadOption, WorkspaceTabBar, type WorkspaceTabItem,
+  supportsTui, workspaceCreateMenu, type WorkspaceDirectoryCandidate, WorkspaceEmptyState, type WorkspaceRecentThreadOption, WorkspaceTabBar, type WorkspaceTabItem,
   Dialog, type Layout, NodeSwitcherBar, RemoteHosts, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
   type WorkerDirectory, type WorkerLaunch,
 } from "@hitch/ui-core";
@@ -37,7 +37,7 @@ import {
   readActiveWorkspaceId,
   readWorkspaceTabsStore,
   reconcileWorkspaceTabsStore,
-  removePtysFromAllWorkspaces,
+  removeSessionFromAllWorkspaces,
   renameWorkspaceTab,
   resolveWorkspaceForTerminal,
   resolveWorkspaceForThread,
@@ -226,6 +226,16 @@ const navigation = [
   ["hosts", "网格主机", IconServer],
   ["settings", "设备设置", IconSettings],
 ] as const;
+type RemovedSession = ThreadDeletedNotification | PtyRemovedNotification;
+type SessionMenu = { wsId: string; item: WorkspaceTabItem; isTab: boolean };
+type RemovalPrompt = {
+  session: RemovedSession;
+  title: string;
+  conflict?: boolean;
+  error?: string;
+  pending?: boolean;
+};
+
 type Destination = (typeof navigation)[number][0];
 type Page = Exclude<Destination, "inbox">;
 const status = { connected: "已连接", connecting: "连接中", reconnecting: "重新连接中", disconnected: "已断开" };
@@ -1060,47 +1070,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
     },
     [],
   );
-  const [contextMenu, setContextMenu] = useState<(ContextMenuState & { createIn?: string }) | null>(null);
+  const [contextMenu, setContextMenu] = useState<(ContextMenuState & { createIn?: string; session?: SessionMenu }) | null>(null);
   const [tabMenuOpen, setTabMenuOpen] = useState(false);
   const closeContextMenu = useCallback(() => setContextMenu(null), []);
+  const [removal, setRemoval] = useState<RemovalPrompt | null>(null);
   const [renamingTerminal, setRenamingTerminal] = useState<{ ptyId: string; value: string } | null>(null);
   const [refreshingCapabilities, setRefreshingCapabilities] = useState(false);
   const [dismissedDegradedKey, setDismissedDegradedKey] = useState("");
   const [cmdkOpen, setCmdkOpen] = useState(false);
   const [atBottom, setAtBottom] = useState(true);
   const composerRef = useRef<HTMLTextAreaElement>(null);
-  const activeTerminalPane = useRef<HTMLElement>(null);
-  const modeHistory = useRef(new Map<string, Partial<Record<WorkspaceTab["kind"], string>>>());
-  const modeFocus = useRef<{ kind: WorkspaceTab["kind"]; epoch: number }>(undefined);
-  useLayoutEffect(() => {
-    const history = modeHistory.current;
-    for (const [wsId, last] of history) {
-      const tabs = workspaceTabsById[wsId]?.tabs;
-      if (!tabs?.length) history.delete(wsId);
-      else {
-        if (!tabs.some(t => t.id === last.chat)) delete last.chat;
-        if (!tabs.some(t => t.id === last.terminal)) delete last.terminal;
-      }
-    }
-    if (activeWsTab) {
-      history.set(activeWorkspaceId, { ...history.get(activeWorkspaceId), [activeWsTab.kind]: activeWsTab.id });
-    }
-  }, [workspaceTabsById, activeWorkspaceId, activeWsTab]);
-
-  function focusMode(kind: WorkspaceTab["kind"]) {
-    // Showing the existing pane also triggers HitchTerminalPane's ResizeObserver.
-    const input = kind === "chat" ? composerRef.current
-      : activeTerminalPane.current?.querySelector<HTMLElement>(".xterm-helper-textarea");
-    input?.focus({ preventScroll: true });
-  }
-
-  useEffect(() => {
-    const request = modeFocus.current;
-    if (!request || request.epoch !== chatNavEpoch || request.kind !== activeWsTab?.kind) return;
-    if (request.kind === "chat" && composerRef.current?.disabled) return;
-    modeFocus.current = undefined;
-    focusMode(request.kind);
-  });
   const [file, setFile] = useState<{ path: string; request: number }>();
   const idRef = useRef(id);
   idRef.current = id;
@@ -1183,16 +1162,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
     setDraftStore(current => {
       const existingMsg = ownGet(current.messages, key);
       const hasReturned = Object.prototype.hasOwnProperty.call(current.returned, key);
-      if (!existingMsg && !hasReturned) return current;
+      if (existingMsg === undefined && !hasReturned) return current;
       const nextReturned = hasReturned ? ownDelete(current.returned, key) : current.returned;
       return {
-        messages: existingMsg ? ownSet(current.messages, key, "") : current.messages,
+        messages: ownDelete(current.messages, key),
         returned: nextReturned,
       };
     });
   }
   function restoreFailedDraft(key: string, rawText: string, submitSeq: number, autoMeta?: AutoRestoredDraftMeta) {
-    if (!rawText.trim() || !isSafeDictKey(key)) return;
+    if (!rawText.trim() || !isSafeDictKey(key) || gateway.isThreadDeleted(key)) return;
     const chunk: ReturnedDraftChunk = {
       seq: submitSeq,
       text: rawText,
@@ -2176,6 +2155,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     rethrowOnError = false,
     expectedTab?: { workspaceId: string; instanceKey: string },
   ): Promise<boolean> {
+    if (gateway.isThreadDeleted(next.thread_id)) return false;
     if (!isWorkspaceThread(next)) {
       startNewDraft();
       return false;
@@ -2190,7 +2170,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     };
     const isStillCurrent = () =>
       (shouldActivate ? shouldActivate() : chatNavEpochRef.current === capturedNavEpoch) &&
-      isExpectedTabStillOpen();
+      !gateway.isThreadDeleted(next.thread_id) && isExpectedTabStillOpen();
 
     const hasCachedHistory = !forceColdSync && !shouldActivate && gateway.getThreadEventsSnapshot(next.thread_id).length > 0;
     const needsNodeLoad =
@@ -2612,7 +2592,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const rows = await client.threadList();
     if (chatNavEpochRef.current !== capturedEpoch) return;
     const next = rows.find(t => t.thread_id === result.to_thread_id);
-    if (!next) throw new Error("接力会话已创建，正在等待目标线程可用");
+    if (!next || gateway.isThreadDeleted(next.thread_id)) throw new Error("接力会话已创建，正在等待目标线程可用");
     // P0-2: Publish target thread into threads state/ref BEFORE activating so tabs, activeTabId, id, and draftKey update atomically.
     threadsRef.current = [next, ...threadsRef.current.filter(t => t.thread_id !== next.thread_id)];
     gateway.setThreads(current => [next, ...current.filter(t => t.thread_id !== next.thread_id)]);
@@ -2827,12 +2807,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
     activateWorkspaceTabItem(wsId, targetTab);
   }
 
-  function closeTabInActiveWorkspace(tabId: string, wsId = activeWorkspaceIdRef.current) {
+  function closeTabInActiveWorkspace(tabId: string, wsId = activeWorkspaceIdRef.current, viewOnly = false) {
     const wsState = getWorkspaceTabState(workspaceTabsByIdRef.current, wsId);
     const targetTab = wsState.tabs.find(t => t.id === tabId);
     if (!targetTab) return;
 
-    if (targetTab.kind === "terminal") {
+    if (!viewOnly && targetTab.kind === "terminal") {
       const pty = terminalsRef.current.find(t => t.pty_id === targetTab.ptyId);
       if (pty) {
         closeTerminal(pty);
@@ -2890,45 +2870,91 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
   }
 
-  function removeTerminalsAndFallback(removedPtys: PtySessionSummary[], preferredKeepKey?: string) {
-    if (removedPtys.length === 0) return;
-    const removedIdSet = new Set(removedPtys.map(p => p.pty_id));
-    const removedKeySet = new Set(removedPtys.map(terminalKey));
-    const latestTerminals = terminalsRef.current;
-    const latestOpenIds = openIdsRef.current;
-    const latestId = idRef.current;
-    const remainingTerminals = latestTerminals.filter(t => !removedIdSet.has(t.pty_id));
-    const remainingOpen = latestOpenIds.filter(other => !removedKeySet.has(other));
-
-    terminalsRef.current = remainingTerminals;
-    openIdsRef.current = remainingOpen;
-    gateway.setTerminals(rows => rows.filter(t => !removedIdSet.has(t.pty_id)));
-    setOpenIds(ids => ids.filter(other => !removedKeySet.has(other)));
-
-    const nextWsStore = removePtysFromAllWorkspaces(workspaceTabsByIdRef.current, removedIdSet);
-    workspaceTabsByIdRef.current = nextWsStore;
-    setWorkspaceTabsById(nextWsStore);
-    writeWorkspaceTabsStore(nextWsStore);
-
-    clearDrawerKeysEverywhere(removedKeySet);
-
-    if (removedKeySet.has(latestId)) {
-      const wsId = activeWorkspaceIdRef.current;
-      const wsState = getWorkspaceTabState(nextWsStore, wsId);
-      if (preferredKeepKey && wsState.tabs.some(t => t.id === preferredKeepKey)) {
-        const keepTab = wsState.tabs.find(t => t.id === preferredKeepKey) ?? null;
-        activateWorkspaceTabItem(wsId, keepTab, { mode: "commit" });
-        return;
-      }
-      const nextTab =
-        wsState.tabs.find(t => t.id === wsState.activeTabId) ?? wsState.tabs.at(-1) ?? null;
-      activateWorkspaceTabItem(wsId, nextTab, { mode: "commit" });
+  function closeSessionViews(session: RemovedSession) {
+    const key = "pty_id" in session ? terminalKey(session) : session.thread_id;
+    const wsId = activeWorkspaceIdRef.current;
+    const current = workspaceTabsByIdRef.current;
+    const next = removeSessionFromAllWorkspaces(current, session);
+    const wasActive = idRef.current === key || (next !== current && current[wsId]?.activeTabId === key);
+    if (next !== current) {
+      workspaceTabsByIdRef.current = next;
+      setWorkspaceTabsById(next);
+      writeWorkspaceTabsStore(next);
+    }
+    clearDrawerKeysEverywhere(new Set([key]));
+    openIdsRef.current = openIdsRef.current.filter(id => id !== key);
+    setOpenIds(ids => ids.filter(id => id !== key));
+    if (wasActive) {
+      const ws = getWorkspaceTabState(next, wsId);
+      const fallback = ws.tabs.find(t => t.id === ws.activeTabId) ?? null;
+      activateWorkspaceTabItem(wsId, fallback, { mode: "commit" });
+    } else if (pendingSwitchRef.current?.targetId === key) {
+      bumpChatNavEpoch();
     }
   }
 
+  function applyRemoval(session: RemovedSession) {
+    if ("pty_id" in session) {
+      if (!gateway.forgetPty(session)) return;
+      const id = session.pty_id;
+      terminalsRef.current = terminalsRef.current.filter(t => t.pty_id !== id);
+      setRenamingTerminal(current => current?.ptyId === id ? null : current);
+      updateSidebarPrefs(cur => ({
+        ...cur,
+        pinnedTerminalIds: cur.pinnedTerminalIds?.filter(key => key !== id),
+        terminalCustomTitles: cur.terminalCustomTitles && ownDelete(cur.terminalCustomTitles, id),
+        terminalColors: cur.terminalColors && ownDelete(cur.terminalColors, id),
+      }));
+      const savedKey = "hitch.terminal." + local?.node_id;
+      if (local && sessionStorage.getItem(savedKey) === JSON.stringify([session.origin_node_id, id])) {
+        sessionStorage.removeItem(savedKey);
+      }
+    } else {
+      if (!gateway.forgetThread(session)) return;
+      const id = session.thread_id;
+      threadsRef.current = gateway.getThreadsSnapshot();
+      setThreadSubRecord(id, null);
+      cleanupDraftKeyState(id);
+      clearPromptInFlight(id);
+      updateOptimisticMessages(items => items.filter(item => item.bucketKey !== id));
+      promptPermCommitSeqRef.current.delete(id);
+      approvalGuardByThreadRef.current.delete(id);
+      setApprovalFocus(cur => cur?.threadId === id ? undefined : cur);
+      setReceipts(rows => rows.filter(r => r.thread_id !== id));
+      for (const req of requests) {
+        if (req.thread_id === id) setDrafts(rows => ownDelete(rows, req.request_id));
+      }
+      setReviews(rows => ownDelete(rows, id));
+      setSent(current => current === id ? "" : current);
+      if (handoffTarget?.threadId === id) {
+        handoffReqTokenRef.current++;
+        setHandoffTarget(null);
+      }
+      setPendingHandoff(cur => cur?.to_thread_id === id || cur?.from_thread_id === id ? undefined : cur);
+      setHandoffs(rows => Object.fromEntries(Object.entries(rows)
+        .filter(([key, result]) => key !== id && result.from_thread_id !== id)));
+      updateSidebarPrefs(cur => ({
+        ...cur,
+        pinnedThreadIds: cur.pinnedThreadIds?.filter(key => key !== id),
+        unreadThreadIds: cur.unreadThreadIds?.filter(key => key !== id),
+      }));
+    }
+    const key = "pty_id" in session ? terminalKey(session) : session.thread_id;
+    setRemoval(cur => cur && ("pty_id" in cur.session ? terminalKey(cur.session) : cur.session.thread_id) === key ? null : cur);
+    setContextMenu(cur => cur?.session?.item.id === key ? null : cur);
+    closeSessionViews(session);
+  }
+
+  const onRemoved = useEffectEvent(applyRemoval);
+  useEffect(() => {
+    const offThread = client.onThreadDeleted(onRemoved);
+    const offPty = client.onPtyRemoved(onRemoved);
+    return () => { offThread(); offPty(); };
+  }, [client]);
+
   function closeTerminal(pty: PtySessionSummary) {
     if (!pty.running) {
-      removeTerminalsAndFallback([pty]);
+      closeSessionViews(pty);
       return;
     }
     if (client.state !== "connected") {
@@ -2936,9 +2962,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
       return;
     }
     void run(async () => {
-      await client.ptyKill({ target_node_id: pty.origin_node_id, pty_id: pty.pty_id });
-      removeTerminalsAndFallback([pty]);
+      await stopTerminal(pty);
+      closeSessionViews(pty);
     });
+  }
+
+  async function stopTerminal(pty: PtySessionSummary) {
+    const { origin_node_id, pty_id } = pty;
+    const result = await client.ptyKill({ target_node_id: origin_node_id, pty_id });
+    gateway.setTerminals(rows => rows.map(t => t.pty_id === pty_id && t.origin_node_id === origin_node_id
+      ? { ...t, running: false, exit_code: result?.exit_code ?? t.exit_code } : t));
   }
 
   async function killRunningTerminalsBatch(runningPtys: PtySessionSummary[]) {
@@ -2960,32 +2993,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }
     });
     return { succeeded, failedTabIds, errors };
-  }
-
-  function closeOtherTerminals(keepPtyId: string) {
-    const others = terminals.filter(t => t.pty_id !== keepPtyId);
-    if (!others.length) return;
-    const exitedOthers = others.filter(t => !t.running);
-    const runningOthers = others.filter(t => t.running);
-    if (runningOthers.length === 0) {
-      removeTerminalsAndFallback(exitedOthers, "pty/" + keepPtyId);
-      return;
-    }
-    if (client.state !== "connected") {
-      if (exitedOthers.length > 0) removeTerminalsAndFallback(exitedOthers, "pty/" + keepPtyId);
-      gateway.setError("连接已断开，无法关闭其他运行中的终端");
-      return;
-    }
-    void run(async () => {
-      const { succeeded, errors } = await killRunningTerminalsBatch(runningOthers);
-      const allRemoved = [...exitedOthers, ...succeeded];
-      if (allRemoved.length > 0) {
-        removeTerminalsAndFallback(allRemoved, "pty/" + keepPtyId);
-      }
-      if (errors.length > 0) {
-        throw new Error("部分终端关闭失败 · " + errors.join("；"));
-      }
-    });
   }
 
   function closeOtherTabs(keepKey: string) {
@@ -3195,6 +3202,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       target_node_id, session_kind, title: null, issue_id: null, project_id: directory.project_id,
       mount_id: directory.mount_id, cwd: directory.cwd || null, create_new_worktree, initial_cols: 100, initial_rows: 30,
     });
+    if (gateway.isPtyRemoved(created)) return;
     gateway.setTerminals(rows => [created, ...rows.filter(t => t.pty_id !== created.pty_id)]);
     if (replace) setOpenIds(ids => ids.filter(key => key !== replace));
     const targetWsId = originWorkspaceId ?? resolveWorkspaceForTerminal(created, activeMountsRef.current);
@@ -3246,27 +3254,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
     setTuiTarget({ wsId, nodeId: target, includeShell });
   }
 
-  function switchWorkspaceMode(kind: WorkspaceTab["kind"]) {
-    if (activeWsTab?.kind === kind) {
-      if (pendingSwitchRef.current || coldSwitchControllerRef.current) bumpChatNavEpoch();
-      focusMode(kind);
-      return;
-    }
-    const last = modeHistory.current.get(activeWorkspaceId)?.[kind];
-    const tab = activeWsState.tabs.find(t => t.kind === kind && t.id === last)
-      ?? activeWsState.tabs.findLast(t => t.kind === kind);
-    if (tab) selectTabInActiveWorkspace(tab.id);
-    else if (!creationNodeId(activeWorkspaceId)) {
-      setError("目标设备离线或不可用");
-      return;
-    } else if (kind === "chat") openDraftTabInWorkspace(activeWorkspaceId);
-    else {
-      chooseTui(activeWorkspaceId, true);
-      return;
-    }
-    modeFocus.current = { kind, epoch: chatNavEpochRef.current };
-  }
-
   function openTerminalInWorkspace(targetWorkspaceId: string, overrideNodeId?: string, slot?: WorkerLaunch["slot"]) {
     if (busy) return;
     const mount =
@@ -3309,16 +3296,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
       if (e.isComposing) return;
-      if (isWorkspaceModeShortcut(e, desktop.platform)) {
-        if (pageRef.current !== "studio" || cmdkOpen || document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]')) return;
-        e.preventDefault();
-        e.stopPropagation();
-        if (!e.repeat) {
-          setContextMenu(null);
-          switchWorkspaceMode(activeWsTab?.kind === "terminal" ? "chat" : "terminal");
-        }
-        return;
-      }
       const inTerminal = Boolean((e.target as Element | null)?.closest?.(".xterm"));
       const key = e.key.toLowerCase();
       if (key === "escape" && (pageRef.current !== "studio" || zen) && !e.defaultPrevented &&
@@ -3428,6 +3405,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           ...createdRaw,
           permission_mode: normalizePermissionMode(createdRaw.permission_mode ?? chosenPermissionMode),
         };
+        if (gateway.isThreadDeleted(created.thread_id)) return;
         if (isBlankDraft && capturedPermVersion > 0) {
           clearPermissionDraftIfVersionMatches(activeDraftKey, capturedPermVersion);
         }
@@ -3663,6 +3641,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           ...current,
           permission_mode: normalizePermissionMode(current.permission_mode ?? chosenPermissionMode),
         };
+        if (gateway.isThreadDeleted(created.thread_id)) throw new Error("会话已删除，消息未发送");
         if (!sourceThreadId && sourceDraftKey && capturedWorkspaceVersion > 0) {
           clearDraftWorkspaceIfVersionMatches(sourceDraftKey, capturedWorkspaceVersion);
         }
@@ -3740,10 +3719,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
           );
           if (nextPreview !== workspaceTabsByIdRef.current) {
             workspaceTabsByIdRef.current = nextPreview;
-            const last = modeHistory.current.get(capturedWorkspaceId);
-            if (capturedWorkspaceId === resolvedCreatedWsId && last?.chat === sourceDraftKey) {
-              last.chat = created.thread_id;
-            }
           }
           updateWorkspaceTabs(cur => {
             if (!hasOriginDraftTab(cur, capturedWorkspaceId, sourceDraftKey, originDraftInstanceKey)) {
@@ -3801,7 +3776,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
             // P1-1 / P1-3: Pass rethrowOnError=true so a failed initial subscribe is NEVER swallowed when the user
             // navigated away (e.g. to inbox) while subscribe was in-flight (always blocks prompt & persists Retry).
             activated = await selectThread(created, true, canActivateCreated, false, undefined, true);
+            if (gateway.isThreadDeleted(created.thread_id)) return false;
           } catch (subErr) {
+            if (gateway.isThreadDeleted(created.thread_id)) return false;
             const subMsg = (subErr as Error)?.message || String(subErr);
             const stillHere = canActivateCreated();
             const originDraftStillActive = isOriginDraftActiveInWorkspace();
@@ -3933,6 +3910,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         text: rpcText,
         ...(!isNewThread ? { permission_mode: effectivePermissionMode } : {}),
       });
+      if (gateway.isThreadDeleted(thread_id)) return false;
       if (!isNewThread) {
         const latestCommitSeq = promptPermCommitSeqRef.current.get(thread_id) ?? 0;
         if (permCommitSeq >= latestCommitSeq) {
@@ -3964,6 +3942,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       return true;
     } catch (err) {
       const reason = (err as Error)?.message || String(err);
+      if (gateway.isThreadDeleted(targetDraftKey)) return false;
       if (promptDispatched && targetDraftKey && isUncertainDisconnectError(err, client.state)) {
         // Network disconnect left RPC outcome unknown: keep optimistic bubble until reconnect replay reconciles.
         updateOptimisticMessages(items =>
@@ -4435,7 +4414,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const lastEvent = gateway.events[t.thread_id]?.at(-1);
     const threadStatus: SidebarThreadItem["status"] = pendingThreadIds.has(t.thread_id)
       ? "awaiting_permission"
-      : (turnActive(lastEvent) ?? t.status === "running")
+      : (turnActive(lastEvent) ?? (t.status === "running" || t.status === "awaiting_permission"))
         ? "running"
         : (lastEvent ? lastEvent.event_kind === "turn_failed" : t.status === "failed")
           ? "failed"
@@ -4557,127 +4536,206 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const closeShortcut = formatMenuShortcut("W", menuPlatform);
   const renameShortcut = formatMenuShortcut("R", menuPlatform);
 
-  function openMenuAt(event: MouseEvent, items: ContextMenuEntry[], ariaLabel: string, createIn?: string) {
+  function openMenuAt(
+    event: MouseEvent | React.KeyboardEvent, items: ContextMenuEntry[], ariaLabel: string,
+    target?: string | SessionMenu,
+  ) {
+    const createIn = typeof target === "string" ? target : undefined;
     if (shouldIgnoreContextMenuEvent(event.target)) return;
     event.preventDefault();
     event.stopPropagation();
     if (event.currentTarget instanceof Element && event.currentTarget.closest(".sheet.left")) setSidebarCollapsed(true);
-    const hasCoords = event.clientX !== 0 || event.clientY !== 0;
+    const x = "clientX" in event ? event.clientX : 0;
+    const y = "clientY" in event ? event.clientY : 0;
+    const hasCoords = x !== 0 || y !== 0;
     const rect = !hasCoords && event.currentTarget instanceof Element
       ? event.currentTarget.getBoundingClientRect()
       : null;
     if (createIn) retryCreationPreview(creationNodeId(createIn));
     setContextMenu({
-      x: rect ? rect.left : event.clientX,
-      y: rect ? rect.bottom + 4 : event.clientY,
+      x: rect ? rect.left : x,
+      y: rect ? rect.bottom + 4 : y,
       items,
       ariaLabel,
       createIn,
+      session: typeof target === "object" ? target : undefined,
     });
   }
 
-  function handleThreadContextMenu(item: SidebarThreadItem, event: MouseEvent) {
-    const t = item.thread;
-    const pinned = Boolean(sidebarPrefs.pinnedThreadIds?.includes(t.thread_id));
-    const unread = Boolean(sidebarPrefs.unreadThreadIds?.includes(t.thread_id));
-    const threadEvents = gateway.events[t.thread_id] ?? [];
-    const lastTurnId = threadEvents.at(-1)?.turn_id;
-    const canStop = item.status === "running" && Boolean(lastTurnId);
+  function selectSession(wsId: string, tabId: string) {
+    const tab = getWorkspaceTabState(workspaceTabsByIdRef.current, wsId).tabs.find(t => t.id === tabId);
+    if (sidebarPrefs.unreadThreadIds?.includes(tabId)) {
+      updateSidebarPrefs(cur => ({ ...cur, unreadThreadIds: cur.unreadThreadIds?.filter(id => id !== tabId) }));
+    }
+    if (tab) activateWorkspaceTabItem(wsId, tab);
+    else select(tabId);
+  }
 
-    openMenuAt(event, [
-      {
-        type: "item",
-        id: "thread-open",
-        label: "打开对话",
-        icon: <IconChat size={15} />,
-        onSelect: () => {
-          updateSidebarPrefs(cur => ({
-            ...cur,
-            unreadThreadIds: (cur.unreadThreadIds ?? []).filter(x => x !== t.thread_id),
-          }));
-          select(t.thread_id);
-        },
-      },
-      {
-        type: "item",
-        id: "thread-diff",
-        label: "查看变更",
-        icon: <IconDiff size={15} />,
-        disabled: busy,
-        onSelect: () => {
-          bumpChatNavEpoch();
-          void run(async () => {
-            if (t.thread_id !== id) {
-              const ok = await selectThread(t);
-              if (!ok) return;
-            }
-            showDiff();
-          });
-        },
-      },
-      {
-        type: "item",
-        id: "thread-pin",
-        label: pinned ? "取消置顶" : "置顶",
-        icon: <IconPin size={15} />,
-        onSelect: () => updateSidebarPrefs(cur => ({ ...cur, pinnedThreadIds: toggleStringId(cur.pinnedThreadIds, t.thread_id) })),
-      },
-      {
-        type: "item",
-        id: "thread-unread",
-        label: unread ? "标记为已读" : "标记为未读",
-        icon: <IconBell size={15} />,
-        onSelect: () => updateSidebarPrefs(cur => ({ ...cur, unreadThreadIds: toggleStringId(cur.unreadThreadIds, t.thread_id) })),
-      },
-      { type: "separator" },
-      {
-        type: "item",
-        id: "thread-handoff",
-        label: "移交对话",
-        icon: <IconHandoff size={15} />,
-        disabled: busy || !snapshot,
-        onSelect: () => openHandoffForThread(t),
-      },
-      {
-        type: "item",
-        id: "thread-stop",
-        label: "停止运行",
-        icon: <IconStop size={15} />,
-        danger: true,
-        disabled: !canStop,
-        onSelect: () => {
-          if (lastTurnId) cancel({ thread_id: t.thread_id, turn_id: lastTurnId });
-        },
-      },
-      { type: "separator" },
-      {
-        type: "item",
-        id: "thread-copy",
-        label: "复制",
-        icon: <IconCopy size={15} />,
-        submenu: [
-          {
-            type: "item",
-            id: "thread-copy-title",
-            label: "复制标题",
-            onSelect: () => copyTextToClipboard(item.title, gateway.setError),
-          },
-          {
-            type: "item",
-            id: "thread-copy-path",
-            label: "复制工作区路径",
-            disabled: !t.workspace_path,
-            onSelect: () => copyTextToClipboard(t.workspace_path ?? "", gateway.setError),
-          },
-          {
-            type: "item",
-            id: "thread-copy-id",
-            label: "复制会话 ID",
-            onSelect: () => copyTextToClipboard(t.thread_id, gateway.setError),
-          },
-        ],
-      },
-    ], `会话 ${item.title} 菜单`);
+  function viewThreadDiff(t: ThreadSummary, wsId: string) {
+    const tab = getWorkspaceTabState(workspaceTabsByIdRef.current, wsId).tabs.find(tab => tab.id === t.thread_id);
+    const expected = tab && { workspaceId: wsId, instanceKey: getWorkspaceTabInstanceKey(tab) };
+    const active = activeSubRef.current;
+    bumpChatNavEpoch();
+    void run(async () => {
+      if (active?.threadId !== t.thread_id || active.status !== "ready" || idRef.current !== t.thread_id) {
+        if (!await selectThread(t, false, undefined, false, undefined, false, expected)) return;
+      }
+      showDiff();
+    });
+  }
+
+  function stopThread(t: ThreadSummary) {
+    const { thread_id, origin_node_id: target_node_id } = t;
+    void run(async () => {
+      // thread.list has no turn ID. Acquire the shared replay without switching tabs.
+      const sub = client.threadSubscribe({ thread_id, after_seq: maxEventSeq(gateway.getThreadEventsSnapshot(thread_id)) });
+      try {
+        await sub;
+        gateway.flushPendingThreadEvents(thread_id);
+        const last = gateway.getThreadEventsSnapshot(thread_id).at(-1);
+        const request = requests.find(r => r.thread_id === thread_id);
+        const turn_id = request?.turn_id ?? (last && last.seq >= t.last_seq && turnActive(last) ? last.turn_id : undefined);
+        if (!turn_id) throw new Error("无法确认当前轮次，请打开会话同步后重试");
+        cancel({ thread_id, target_node_id, turn_id });
+      } finally {
+        await sub.unsubscribe();
+      }
+    });
+  }
+
+  function requestPtyRemoval(ptyId: string) {
+    const pty = terminalsRef.current.find(t => t.pty_id === ptyId);
+    if (!pty) return;
+    const session = { origin_node_id: pty.origin_node_id, pty_id: ptyId };
+    if (pty.running) {
+      setRemoval({ session, title: sidebarPrefs.terminalCustomTitles?.[ptyId] || pty.title });
+    } else {
+      void run(() => removeSession(session, false));
+    }
+  }
+
+  async function removeSession(session: RemovedSession, force: boolean) {
+    const target_node_id = session.origin_node_id;
+    if (client.state !== "connected" || !onlineNodeIdsRef.current.has(target_node_id)) {
+      throw new Error(deviceName(target_node_id) + " 离线，请重新连接后重试");
+    }
+    const params = { target_node_id, ...(force && { force: true }) };
+    if ("thread_id" in session) {
+      const result = await client.threadDelete({ ...params, thread_id: session.thread_id });
+      if (result?.deleted !== true || result.thread_id !== session.thread_id) {
+        throw new Error("设备未确认删除该会话，请刷新后重试");
+      }
+    } else {
+      const result = await client.ptyRemove({ ...params, pty_id: session.pty_id });
+      if (result?.removed !== true || result.pty_id !== session.pty_id) {
+        throw new Error("设备未确认清除该终端，请刷新后重试");
+      }
+    }
+    applyRemoval(session);
+  }
+
+  function renderRemovalDialog({ session, title, pending, conflict, error }: RemovalPrompt) {
+    const node = session.origin_node_id;
+    const offline = state !== "connected" || !onlineNodeIdsRef.current.has(node);
+    const threadId = "thread_id" in session ? session.thread_id : undefined;
+    const item = threadId && sidebarThreadItems.find(row => row.thread.thread_id === threadId);
+    const running = !!item && (item.status === "running" || item.status === "awaiting_permission");
+    const count = threadId && gateway.queueLoadedByThread[threadId] ? gateway.queueByThread[threadId]?.length ?? 0 : null;
+    const force = !threadId || !!conflict || running;
+    async function confirm() {
+      if (offline || pending) return;
+      setRemoval({ session, title, pending: true, conflict });
+      try {
+        await removeSession(session, force);
+      } catch (err) {
+        const conflict = force || (err as { code?: number }).code === 409;
+        setRemoval(cur => cur?.session === session
+          ? { session, title, conflict, error: err instanceof Error ? err.message : String(err) }
+          : cur);
+      }
+    }
+    return <Dialog title={threadId ? "永久删除会话" : "停止并清除终端"} open
+      onOpenChange={open => { if (!open && !pending) setRemoval(null); }}>
+      <div className="session-removal">
+        <strong>{title}</strong>
+        <div className="meta">{deviceName(node)} · {threadId ? <>
+          {running ? "正在运行" : conflict ? "状态冲突" : "当前未运行"} · {count === null
+            ? "排队状态未确认" : count ? count + " 条排队消息" : "无排队消息"}
+        </> : "正在运行"}</div>
+        {threadId ? <>
+          <p>{force && "将停止当前运行并撤回待审批请求。"}会话历史和排队消息将永久删除，无法恢复。</p>
+          <p>仅删除 Hitch 会话记录，不会删除工作区目录、代码文件或 Git 历史。</p>
+        </> : <p>将停止终端及其子进程，永久清除终端记录和输出。未保存的工作可能丢失。</p>}
+        {offline ? <p role="alert">设备离线，请重新连接后重试。</p> : error && <p role="alert">{error}</p>}
+      </div>
+      <div className="row justify-end">
+        <Button disabled={pending} onClick={() => setRemoval(null)}>取消</Button>
+        <Button className="danger danger-outline" disabled={offline || pending} onClick={confirm}>
+          {pending ? "处理中…" : !threadId ? "停止并清除" : force ? "停止并删除" : "永久删除"}
+        </Button>
+      </div>
+    </Dialog>;
+  }
+
+  function sessionMenu({ wsId, item, isTab }: SessionMenu): ContextMenuEntry[] {
+    const entries: ContextMenuEntry[] = [];
+    const { id, label } = item;
+    if (!isTab || item.isDraft) entries.push({
+      type: "item", id: "open", label: "打开", icon: item.kind === "chat" ? <IconChat /> : <IconTerminal />,
+      onSelect: () => selectSession(wsId, id),
+    });
+    const closeView = () => closeTabInActiveWorkspace(id, wsId, true);
+    if (item.isDraft) {
+      entries.push({ type: "item", id: "discard", label: "关闭并丢弃草稿", icon: <IconTrash />, danger: true, onSelect: closeView });
+      return entries;
+    }
+    let stop: (() => void) | undefined;
+    let remove: (() => void) | undefined;
+    const terminal = item.kind === "terminal";
+    if (terminal) {
+      const ptyId = id.slice("pty/".length);
+      const pty = terminals.find(t => t.pty_id === ptyId);
+      entries.push(
+        { type: "item", id: "rename", label: "更改终端标题…", icon: <IconPencil />,
+          onSelect: () => setRenamingTerminal({ ptyId, value: label }) },
+        { type: "item", id: "copy", label: "复制终端 ID", icon: <IconCopy />,
+          onSelect: () => copyTextToClipboard(ptyId, setError) },
+      );
+      if (pty?.running) stop = () => void run(() => stopTerminal(pty));
+      if (pty) remove = () => requestPtyRemoval(ptyId);
+    } else {
+      const entry = sidebarThreadItems.find(row => row.thread.thread_id === id);
+      const t = entry?.thread;
+      const pinned = sidebarPrefs.pinnedThreadIds?.includes(id);
+      const unread = sidebarPrefs.unreadThreadIds?.includes(id);
+      entries.push(
+        { type: "item", id: "diff", label: "查看变更", icon: <IconDiff />, disabled: busy || !t,
+          onSelect: () => t && viewThreadDiff(t, wsId) },
+        { type: "item", id: "handoff", label: "换引擎接力…", icon: <IconHandoff />, disabled: busy || !t,
+          onSelect: () => t && openHandoffForThread(t) },
+        { type: "item", id: "pin", label: pinned ? "取消置顶" : "置顶", icon: <IconPin />,
+          onSelect: () => updateSidebarPrefs(cur => ({ ...cur, pinnedThreadIds: toggleStringId(cur.pinnedThreadIds, id) })) },
+        { type: "item", id: "unread", label: unread ? "标记为已读" : "标记为未读", icon: <IconBell />,
+          onSelect: () => updateSidebarPrefs(cur => ({ ...cur, unreadThreadIds: toggleStringId(cur.unreadThreadIds, id) })) },
+        { type: "item", id: "copy", label: "复制会话 ID", icon: <IconCopy />,
+          onSelect: () => copyTextToClipboard(id, setError) },
+      );
+      if (t && (entry.status === "running" || entry.status === "awaiting_permission")) stop = () => stopThread(t);
+      if (t?.thread_kind === "direct" && !t.bot_id) remove = () => {
+        setRemoval({ session: { thread_id: id, origin_node_id: t.origin_node_id }, title: label });
+        if (onlineNodeIdsRef.current.has(t.origin_node_id)) void gateway.loadThreadQueue(id);
+      };
+    }
+    if (stop || isTab) entries.push({ type: "separator" });
+    if (stop) entries.push({ type: "item", id: "stop", label: terminal ? "停止终端" : "停止运行",
+      icon: <IconStop />, disabled: busy, onSelect: stop });
+    if (isTab) entries.push({ type: "item", id: "close", label: "关闭标签", icon: <IconClose />,
+      description: terminal ? "仅关闭视图，保留终端及其进程" : "仅关闭视图，保留会话记录", onSelect: closeView });
+    if (remove) entries.push({ type: "separator" }, {
+      type: "item", id: "remove", label: terminal ? "彻底清除" : "永久删除…",
+      icon: <IconTrash />, danger: true, onSelect: remove,
+    });
+    return entries;
   }
 
   function handleProjectContextMenu(group: SidebarProjectGroup, event: MouseEvent) {
@@ -4795,12 +4853,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
     ], `工作区 ${ws.name} 菜单`, ws.id);
   }
 
-  function handleTerminalContextMenu(pty: PtySessionSummary, event: MouseEvent, scope: "sidebar" | "tab" = "sidebar") {
+  function handleTerminalContextMenu(pty: PtySessionSummary, event: MouseEvent) {
     const pinned = Boolean(sidebarPrefs.pinnedTerminalIds?.includes(pty.pty_id));
     const currentTitle = sidebarPrefs.terminalCustomTitles?.[pty.pty_id]?.trim() || pty.title;
     const currentColor = sidebarPrefs.terminalColors?.[pty.pty_id] ?? "";
     const activeWsTabCount = getWorkspaceTabState(workspaceTabsByIdRef.current, activeWorkspaceIdRef.current).tabs.length;
-    const hasOthers = scope === "tab" ? activeWsTabCount > 1 : terminals.length > 1;
+    const hasOthers = activeWsTabCount > 1;
 
     openMenuAt(event, [
       {
@@ -4836,7 +4894,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         label: "关闭其他",
         icon: <IconClose size={15} />,
         disabled: !hasOthers,
-        onSelect: () => (scope === "tab" ? closeOtherTabs(terminalKey(pty)) : closeOtherTerminals(pty.pty_id)),
+        onSelect: () => closeOtherTabs(terminalKey(pty)),
       },
       { type: "separator" },
       {
@@ -4864,7 +4922,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
   function handleWorkspaceTabContextMenu(tabItem: WorkspaceTabItem, event: MouseEvent) {
     const pty = terminals.find(t => terminalKey(t) === tabItem.id);
     if (pty) {
-      handleTerminalContextMenu(pty, event, "tab");
+      handleTerminalContextMenu(pty, event);
       return;
     }
     const wsState = getWorkspaceTabState(workspaceTabsByIdRef.current, activeWorkspaceIdRef.current);
@@ -4891,30 +4949,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
               label: "查看变更",
               icon: <IconDiff size={15} />,
               disabled: busy,
-              onSelect: () => {
-                const wsId = activeWorkspaceIdRef.current;
-                const tabInstanceKey = getWorkspaceTabInstanceKey(tabItem);
-                const alreadyReady =
-                  idRef.current === item.thread.thread_id &&
-                  activeSubRef.current?.threadId === item.thread.thread_id &&
-                  activeSubRef.current.status === "ready";
-                bumpChatNavEpoch();
-                void run(async () => {
-                  if (!alreadyReady) {
-                    const ok = await selectThread(
-                      item.thread,
-                      false,
-                      undefined,
-                      false,
-                      undefined,
-                      false,
-                      { workspaceId: wsId, instanceKey: tabInstanceKey },
-                    );
-                    if (!ok) return;
-                  }
-                  showDiff();
-                });
-              },
+              onSelect: () => viewThreadDiff(item.thread, activeWorkspaceId),
             },
             {
               type: "item" as const,
@@ -5359,11 +5394,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
         ...cur, collapsedWorkspaceIds: toggleStringId(cur.collapsedWorkspaceIds, id),
       }))}
       onQuickCreate={quickCreate}
-      onSelectSession={(wsId, tabId) => {
-        const tab = getWorkspaceTabState(workspaceTabsByIdRef.current, wsId).tabs.find(t => t.id === tabId);
-        if (tab) activateWorkspaceTabItem(wsId, tab);
-        else select(tabId);
-      }}
+      onSelectSession={selectSession}
+      onSessionContextMenu={(wsId, item, isTab, event) =>
+        openMenuAt(event, [], "会话 " + item.label + " 菜单", { wsId, item, isTab })}
+      onRemoveTerminal={requestPtyRemoval}
       onCloseSession={(wsId, tabId) => closeTabInActiveWorkspace(tabId, wsId)}
       onManageProject={project => setManagedProjectId(project.project_id)}
       onOpenHosts={() => navigate("hosts")}
@@ -5889,7 +5923,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
           }) : undefined}
         onRemoveQueueItem={thread ? queue_id =>
           gateway.removeThreadQueueItem({ thread_id: thread.thread_id, queue_id }) : undefined}
-        onOpenTerminal={nodeId && prefs ? () => switchWorkspaceMode("terminal") : undefined}
+        onOpenTerminal={nodeId && prefs ? () => chooseTui(activeWorkspaceId, true) : undefined}
         onNodeChange={node => run(async () => {
           const sourceDraftKey = draftKeyRef.current;
           gateway.setDesiredNode(node);
@@ -5982,7 +6016,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
         tabs={workspaceTabItems}
         activeTabId={activeWsState.activeTabId}
         {...activeCreation}
-        onSwitchMode={switchWorkspaceMode}
         recentThreads={workspaceRecentThreads}
         layout={layout}
         onLayout={setLayout}
@@ -5993,9 +6026,13 @@ export function App({ socketFactory, onBackgroundPermission }: {
       />
     )}
     drawer={isWorkspaceView && !zen && bottom && <section className="terminal-drawer" aria-label="终端抽屉" data-collapsed={collapsed}>
-        <Button aria-expanded={!collapsed} onClick={() => setCollapsedForWorkspace(activeWorkspaceId, !collapsed)}>
-          <IconTerminal size={14} /> {bottom.title} · {collapsed ? "展开终端" : "收起终端"}
-        </Button>
+        <header className="row">
+          <Button aria-expanded={!collapsed} onClick={() => setCollapsedForWorkspace(activeWorkspaceId, !collapsed)}>
+            <IconTerminal size={14} /><span className="truncate">{bottom.title}</span> · {collapsed ? "展开终端" : "收起终端"}
+          </Button>
+          <Button aria-label="关闭抽屉视图，保留终端" title="仅关闭抽屉视图，保留终端"
+            onClick={() => close(drawer)}><IconClose size={14} /></Button>
+        </header>
         <div hidden={collapsed}>{terminalPane(bottom)}</div>
       </section>}
     topbar={<>
@@ -6025,10 +6062,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
       open={Boolean(contextMenu)}
       x={contextMenu?.x ?? 0}
       y={contextMenu?.y ?? 0}
-      items={contextItems}
+      items={contextMenu?.session ? sessionMenu(contextMenu.session) : contextItems}
+      compact={Boolean(contextMenu?.session)}
       ariaLabel={contextMenu?.ariaLabel}
       onClose={closeContextMenu}
     />
+    {removal && renderRemovalDialog(removal)}
     <Dialog
       title="更改终端标题"
       open={Boolean(renamingTerminal)}
@@ -6430,7 +6469,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
             return (
               <section
                 key={wsTab.id}
-                ref={selected && wsTab.kind === "terminal" ? activeTerminalPane : undefined}
                 aria-label={item.label}
                 className="studio session-pane"
                 hidden={hidden}
