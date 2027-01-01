@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import type { BotRoutine, RoomGoal, RoomGoalTask } from "@hitch/protocol";
 import type { OrchestrationTask, OrchestratorSnapshot, WorkerDelivery, WorkerGate, DiffFile, NodeAgentSlotConfig, NodeSettingsSnapshot, PermissionRequest, ReviewBatchSubmission } from "@hitch/protocol";
 import { App } from "../src/App";
 import { openNewChatDraft, openThreadInWorkspace } from "./testHelpers";
@@ -39,10 +40,9 @@ afterEach(() => {
 });
 
 async function mount(compact = false, onBackgroundPermission?: (request: PermissionRequest) => void, ids = ["t"],
-  initial: Record<string, unknown> = {}) {
-  const storage = new Map<string, string>();
+  initial: Record<string, unknown> = {}, botsEnabled?: boolean, storage = new Map<string, string>()) {
   vi.stubGlobal("localStorage", { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
-  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({ node_id: "local", display_name: "Local" }) }));
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({ node_id: "local", display_name: "Local", ...(botsEnabled !== undefined && { bots_enabled: botsEnabled }) }) }));
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   const media = Object.assign(new EventTarget(), { matches: compact });
   vi.stubGlobal("matchMedia", (query: string) => query.includes("max-width") ? media :
@@ -95,7 +95,8 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
       const reply = replies[method];
       const result = typeof reply === "function" ? reply(params) : reply;
       function respond(value: unknown) {
-        const body = value instanceof Error ? { error: { code: "code" in value ? value.code : 409, message: value.message } } : { result: value };
+        const body = value instanceof Error ? { error: { code: "code" in value ? value.code : 409,
+          message: value.message, data: "data" in value ? value.data : undefined } } : { result: value };
         socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, ...body }) });
       }
       if (result instanceof Promise) void result.then(respond);
@@ -3356,4 +3357,1511 @@ it("recovers missed Mesh updates for an empty remote panel without a WebSocket r
   replies["orchestrator.tasks_list"] = empty;
   await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
   expect(screen.queryByRole("region", { name: "子任务" })).toBeNull();
+});
+
+const bot = {
+  bot_id: "bot-1", slug: "scribe", name: "Scribe", description: "校对", host_node_id: "remote",
+  home_thread_id: "home-1", sleep_status: "awake", default_adapter: { slot: "codex" },
+  default_model: "fast", default_effort: "low", deleted: false, last_hlc_key: "001",
+  default_profile: "default", visible_nodes: [], last_active_at_ms: 1, soul_sha256: null, memory_sha256: null,
+};
+const offer = {
+  kind: "bot_draft_confirm", proposal_id: "offer", thread_id: "", created_at_ms: 1, proposer_bot_id: null,
+  draft: { name: "Reviewer", host_node_id: "local", default_profile: "default", soul_md: "Review",
+    bindings: [{ node_id: "local", local_path: "/work" }], memory_seed: [] },
+};
+const botHome = { thread_id: "home-1", thread_kind: "bot_home", bot_id: bot.bot_id, origin_node_id: "remote",
+  adapter: { slot: "codex" }, workspace_path: "/work" };
+function mountBots(replies: Record<string, unknown> = {}, enabled = true) {
+  return mount(false, undefined, [], {
+    ...remoteReplies, "agent.capabilities_refresh": modelCatalog, "inbox.list": [], "thread.list": [botHome],
+    "bot.list": [bot], "thread.subscribe": [], ...replies,
+  }, enabled);
+}
+
+async function botMenu(name: string) {
+  const row = screen.getByRole("button", { name: /打开对话 Scribe/ });
+  if (name === "编辑设置") fireEvent.keyDown(row, { key: "F10", shiftKey: true });
+  else fireEvent.contextMenu(row);
+  await act(async () => fireEvent.click(screen.getByRole("menuitem", { name })));
+}
+
+it("Bots disabled ignores snapshots and pushes and isolates BotHome", async () => {
+  const { calls, push } = await mountBots({}, false);
+  push("event.bot_updated", bot);
+  push("event.inbox_item", offer);
+  push("event.proposal_updated", { item: offer, status: "pending" });
+  fireEvent.focus(window);
+  expect(screen.queryByRole("region", { name: "Bots 列表" })).toBeNull();
+  expect(screen.queryByText(/Codex · home-1/)).toBeNull();
+  await click("审批");
+  expect(screen.queryByText(/创建 Bot · Reviewer/)).toBeNull();
+  expect(calls.map(c => c.method)).not.toContain("bot.list");
+  expect(calls.map(c => c.method)).not.toContain("inbox.list_proposals");
+});
+
+it.each(["local", "remote"])("Bots creates on %s with live model choices and opens only the new DM", async host => {
+  const saved = { ...bot, bot_id: "bot-2", name: "Code Review", slug: "review", host_node_id: host, home_thread_id: "home-2" };
+  const { calls } = await mountBots({ "bot.create": saved, "hosts.list": { ...hosts, servers: [
+    server, { ...server, node_id: "offline", alias: "Lab", online: false }] } });
+  const list = screen.getByRole("region", { name: "Bots 列表" });
+  expect(list.textContent).toMatch(/Scribe.*@scribe.*DevBox.*在线.*活跃/);
+  expect(screen.queryByText(/Codex · home-1/)).toBeNull();
+  await click("新建 Bot");
+  typeIn("名称", "Code Review");
+  expect(screen.getByLabelText<HTMLInputElement>("@slug").value).toBe("code-review");
+  typeIn("@slug", "review");
+  typeIn("专长简介", "审查变更");
+  typeIn("初始 SOUL.md", "# Review");
+  expect(screen.getByRole<HTMLOptionElement>("option", { name: /Lab.*离线/ }).disabled).toBe(true);
+  await act(async () => typeIn("宿主设备", host));
+  const model = host === "local" ? "gpt-5" : "fast";
+  const effort = host === "local" ? "high" : "low";
+  expect(screen.getByLabelText("模型").textContent).toContain(model);
+  typeIn("模型", model);
+  typeIn("推理档位", effort);
+  await click("创建 Bot");
+  expect(calls).toContainEqual({ method: "bot.create", params: { target_node_id: host, name: "Code Review", slug: "review",
+    description: "审查变更", adapter: { slot: "codex" }, model, effort, soul: "# Review" } });
+  expect(calls).toContainEqual({ method: "thread.subscribe", params: { thread_id: "home-2", after_seq: 0 } });
+  expect(screen.getByRole("heading", { name: "Code Review" })).toBeTruthy();
+});
+
+it("Bots replays remote DM, retries failed sends, streams and isolates consult replies", async () => {
+  const receipt = { bot_id: "bot-1", host_node_id: "remote", accepted: true, turn_id: "turn", thread_id: "home-1" };
+  const delta = { thread_id: "home-1", turn_id: "prev", seq: 1, item_id: null, event_kind: "assistant_delta",
+    payload: { text: "旧消息" }, created_at_ms: 1 };
+  const { calls, replies, push } = await mountBots({ "bot.send": new Error("Host unavailable"),
+    "thread.subscribe": [delta] });
+  await click("打开对话 Scribe");
+  expect(screen.getByText("旧消息")).toBeTruthy();
+  typeIn("消息", "Hello");
+  await click("发送");
+  expect(screen.getByText(/Host unavailable/)).toBeTruthy();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("消息").value).toBe("Hello");
+  replies["bot.send"] = receipt;
+  await click("发送");
+  expect(calls).toContainEqual({ method: "bot.send", params: { bot: "bot-1", text: "Hello", mode: "send",
+    request_id: expect.stringMatching(/^[\da-f-]{36}$/) } });
+  push("event.thread_event", { event: { ...delta, turn_id: "turn", seq: 2, payload: { text: "已收到" } } });
+  push("event.thread_event", { event: { ...delta, turn_id: "turn", seq: 3, event_kind: "turn_completed", payload: {} } });
+  expect(screen.getByText("已收到")).toBeTruthy();
+  await click("只读咨询");
+  expect(screen.queryByText("已收到")).toBeNull();
+  replies["bot.send"] = { ...receipt, thread_id: "consult-2" };
+  replies["thread.subscribe"] = [{ ...delta, thread_id: "consult-2", turn_id: "turn", payload: { text: "咨询结果" } }];
+  typeIn("消息", "只读问题");
+  await click("发送");
+  expect(calls).toContainEqual({ method: "bot.send", params: { bot: "bot-1", text: "只读问题", mode: "consult",
+    request_id: expect.any(String) } });
+  expect(calls).toContainEqual({ method: "thread.subscribe", params: { thread_id: "consult-2", after_seq: 0 } });
+  expect(screen.getByText("咨询结果")).toBeTruthy();
+  replies["thread.subscribe"] = [];
+  await click("私聊");
+  expect(screen.queryByText("咨询结果")).toBeNull();
+  expect(screen.getByText("已收到")).toBeTruthy();
+  expect(calls).toContainEqual({ method: "thread.subscribe", params: { thread_id: "home-1", after_seq: 3 } });
+});
+
+it("Bots edits settings from the keyboard, sleeps, wakes, and confirms deletion", async () => {
+  const { calls, push } = await mountBots({ "bot.sleep": { ...bot, sleep_status: "sleeping" }, "bot.wake": bot,
+    "bot.update": { ...bot, description: "审校" }, "bot.delete": { deleted: true } });
+  await botMenu("编辑设置");
+  expect(screen.getByLabelText<HTMLSelectElement>("宿主设备").disabled).toBe(true);
+  typeIn("专长简介", "审校");
+  await click("保存设置");
+  expect(calls).toContainEqual({ method: "bot.update", params: { bot: "bot-1", description: "审校" } });
+  await botMenu("休眠");
+  expect(calls).toContainEqual({ method: "bot.sleep", params: { bot_id: "bot-1" } });
+  await click("打开对话 Scribe");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("消息").disabled).toBe(true);
+  await click("唤醒");
+  expect(calls).toContainEqual({ method: "bot.wake", params: { bot_id: "bot-1" } });
+  push("event.bot_updated", { ...bot, sleep_status: "sleeping", last_hlc_key: "004" });
+  expect(screen.getByRole("button", { name: "唤醒" })).toBeTruthy();
+  await botMenu("删除 Bot");
+  expect(screen.getByText(/历史.*工作区.*Git/)).toBeTruthy();
+  expect(calls.map(c => c.method)).not.toContain("bot.delete");
+  await click("确认删除");
+  expect(calls).toContainEqual({ method: "bot.delete", params: { bot_id: "bot-1" } });
+  expect(screen.queryByText("Scribe")).toBeNull();
+});
+
+const mind = { bot_id: "bot-1", soul_md: "# Scribe", memory_md: "旧记忆", soul_sha256: "s", memory_sha256: "m" };
+async function mindTab(name: string) {
+  await act(async () => fireEvent.mouseDown(screen.getByRole("tab", { name }), { button: 0 }));
+}
+
+it("Bots saves only edited mind files, keeps rejected drafts, searches, forgets and reloads rollback", async () => {
+  const oid = "a".repeat(40);
+  const { calls, replies } = await mountBots({ "bot.mind_get": mind, "bot.mind_put": new Error("SecretDetected"),
+    "bot.memory_search": [{ path: "MEMORY.md", snippet: "偏好英文" }], "bot.memory_forget": { forgotten: true },
+    "bot.mind_history": { bot_id: "bot-1", session_frozen: true,
+      commits: [{ commit_oid: oid, message: "初始记忆", changed_paths: ["MEMORY.md"], timestamp_ms: 1 }] },
+    "bot.mind_rollback": { bot_id: "bot-1", session_frozen: true, rolled_back_to: oid, new_commit_oid: "b".repeat(40) },
+  });
+  await botMenu("SOUL 与记忆");
+  expect(calls).toContainEqual({ method: "bot.mind_get", params: { bot_id: "bot-1" } });
+  expect(screen.getByLabelText<HTMLTextAreaElement>("SOUL.md 正文").value).toBe("# Scribe");
+  typeIn("SOUL.md 正文", "校对员");
+  await click("保存");
+  expect(screen.getByText(/敏感|密钥/)).toBeTruthy();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("SOUL.md 正文").value).toBe("校对员");
+  replies["bot.mind_put"] = { ...mind, soul_md: "校对员" };
+  await click("保存");
+  expect(calls).toContainEqual({ method: "bot.mind_put", params: { bot_id: "bot-1", soul_md: "校对员" } });
+  await mindTab("MEMORY.md");
+  typeIn("MEMORY.md 正文", "偏好英文");
+  replies["bot.mind_put"] = { ...mind, soul_md: "校对员", memory_md: "偏好英文" };
+  await click("保存");
+  expect(calls).toContainEqual({ method: "bot.mind_put", params: { bot_id: "bot-1", memory_md: "偏好英文" } });
+  await mindTab("检索与遗忘");
+  typeIn("事实或主题", "英文");
+  await click("检索");
+  expect(screen.getByText("偏好英文")).toBeTruthy();
+  expect(calls).toContainEqual({ method: "bot.memory_search", params: { bot: "bot-1", query: "英文" } });
+  await click("遗忘");
+  expect(calls.map(c => c.method)).not.toContain("bot.memory_forget");
+  await click("确认遗忘");
+  expect(calls).toContainEqual({ method: "bot.memory_forget", params: { bot: "bot-1", fact_or_topic: "英文" } });
+  await mindTab("修订历史");
+  expect(screen.getByText(/冻结/)).toBeTruthy();
+  expect(screen.getByText("初始记忆")).toBeTruthy();
+  await click("回滚");
+  replies["bot.mind_get"] = { ...mind, memory_md: "还原的记忆" };
+  await click("确认回滚");
+  expect(calls).toContainEqual({ method: "bot.mind_rollback", params: { bot_id: "bot-1", commit_oid: oid } });
+  await mindTab("MEMORY.md");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("MEMORY.md 正文").value).toBe("还原的记忆");
+});
+
+it("Bots keeps offline hosts visible and blocks remote writes", async () => {
+  const { calls } = await mountBots({ "hosts.list": { ...hosts, servers: [{ ...server, online: false }] } });
+  await click("打开对话 Scribe");
+  expect(screen.getByText(/宿主设备离线/)).toBeTruthy();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("消息").disabled).toBe(true);
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "休眠" }).disabled).toBe(true);
+  await click("SOUL 与记忆");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "保存" }).disabled).toBe(true);
+  expect(calls.map(c => c.method)).not.toContain("bot.mind_put");
+  expect(calls.map(c => c.method)).not.toContain("thread.subscribe");
+});
+
+it.each(["approve", "reject"])("Bots resolves creation offers with %s and removes stale cards", async action => {
+  const { calls, push } = await mountBots({ "inbox.list_proposals": [offer],
+    "inbox.resolve_proposal": { proposal_id: "offer", status: action === "approve" ? "approved" : "rejected",
+      already_resolved: false, result: {} } });
+  await click("审批");
+  expect(screen.getByText("创建 Bot · Reviewer")).toBeTruthy();
+  await click(action === "approve" ? "确认创建" : "拒绝");
+  expect(calls).toContainEqual({ method: "inbox.resolve_proposal", params: { proposal_id: "offer", action } });
+  expect(screen.queryByText("创建 Bot · Reviewer")).toBeNull();
+  const item = { ...offer, proposal_id: "next" };
+  push("event.inbox_item", item);
+  expect(screen.getByText("创建 Bot · Reviewer")).toBeTruthy();
+  push("event.proposal_updated", { item, status: "expired" });
+  expect(screen.queryByText("创建 Bot · Reviewer")).toBeNull();
+});
+
+it("Bots preserves newer push state over stale lists and removes offers resolved during initial load", async () => {
+  let resolveOffers!: (items: unknown[]) => void;
+  const pending = new Promise<unknown[]>(resolve => { resolveOffers = resolve; });
+  const { push } = await mountBots({ "inbox.list_proposals": pending });
+  await act(async () => {
+    push("event.bot_updated", { ...bot, last_hlc_key: "003", sleep_status: "sleeping" });
+    push("event.proposal_updated", { item: offer, status: "approved" });
+    resolveOffers([offer]);
+  });
+  expect(screen.getByRole("region", { name: "Bots 列表" }).textContent).toContain("休眠");
+  await click("审批");
+  expect(screen.queryByText("创建 Bot · Reviewer")).toBeNull();
+});
+
+it("Bots recovers a failed replay and blocks writes if a newly disconnected host disappears from the catalog", async () => {
+  const { calls, replies } = await mountBots({ "thread.subscribe": new Error("Host offline") });
+  await click("打开对话 Scribe");
+  expect(screen.getByText(/Host offline/)).toBeTruthy();
+  replies["thread.subscribe"] = [{ thread_id: "home-1", turn_id: "prev", seq: 1, item_id: null,
+    event_kind: "turn_completed", payload: { final_text: "重试成功" }, created_at_ms: 1 }];
+  await click("重试加载");
+  expect(screen.getByText("重试成功")).toBeTruthy();
+  replies["hosts.list"] = { ...hosts, servers: [{ ...server, online: false }] };
+  replies["bot.list"] = [];
+  typeIn("消息", "未发送草稿");
+  await click("发送");
+  expect(calls.map(call => call.method)).not.toContain("bot.send");
+  await click("刷新 Bots");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("消息").value).toBe("未发送草稿");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "发送" }).disabled).toBe(true);
+  expect(screen.getByRole("region", { name: "Bots 列表" }).textContent).toContain("离线");
+});
+
+it("Bots keeps consultation draft separate and retains the request ID on uncertain retry", async () => {
+  const { calls } = await mountBots({ "bot.send": new Error("bot.send timeout") });
+  await click("打开对话 Scribe");
+  typeIn("消息", "私聊草稿");
+  await click("只读咨询");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("消息").value).toBe("");
+  typeIn("消息", "咨询草稿");
+  await click("发送");
+  await click("发送");
+  const requests = calls.filter(call => call.method === "bot.send").map(call => call.params);
+  expect(requests[0]).toMatchObject({ mode: "consult", text: "咨询草稿", request_id: expect.any(String) });
+  expect(requests[1]).toEqual(requests[0]);
+  await click("私聊");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("消息").value).toBe("私聊草稿");
+});
+
+it("Bots keeps an unsaved mind open when an apparently online host times out in the aggregate catalog", async () => {
+  const { replies, calls } = await mountBots({ "bot.mind_get": mind });
+  await botMenu("SOUL 与记忆");
+  typeIn("SOUL.md 正文", "不要丢失");
+  replies["bot.list"] = ({ target_node_id }: { target_node_id?: string }) =>
+    target_node_id ? new Error("Host timeout") : [];
+  await act(async () => fireEvent.focus(window));
+  expect(screen.getByLabelText<HTMLTextAreaElement>("SOUL.md 正文").value).toBe("不要丢失");
+  expect(calls).toContainEqual({ method: "bot.list", params: { target_node_id: "remote" } });
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "保存" }).disabled).toBe(true);
+  await click("关闭");
+  await click("放弃修改");
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("Bots closes the mind drawer after tab navigation", async () => {
+  await mountBots({ "bot.mind_get": mind });
+  await click("打开对话 Scribe");
+  await click("SOUL 与记忆");
+  await mindTab("修订历史");
+  await click("关闭");
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("Bots leaves the existing engine untouched when editing a legacy Bot", async () => {
+  const legacy = { ...bot, default_adapter: null, default_model: null, default_effort: null, slug: null };
+  const { calls } = await mountBots({ "bot.list": [legacy], "bot.update": { ...legacy, description: "仅改简介" } });
+  await botMenu("编辑设置");
+  typeIn("专长简介", "仅改简介");
+  await click("保存设置");
+  expect(calls).toContainEqual({ method: "bot.update", params: { bot: "bot-1", description: "仅改简介" } });
+});
+
+it("Bots discloses explicit visibility beyond the proposed bindings before approval", async () => {
+  await mountBots({ "inbox.list_proposals": [{ ...offer, draft: { ...offer.draft, visible_nodes: ["local", "Lab"] } }] });
+  await click("审批");
+  expect(screen.getByText(/可见设备.*local.*Lab/)).toBeTruthy();
+});
+
+it("Bots resumes the latest consultation per Bot after leaving the conversation", async () => {
+  const { calls, replies } = await mountBots({ "bot.send": { bot_id: bot.bot_id, host_node_id: "remote",
+    accepted: true, turn_id: "t", thread_id: "consult-3" } });
+  await click("打开对话 Scribe");
+  await click("只读咨询");
+  typeIn("消息", "独立咨询");
+  await click("发送");
+  await click("审批");
+  await click("工作区");
+  await click("打开对话 Scribe");
+  replies["thread.subscribe"] = [{ thread_id: "consult-3", turn_id: "t", seq: 1, item_id: null,
+    event_kind: "turn_completed", payload: { final_text: "后台咨询结果" }, created_at_ms: 1 }];
+  await click("只读咨询");
+  expect(screen.getByText("后台咨询结果")).toBeTruthy();
+  expect(screen.getByText("独立咨询")).toBeTruthy();
+  expect(calls).toContainEqual({ method: "thread.unsubscribe", params: { thread_id: "consult-3" } });
+});
+
+it("Bots retries the same unconfirmed send after navigating away without losing the draft", async () => {
+  const { calls } = await mountBots({ "bot.send": new Error("bot.send timeout") });
+  await click("打开对话 Scribe");
+  typeIn("消息", "保留请求");
+  await click("发送");
+  await click("工作区");
+  await click("打开对话 Scribe");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("消息").value).toBe("保留请求");
+  await click("发送");
+  const sends = calls.filter(c => c.method === "bot.send");
+  expect(sends[0]?.params).toMatchObject({ text: "保留请求", request_id: expect.any(String) });
+  expect(sends[1]?.params).toEqual(sends[0]?.params);
+});
+
+it("Bots checks current host availability even for a menu opened before a catalog timeout", async () => {
+  const { replies, calls } = await mountBots({ "bot.sleep": { ...bot, sleep_status: "sleeping" } });
+  fireEvent.contextMenu(screen.getByRole("button", { name: "打开对话 Scribe" }));
+  replies["bot.list"] = ({ target_node_id }: { target_node_id?: string }) =>
+    target_node_id ? new Error("Host timeout") : [];
+  await act(async () => fireEvent.focus(window));
+  expect(screen.getByRole("region", { name: "Bots 列表" }).textContent).toContain("未确认");
+  const sleep = screen.getByRole<HTMLButtonElement>("menuitem", { name: "休眠" });
+  expect(sleep.disabled).toBe(true);
+  await act(async () => fireEvent.click(sleep));
+  expect(calls.map(call => call.method)).not.toContain("bot.sleep");
+});
+
+it("Bots explicitly clears stored model and effort when returning to engine defaults", async () => {
+  const { calls } = await mountBots({ "bot.update": bot });
+  await botMenu("编辑设置");
+  typeIn("模型", "");
+  typeIn("推理档位", "");
+  await click("保存设置");
+  expect(calls).toContainEqual({ method: "bot.update", params: { bot: "bot-1", model: "", effort: "" } });
+});
+
+it("Bots clears stored overrides when switching engines without choosing a model", async () => {
+  const local = { ...bot, host_node_id: "local" };
+  const { calls } = await mountBots({ "bot.list": [local], "bot.update": local });
+  await botMenu("编辑设置");
+  typeIn("引擎", "system_pi");
+  await click("保存设置");
+  expect(calls).toContainEqual({ method: "bot.update", params: {
+    bot: "bot-1", adapter: { slot: "system_pi" }, model: "", effort: "",
+  } });
+});
+
+it("Bots clears only the stored effort for a model without reasoning levels", async () => {
+  const entry = modelCatalog({ node_id: "remote" }).entries[0];
+  const { calls } = await mountBots({ "bot.update": bot, "agent.capabilities_refresh": {
+    entries: [{ ...entry, models: ["fast", "plain"],
+      model_info: [{ id: "plain", label: "Plain", source: "test", reasoning_efforts: [] }] }], degraded_slots: [],
+  } });
+  await botMenu("编辑设置");
+  typeIn("模型", "plain");
+  expect(screen.getByLabelText<HTMLSelectElement>("推理档位").disabled).toBe(true);
+  await click("保存设置");
+  expect(calls).toContainEqual({ method: "bot.update", params: { bot: "bot-1", model: "plain", effort: "" } });
+});
+
+it("Bots omits already empty overrides when renaming a Bot with an enabled engine", async () => {
+  const defaults = { ...bot, default_model: null, default_effort: null };
+  const { calls } = await mountBots({ "bot.list": [defaults], "bot.update": defaults });
+  await botMenu("编辑设置");
+  typeIn("名称", "Writer");
+  await click("保存设置");
+  expect(calls).toContainEqual({ method: "bot.update", params: { bot: "bot-1", name: "Writer" } });
+});
+
+it.each([false, true])("Bots returns focus to the exact menu trigger on Escape (compact=%s)", async compact => {
+  await mount(compact, undefined, [], { ...remoteReplies, "bot.list": [bot] }, true);
+  if (compact) await click("切换侧栏");
+  const link = screen.getByRole("button", { name: "打开对话 Scribe" });
+  const more = screen.getByRole("button", { name: "Scribe 菜单" });
+  fireEvent.contextMenu(within(link).getByText("Scribe"));
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  expect(document.activeElement).toBe(link);
+  fireEvent.keyDown(more, { key: "F10", shiftKey: true });
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  expect(document.activeElement).toBe(more);
+});
+
+it("Bots explains why a manually cleared slug blocks creation", async () => {
+  await mountBots();
+  await click("新建 Bot");
+  const form = within(screen.getByRole("dialog"));
+  expect(form.queryByRole("alert")).toBeNull();
+  typeIn("名称", "Writer");
+  typeIn("@slug", "");
+  expect(form.getByRole("alert").textContent).toContain("@slug");
+  expect(form.getByRole<HTMLButtonElement>("button", { name: "创建 Bot" }).disabled).toBe(true);
+  typeIn("@slug", "writer");
+  expect(form.queryByRole("alert")).toBeNull();
+  expect(form.getByRole<HTMLButtonElement>("button", { name: "创建 Bot" }).disabled).toBe(false);
+});
+
+it.each(["removed", "restored", "resending"])("Bots ignores a late result when the catalog entry is %s", async state => {
+  let finish!: (reply: object) => void;
+  const { calls, replies } = await mountBots({ "bot.send": new Promise(resolve => { finish = resolve; }) });
+  await click("打开对话 Scribe");
+  await click("只读咨询");
+  typeIn("消息", "旧咨询");
+  await click("发送");
+  expect(calls).toContainEqual({ method: "bot.send", params: { bot: "bot-1", text: "旧咨询", mode: "consult",
+    request_id: expect.any(String) } });
+  replies["bot.list"] = [];
+  await click("刷新 Bots");
+  expect(screen.queryByRole("button", { name: "打开对话 Scribe" })).toBeNull();
+  async function restore() {
+    replies["bot.list"] = [bot];
+    await click("刷新 Bots");
+    await click("打开对话 Scribe");
+  }
+  if (state !== "removed") await restore();
+  if (state === "restored") typeIn("消息", "新草稿");
+  let complete!: (reply: object) => void;
+  if (state === "resending") {
+    replies["bot.send"] = new Promise(resolve => { complete = resolve; });
+    typeIn("消息", "新私聊");
+    await click("发送");
+  }
+  await act(async () => finish(state === "resending" ? new Error("stale failure") : {
+    bot_id: "bot-1", host_node_id: "remote", accepted: true, thread_id: "removed-consult", turn_id: "t",
+  }));
+  if (state === "removed") await restore();
+  if (state === "resending") {
+    expect(screen.queryByText(/stale failure/)).toBeNull();
+    expect(screen.getByLabelText<HTMLTextAreaElement>("消息").disabled).toBe(true);
+    await act(async () => complete({ bot_id: "bot-1", host_node_id: "remote", accepted: true,
+      thread_id: "home-1", turn_id: "new" }));
+    expect(screen.getByLabelText<HTMLTextAreaElement>("消息").disabled).toBe(false);
+    expect(screen.getByText("新私聊").textContent).toBe("新私聊");
+  }
+  if (state === "restored") expect(screen.getByLabelText<HTMLTextAreaElement>("消息").value).toBe("新草稿");
+  await click("只读咨询");
+  expect(calls).not.toContainEqual({ method: "thread.subscribe", params: { thread_id: "removed-consult", after_seq: 0 } });
+  expect(screen.queryByText("旧咨询")).toBeNull();
+});
+
+it("Bots switches from DM to a preserved unavailable tab and shows the retry action", async () => {
+  const storage = new Map([["hitch.workspace.tabs.v1", JSON.stringify({
+    __home__: { activeTabId: "missing", tabs: [{ id: "missing", kind: "chat", threadId: "missing", nodeId: "remote" }] },
+  })]]);
+  await mount(false, undefined, [], { ...remoteReplies, "bot.list": [bot], "thread.subscribe": [] }, true, storage);
+  await click("打开对话 Scribe");
+  expect(screen.getByRole("heading", { name: "Scribe" }).textContent).toBe("Scribe");
+  await click("切换到 对话 · missing");
+  expect(screen.queryByRole("region", { name: "Bot 对话" })).toBeNull();
+  expect(screen.getByRole("button", { name: "重试加载" }).closest('[role="alert"]')?.textContent).toContain("该会话暂不可用");
+});
+
+it("Bots shows the proposed reasoning effort even without a model override", async () => {
+  await mountBots({ "inbox.list_proposals": [{ ...offer, draft: { ...offer.draft, default_effort: "high" } }] });
+  await click("审批");
+  expect(screen.getByText(/推理档位/).textContent).toBe("推理档位 · high");
+});
+
+const localBot = { ...bot, bot_id: "bot-2", name: "Author", slug: "author", host_node_id: "local" };
+const scribe = { group_id: "r", member_id: "bot-1", member_kind: "bot", slug: "scribe", bot_host_node_id: "remote",
+  muted: false, deleted: false, joined_at_ms: 1, last_hlc_key: "001" };
+const author = { ...scribe, member_id: "bot-2", slug: "author", bot_host_node_id: "local" };
+const room = { group_id: "r", name: "校对组", description: "一起校对", created_at_ms: 1, last_hlc_key: "001",
+  deleted: false, members: [scribe], reply_mode: "mentions", default_bot_id: null, max_root_turns: 12, paused: false, hold_id: "" };
+const otherRoom = { ...room, group_id: "s", name: "讨论组", members: [] };
+function roomMessage(seq: number, body_md: string, group_id = "r") {
+  return { group_id, message_id: "msg-" + seq, seq, body_md, sender_kind: "bot", sender_id: "bot-1",
+    sender_name: "Scribe", origin_node_id: "remote", created_at_ms: seq, message_kind: "message",
+    root_id: null, root_node_id: null, reply_to_id: null, chain_depth: 0, mentions: [] };
+}
+function mountRooms(replies: Record<string, unknown> = {}) {
+  return mountBots({ "bot.list": [bot, localBot], "group.list": [room], "group.get": room,
+    "group.list_messages": [], ...replies });
+}
+async function roomMenu(item: string, name = room.name) {
+  fireEvent.contextMenu(screen.getByRole("button", { name: "打开群聊 " + name }));
+  await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: item })));
+}
+
+it.each([false, undefined])("Rooms ignores pushes and timers when bots_enabled is %s", async enabled => {
+  vi.useFakeTimers();
+  const { push, calls } = await mount(false, undefined, [], { "group.list": [room] }, enabled);
+  push("event.group_updated", room);
+  push("event.group_message_received", roomMessage(1, "不能投递"));
+  push("event.group_resync", {});
+  fireEvent.focus(window);
+  await act(async () => vi.advanceTimersByTimeAsync(60_000));
+  expect(screen.queryByRole("region", { name: "群组" })).toBeNull();
+  expect(screen.queryByText("新建群组")).toBeNull();
+  expect(screen.queryByText("不能投递")).toBeNull();
+  expect(calls.filter(c => c.method.startsWith("group."))).toEqual([]);
+});
+
+it.each([false, true])("Rooms restores the exact context menu trigger on Escape (compact=%s)", async compact => {
+  await mount(compact, undefined, [], { "group.list": [room] }, true);
+  if (compact) await click("切换侧栏");
+  const link = screen.getByRole("button", { name: "打开群聊 校对组" });
+  const more = screen.getByRole("button", { name: "校对组 菜单" });
+  fireEvent.contextMenu(within(link).getByText("校对组"));
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  expect(document.activeElement).toBe(link);
+  fireEvent.keyDown(more, { key: "F10", shiftKey: true });
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  expect(document.activeElement).toBe(more);
+});
+
+it("Rooms creates a multi-host group, edits settings, stops, resumes and confirms soft deletion outside the session tree", async () => {
+  const created = { ...room, members: [scribe, author], reply_mode: "default_bot", default_bot_id: "bot-1", max_root_turns: 4 };
+  const renamed = { ...created, name: "复核组", last_hlc_key: "002", reply_mode: "all", default_bot_id: null };
+  const { calls, replies } = await mountRooms({ "group.list": [], "group.create": created, "group.get": created,
+    "group.update": renamed, "group.delete": { ...renamed, deleted: true } });
+  await click("新建群组");
+  const dialog = within(screen.getByRole("dialog"));
+  typeIn("群名", "校对组");
+  typeIn("简介", "一起校对");
+  typeIn("单根最大轮次", "4");
+  fireEvent.click(dialog.getByRole("checkbox", { name: /Scribe.*DevBox.*在线/ }));
+  fireEvent.click(dialog.getByRole("checkbox", { name: /Author.*本机.*在线/ }));
+  typeIn("回复模式", "default_bot");
+  typeIn("默认 Bot", "bot-1");
+  await click("创建群组");
+  expect(calls).toContainEqual({ method: "group.create", params: { name: "校对组", description: "一起校对",
+    members: ["bot-1", "bot-2"], reply_mode: "default_bot", default_bot_id: "bot-1", max_root_turns: 4 } });
+  const chat = within(screen.getByRole("region", { name: "群聊" }));
+  expect(chat.getByRole("heading").textContent).toBe("校对组");
+  expect(chat.getByText(/2 位成员.*2 在线/)).toBeTruthy();
+  await click("编辑设置");
+  typeIn("群名", "复核组");
+  typeIn("回复模式", "all");
+  await click("保存设置");
+  expect(calls).toContainEqual({ method: "group.update", params: expect.objectContaining({ group_id: "r",
+    name: "复核组", reply_mode: "all", default_bot_id: "", expected_last_hlc_key: "001" }) });
+  replies["group.update"] = { ...renamed, paused: true, last_hlc_key: "003" };
+  await click("暂停");
+  expect(calls.at(-1)).toEqual({ method: "group.update", params: { group_id: "r", paused: true, expected_last_hlc_key: "002" } });
+  expect(within(screen.getByRole("region", { name: "群组" })).getByText("已暂停")).toBeTruthy();
+  replies["group.update"] = { ...renamed, last_hlc_key: "004" };
+  await roomMenu("恢复", "复核组");
+  expect(calls.at(-1)).toEqual({ method: "group.update", params: { group_id: "r", paused: false, expected_last_hlc_key: "003" } });
+  await roomMenu("删除群组", "复核组");
+  expect(screen.getByRole("dialog").textContent).toMatch(/软删除.*保留/);
+  expect(calls.some(c => c.method === "group.delete")).toBe(false);
+  await click("确认删除");
+  expect(calls).toContainEqual({ method: "group.delete", params: { group_id: "r", expected_last_hlc_key: "004" } });
+  expect(screen.queryByRole("region", { name: "群聊" })).toBeNull();
+  expect(screen.queryByText("复核组")).toBeNull();
+  expect(calls.filter(c => ["thread.create", "thread.subscribe"].includes(c.method))).toEqual([]);
+});
+
+it("Rooms manages membership and mute independently by Bot ID on the bound host", async () => {
+  const both = { ...room, members: [scribe, author] };
+  const { calls, replies } = await mountRooms({ "group.add_member": both, "group.remove_member": room,
+    "group.set_member_muted": { ...room, members: [{ ...scribe, muted: true }, author] } });
+  await roomMenu("成员管理");
+  expect(screen.getByRole("dialog").textContent).toMatch(/Scribe.*DevBox.*在线/);
+  await click("添加 Author");
+  expect(calls).toContainEqual({ method: "group.add_member", params: { group_id: "r", bot_id: "bot-2", bot_host_node_id: "local" } });
+  await click("静音 Scribe");
+  expect(calls).toContainEqual({ method: "group.set_member_muted", params: { group_id: "r", bot_id: "bot-1", muted: true } });
+  replies["group.set_member_muted"] = both;
+  await click("取消静音 Scribe");
+  expect(calls).toContainEqual({ method: "group.set_member_muted", params: { group_id: "r", bot_id: "bot-1", muted: false } });
+  await click("移除 Author");
+  expect(calls).toContainEqual({ method: "group.remove_member", params: { group_id: "r", bot_id: "bot-2" } });
+  expect(screen.getByRole("button", { name: "添加 Author" })).toBeTruthy();
+});
+
+it("Rooms sends @slug and @all as ordinary messages without a type selector and retries with the same IDs", async () => {
+  const { calls, replies, push } = await mountRooms({ "group.post_message": new Error("Ambiguous bot. Candidates: bot-1") });
+  await click("打开群聊 校对组");
+  const input = screen.getByLabelText<HTMLTextAreaElement>("群消息");
+  const key = (key: string) => fireEvent.keyDown(input, { key });
+  typeIn("群消息", "你好 @");
+  key("Escape");
+  expect(screen.queryByRole("listbox")).toBeNull();
+  typeIn("群消息", "你好 @sc");
+  key("Tab");
+  expect(input.value).toBe("你好 @scribe ");
+  typeIn("群消息", input.value + "@");
+  key("ArrowDown");
+  expect(within(screen.getByRole("listbox")).getByRole("option", { selected: true }).textContent).toContain("@scribe");
+  key("ArrowUp");
+  key("Enter");
+  expect(input.value).toBe("你好 @scribe @all ");
+  expect(screen.queryByRole("combobox", { name: "消息类型" })).toBeNull();
+  await click("发送");
+  const params = { group_id: "r", body_md: "你好 @scribe @all", message_kind: "message",
+    request_id: expect.stringMatching(/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/),
+    message_id: expect.stringMatching(/^[\da-f]{8}-[\da-f]{4}-7[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/) };
+  const posts = () => calls.filter(c => c.method === "group.post_message").map(c => c.params);
+  expect(posts()).toEqual([params]);
+  expect(screen.getByRole("alert").textContent).toContain("Ambiguous bot");
+  expect(input.value).toBe("你好 @scribe @all ");
+  const result = { ...roomMessage(1, "你好 @scribe @all"), sender_kind: "human",
+    message_id: (posts()[0] as { message_id: string }).message_id };
+  replies["group.post_message"] = result;
+  await click("发送");
+  expect(posts()[1]).toEqual(posts()[0]);
+  push("event.group_message_received", result);
+  expect(input.value).toBe("");
+  expect(screen.getAllByText("你好 @scribe @all")).toHaveLength(1);
+  expect(screen.getByRole("log").textContent).not.toContain("普通消息");
+  typeIn("群消息", "@sc");
+  fireEvent.click(screen.getByRole("option", { name: /@scribe/ }));
+  expect(input.value).toBe("@scribe ");
+  replies["group.post_message"] = new Error("Unknown or non-member bot");
+  await click("发送");
+  expect(posts()[2]).toMatchObject({ message_kind: "message", body_md: "@scribe" });
+  expect(posts()[2]).not.toMatchObject({ request_id: (posts()[0] as { request_id: string }).request_id });
+  expect(screen.getByRole("alert").textContent).toContain("Unknown or non-member");
+  expect(input.value).toBe("@scribe ");
+});
+
+it("Rooms keeps type labels on Bot and CLI history", async () => {
+  await mountRooms({ "group.list_messages": [
+    { ...roomMessage(1, "构建已完成"), message_kind: "status" },
+    { ...roomMessage(2, "可以发布吗？"), message_kind: "question", sender_kind: "human", sender_id: "owner" },
+    { ...roomMessage(3, "请继续核对"), message_kind: "handoff" },
+  ] });
+  await click("打开群聊 校对组");
+  const log = within(screen.getByRole("log"));
+  expect(log.getByText("构建已完成").closest("article")?.textContent).toContain("仅同步状态(不唤醒)");
+  expect(log.getByText("可以发布吗？").closest("article")?.textContent).toContain("提问");
+  expect(log.getByText("请继续核对").closest("article")?.textContent).toContain("交接");
+});
+
+it("Rooms reconciles Lagged and reconnect with paged history, live events and deletion", async () => {
+  const first = roomMessage(1, "最早一条");
+  const history = [first, ...Array.from({ length: 50 }, (_, i) => roomMessage(i + 2, "回复 " + (i + 2)))];
+  const { calls, push, socket, replies } = await mountRooms({
+    "group.list_messages": ({ since, limit }: { since: number; limit: number }) => history.filter(m => m.seq > since).slice(0, limit),
+  });
+  await roomMenu("打开群聊");
+  const log = within(screen.getByRole("log"));
+  expect(log.queryByText("最早一条")).toBeNull();
+  expect(log.getByText("回复 51")).toBeTruthy();
+  await click("加载更早消息");
+  expect(log.getByText("最早一条")).toBeTruthy();
+  const live = roomMessage(53, "来自远端");
+  push("event.group_message_received", live);
+  push("event.group_message_received", live);
+  expect(log.getAllByText("来自远端")).toHaveLength(1);
+  expect(screen.getByRole("log").textContent).toMatch(/Scribe.*@scribe.*DevBox/);
+  history.push(roomMessage(52, "丢帧补齐"), live);
+  const paused = { ...room, paused: true, last_hlc_key: "002" };
+  replies["group.list"] = [paused, otherRoom];
+  replies["group.get"] = paused;
+  await act(async () => push("event.group_resync", {}));
+  expect(log.getAllByText("来自远端")).toHaveLength(1);
+  expect(log.getByText("丢帧补齐").compareDocumentPosition(log.getByText("来自远端")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(screen.getByRole("button", { name: "恢复" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "打开群聊 讨论组" })).toBeTruthy();
+  history.push({ ...roomMessage(54, "Room turn limit reached"), sender_kind: "system", message_kind: "status" });
+  vi.useFakeTimers();
+  act(() => socket.onclose!());
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
+  vi.useRealTimers();
+  expect(log.getAllByText("Room turn limit reached")).toHaveLength(1);
+  expect(log.getAllByText("来自远端")).toHaveLength(1);
+  expect(calls.filter(c => c.method === "group.get").map(c => c.params)).toEqual([{ group_id: "r" }, { group_id: "r" }, { group_id: "r" }]);
+  push("event.group_updated", { ...paused, deleted: true, last_hlc_key: "003" });
+  push("event.group_updated", paused);
+  expect(screen.queryByRole("region", { name: "群聊" })).toBeNull();
+  expect(screen.queryByText("校对组")).toBeNull();
+});
+
+it("Rooms isolates drafts, late reads, hidden-room events and stale lists across switches", async () => {
+  let finish!: (value: object) => void;
+  let finishList!: (value: object) => void;
+  const { replies, push } = await mountRooms({ "group.list": [room, otherRoom],
+    "group.get": ({ group_id }: { group_id: string }) => group_id === "r" ? room : otherRoom,
+    "group.list_messages": new Promise(resolve => { finish = resolve; }) });
+  await click("打开群聊 校对组");
+  typeIn("群消息", "第一份草稿");
+  replies["group.list_messages"] = [roomMessage(1, "第二个群", "s")];
+  await click("打开群聊 讨论组");
+  push("event.group_message_received", roomMessage(3, "隐藏群消息"));
+  await act(async () => finish([roomMessage(1, "迟到历史")]));
+  expect(screen.getByRole("log").textContent).toContain("第二个群");
+  expect(screen.getByRole("log").textContent).not.toMatch(/隐藏群消息|迟到历史/);
+  expect(screen.getByLabelText<HTMLTextAreaElement>("群消息").value).toBe("");
+  replies["group.list_messages"] = [];
+  await click("打开群聊 校对组");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("群消息").value).toBe("第一份草稿");
+  replies["group.list"] = new Promise(resolve => { finishList = resolve; });
+  push("event.group_resync", {});
+  push("event.group_updated", { ...room, deleted: true });
+  await act(async () => finishList([room, otherRoom]));
+  expect(screen.queryByText("校对组")).toBeNull();
+  expect(screen.getByRole("button", { name: "打开群聊 讨论组" })).toBeTruthy();
+});
+
+it("Rooms edits multi-host membership in order without depending on a push for each receipt", async () => {
+  const both = { ...room, members: [scribe, author] };
+  const switched = { ...both, last_hlc_key: "002", reply_mode: "default_bot", default_bot_id: "bot-2" };
+  const { calls } = await mountRooms({ "group.add_member": both, "group.update": switched,
+    "group.remove_member": { ...switched, members: [author] } });
+  await roomMenu("编辑群设置");
+  const form = within(screen.getByRole("dialog"));
+  fireEvent.click(form.getByRole("checkbox", { name: /Scribe/ }));
+  fireEvent.click(form.getByRole("checkbox", { name: /Author/ }));
+  typeIn("回复模式", "default_bot");
+  typeIn("默认 Bot", "bot-2");
+  await click("保存设置");
+  expect(calls.filter(c => c.method.startsWith("group.") && c.method !== "group.list")).toEqual([
+    { method: "group.add_member", params: { group_id: "r", bot_id: "bot-2", bot_host_node_id: "local" } },
+    { method: "group.update", params: expect.objectContaining({ group_id: "r", expected_last_hlc_key: "001",
+      reply_mode: "default_bot", default_bot_id: "bot-2" }) },
+    { method: "group.remove_member", params: { group_id: "r", bot_id: "bot-1" } },
+  ]);
+  await roomMenu("成员管理");
+  expect(screen.getByRole("button", { name: "添加 Scribe" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "移除 Author" })).toBeTruthy();
+});
+
+it("Rooms retains settings and reconciles partial writes before retrying", async () => {
+  const both = { ...room, members: [scribe, author] };
+  const { calls, replies } = await mountRooms({ "group.add_member": both, "group.update": new Error("Busy") });
+  await roomMenu("编辑群设置");
+  typeIn("群名", "临时改名");
+  fireEvent.click(screen.getByRole("checkbox", { name: /Author/ }));
+  replies["group.list"] = [both];
+  await click("保存设置");
+  expect(screen.getByRole("alert").textContent).toContain("Busy");
+  expect(screen.getByLabelText<HTMLInputElement>("群名").value).toBe("临时改名");
+  expect(screen.getByRole<HTMLInputElement>("checkbox", { name: /Author/ }).checked).toBe(true);
+  replies["group.update"] = { ...both, name: "临时改名", last_hlc_key: "002" };
+  await click("保存设置");
+  expect(calls.filter(c => c.method === "group.add_member").map(c => c.params)).toEqual([
+    { group_id: "r", bot_id: "bot-2", bot_host_node_id: "local" },
+  ]);
+  expect(screen.getByRole("button", { name: "打开群聊 临时改名" }).textContent).toContain("2 位成员");
+});
+
+it("Rooms preserves the committed pause after a stop-confirmation failure and ignores a stale get", async () => {
+  let finish!: (result: object) => void;
+  const { replies, push } = await mountRooms({ "group.update": new Error("Missing stop confirmation"),
+    "group.get": new Promise(resolve => { finish = resolve; }) });
+  await click("打开群聊 校对组");
+  push("event.group_updated", { ...room, members: [{ ...scribe, muted: true }] });
+  await act(async () => finish(room));
+  await click("成员");
+  expect(screen.getByRole("button", { name: "取消静音 Scribe" })).toBeTruthy();
+  await act(async () => fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "关闭" })));
+  const paused = { ...room, paused: true, last_hlc_key: "002" };
+  replies["group.list"] = [paused];
+  replies["group.get"] = paused;
+  await click("暂停");
+  expect(screen.getByRole("alert").textContent).toContain("Missing stop confirmation");
+  expect(screen.getByRole("button", { name: "恢复" })).toBeTruthy();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("群消息").disabled).toBe(false);
+});
+
+it("Rooms clears the active chat and listeners when a new health snapshot drops the gate", async () => {
+  const { push, calls, socket } = await mountRooms();
+  await click("打开群聊 校对组");
+  const before = calls.filter(c => c.method.startsWith("group."));
+  vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ node_id: "local", display_name: "Local" })));
+  vi.useFakeTimers();
+  act(() => socket.onclose!());
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
+  vi.useRealTimers();
+  push("event.group_updated", room);
+  push("event.group_resync", {});
+  expect(screen.queryByRole("region", { name: "群聊" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "群组" })).toBeNull();
+  expect(calls.filter(c => c.method.startsWith("group."))).toEqual(before);
+});
+
+it("Rooms seeks the latest window of a large, non-contiguous history before loading older pages", async () => {
+  const history = Array.from({ length: 5000 }, (_, i) => roomMessage(2 * i + 3, "历史 " + i));
+  let fetched = 0;
+  await mountRooms({ "group.list_messages": ({ since, limit }: { since: number; limit: number }) => {
+    const rows = history.filter(m => m.seq > since).slice(0, limit);
+    fetched += rows.length;
+    return rows;
+  } });
+  await click("打开群聊 校对组");
+  const log = within(screen.getByRole("log"));
+  expect(log.getAllByRole("article")).toHaveLength(50);
+  expect(log.getByText("历史 4999")).toBeTruthy();
+  expect(log.queryByText("历史 4949")).toBeNull();
+  expect(fetched).toBeLessThan(1500);
+  await click("加载更早消息");
+  expect(log.getAllByRole("article")).toHaveLength(100);
+  expect(log.getByText("历史 4900")).toBeTruthy();
+  expect(log.getAllByText("历史 4950")).toHaveLength(1);
+});
+
+it("Rooms keeps an in-flight failure with its original group and leaves the next draft alone", async () => {
+  let rejectPost!: (value: Error) => void;
+  const { calls } = await mountRooms({ "group.list": [room, otherRoom],
+    "group.get": ({ group_id }: { group_id: string }) => group_id === "r" ? room : otherRoom,
+    "group.post_message": new Promise(resolve => { rejectPost = resolve; }) });
+  await click("打开群聊 校对组");
+  typeIn("群消息", "请求复核");
+  await act(async () => fireEvent.keyDown(screen.getByLabelText("群消息"), { key: "Enter" }));
+  expect(calls.find(c => c.method === "group.post_message")?.params).toMatchObject({
+    group_id: "r", message_kind: "message", body_md: "请求复核",
+  });
+  await click("打开群聊 讨论组");
+  typeIn("群消息", "另一个群的草稿");
+  await act(async () => rejectPost(new Error("Room turn limit reached")));
+  expect(screen.queryByText(/Room turn limit reached/)).toBeNull();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("群消息").value).toBe("另一个群的草稿");
+  await click("打开群聊 校对组");
+  expect(screen.getByRole("alert").textContent).toContain("Room turn limit reached");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("群消息").value).toBe("请求复核");
+});
+
+it("Rooms fills every gap after the first empty history was confirmed", async () => {
+  const { replies, push } = await mountRooms();
+  await click("打开群聊 校对组");
+  const backlog = Array.from({ length: 60 }, (_, i) => roomMessage(i + 1, "追补 " + (i + 1)));
+  push("event.group_message_received", backlog[0]!);
+  replies["group.list_messages"] = ({ since, limit }: { since: number; limit: number }) =>
+    backlog.filter(row => row.seq > since).slice(0, limit);
+  await act(async () => push("event.group_resync", {}));
+  const log = within(screen.getByRole("log"));
+  expect(log.getAllByRole("article").map(el => el.querySelector("p")?.textContent)).toEqual(backlog.map(m => m.body_md));
+});
+
+it("Rooms distinguishes reserved and ambiguous handles from selectable single-member mentions", async () => {
+  const group = { ...room, members: [scribe, { ...author, slug: "scribe" },
+    { ...author, member_id: "broadcast", slug: "all" }, { ...author, member_id: "reserved", slug: "everyone" }] };
+  const { calls } = await mountRooms({ "group.list": [group], "group.get": group, "group.post_message": new Error("Unexpected broadcast") });
+  await click("打开群聊 校对组");
+  typeIn("群消息", "@");
+  const choices = within(screen.getByRole("listbox")).getAllByRole("option");
+  expect(choices.filter(el => el.getAttribute("aria-disabled") !== "true").map(el => el.textContent)).toEqual(["@all 全部成员"]);
+  expect(choices.filter(el => el.textContent?.includes("同名")).map(el => el.textContent)).toEqual([
+    expect.stringContaining("DevBox"), expect.stringContaining("本机"),
+  ]);
+  expect(choices.filter(el => el.textContent?.includes("全员保留词"))).toHaveLength(2);
+  typeIn("群消息", "@everyone");
+  const input = screen.getByLabelText<HTMLTextAreaElement>("群消息");
+  await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
+  expect(calls.filter(c => c.method === "group.post_message")).toEqual([]);
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(input.value).toBe("@everyone");
+  typeIn("群消息", "@sc");
+  expect(screen.getByRole("listbox").textContent).toContain("同名");
+  fireEvent.keyDown(screen.getByLabelText("群消息"), { key: "Escape" });
+  expect(screen.queryByRole("listbox")).toBeNull();
+});
+
+it("Rooms keeps the user's scroll position when the receipt follows the live echo", async () => {
+  let finish!: (value: object) => void;
+  const { calls, push } = await mountRooms({ "group.post_message": new Promise(resolve => { finish = resolve; }) });
+  await click("打开群聊 校对组");
+  const log = screen.getByRole("log");
+  Object.defineProperties(log, { scrollHeight: { value: 1200 }, clientHeight: { value: 400 } });
+  typeIn("群消息", "已发");
+  await click("发送");
+  const params = calls.find(c => c.method === "group.post_message")!.params as { message_id: string };
+  const echo = { ...roomMessage(1, "已发"), sender_kind: "human", message_id: params.message_id };
+  push("event.group_message_received", echo);
+  log.scrollTop = 120;
+  fireEvent.scroll(log);
+  await act(async () => finish(echo));
+  expect(log.scrollTop).toBe(120);
+  expect(within(log).getAllByText("已发")).toHaveLength(1);
+});
+
+it("Rooms lets the owner deselect a newly offline candidate without losing the form", async () => {
+  const { replies } = await mountRooms();
+  await click("新建群组");
+  typeIn("群名", "保留群名");
+  const form = within(screen.getByRole("dialog"));
+  fireEvent.click(form.getByRole("checkbox", { name: /Scribe/ }));
+  replies["hosts.list"] = { ...hosts, servers: [{ ...server, online: false }] };
+  replies["bot.list"] = [localBot];
+  await act(async () => fireEvent.focus(window));
+  const remote = form.getByRole<HTMLInputElement>("checkbox", { name: /Scribe.*离线/ });
+  const create = form.getByRole<HTMLButtonElement>("button", { name: "创建群组" });
+  expect(create.disabled).toBe(true);
+  expect(remote.disabled).toBe(false);
+  fireEvent.click(remote);
+  expect(remote.checked).toBe(false);
+  expect(remote.disabled).toBe(true);
+  expect(create.disabled).toBe(false);
+  expect(screen.getByLabelText<HTMLInputElement>("群名").value).toBe("保留群名");
+});
+
+it("Rooms reopens the history search when new messages overtake its upper bound", async () => {
+  const history = Array.from({ length: 90 }, (_, i) => roomMessage(i + 1, "消息 " + (i + 1)));
+  const probes: number[] = [];
+  let release!: () => void;
+  await mountRooms({ "group.list_messages": ({ since, limit }: { since: number; limit: number }) => {
+    probes.push(since);
+    if (probes.length > 24) return new Error("历史请求超出测试上限");
+    const rows = history.filter(m => m.seq > since).slice(0, limit);
+    if (probes.length === 2) return new Promise(resolve => { release = () => resolve(rows); });
+    return rows;
+  } });
+  await click("打开群聊 校对组");
+  for (let seq = 91; seq <= 120; seq++) history.push(roomMessage(seq, "消息 " + seq));
+  await act(async () => release());
+  expect(probes.length, probes.join(", ")).toBeLessThanOrEqual(24);
+  const log = within(screen.getByRole("log"));
+  expect(log.getAllByRole("article").map(el => el.querySelector("p")?.textContent))
+    .toEqual(Array.from({ length: 50 }, (_, i) => "消息 " + (71 + i)));
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "加载更早消息" }).disabled).toBe(false);
+});
+
+it("Rooms bounds continuous history growth and permits a retry", async () => {
+  let tail = 90;
+  let requests = 0;
+  const { replies } = await mountRooms({ "group.list_messages": ({ since, limit }: { since: number; limit: number }) => {
+    if (++requests > 150) return new Error("历史请求超出测试上限");
+    const count = Math.min(limit, Math.max(0, tail - since));
+    if (count < 50) tail = since + 51;
+    return Array.from({ length: count }, (_, i) => roomMessage(since + i + 1, "持续写入"));
+  } });
+  await click("打开群聊 校对组");
+  expect(screen.getByRole("alert").textContent).toContain("群历史分页未收敛");
+  expect(requests).toBeLessThanOrEqual(128);
+  replies["group.list_messages"] = [roomMessage(1, "已恢复")];
+  await click("重试加载");
+  expect(screen.getByRole("log").textContent).toContain("已恢复");
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("Rooms suppresses code mentions and resumes completion after a leading inline code span", async () => {
+  await mountRooms();
+  await click("打开群聊 校对组");
+  for (const text of ["```py\n@", "~~~\n@", "`@sc"]) {
+    typeIn("群消息", text);
+    expect(screen.queryByRole("listbox"), text).toBeNull();
+  }
+  typeIn("群消息", "```code``` @sc");
+  expect(screen.getByRole("option", { name: /@scribe/ })).toBeTruthy();
+});
+
+it.each(["@sc", "@everyone"])("Rooms leaves Shift+Enter to the textarea with candidates for %s", async text => {
+  const group = { ...room, members: [scribe, { ...author, slug: "everyone" }] };
+  const { calls } = await mountRooms({ "group.list": [group], "group.get": group });
+  await click("打开群聊 校对组");
+  const input = screen.getByLabelText<HTMLTextAreaElement>("群消息");
+  typeIn("群消息", text);
+  expect(screen.getByRole("option").getAttribute("aria-disabled")).toBe(text === "@everyone" ? "true" : null);
+  expect(fireEvent.keyDown(input, { key: "Enter", shiftKey: true })).toBe(true);
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(input.value).toBe(text);
+  typeIn("群消息", text + "\n");
+  expect(input.value).toBe(text + "\n");
+  expect(calls.filter(c => c.method === "group.post_message")).toEqual([]);
+});
+
+it("Rooms does not complete or send on modified keys or during IME composition", async () => {
+  const { calls } = await mountRooms();
+  await click("打开群聊 校对组");
+  const input = screen.getByLabelText<HTMLTextAreaElement>("群消息");
+  typeIn("群消息", "@sc");
+  for (const key of ["Enter", "Tab"]) {
+    for (const modifier of ["ctrlKey", "metaKey", "altKey", "isComposing"]) {
+      expect(fireEvent.keyDown(input, { key, [modifier]: true }), key + " " + modifier).toBe(true);
+      expect(input.value).toBe("@sc");
+    }
+  }
+  expect(fireEvent.keyDown(input, { key: "Tab", shiftKey: true })).toBe(true);
+  expect(input.value).toBe("@sc");
+  typeIn("群消息", "输入法选词");
+  expect(fireEvent.keyDown(input, { key: "Enter", isComposing: true })).toBe(true);
+  expect(calls.filter(c => c.method === "group.post_message")).toEqual([]);
+});
+
+it("Rooms accepts a newer list revision after a concurrent group.get completes first", async () => {
+  const { replies, push } = await mountRooms();
+  await click("打开群聊 校对组");
+  let resolveList!: (rows: object[]) => void;
+  replies["group.list"] = new Promise(resolve => { resolveList = resolve; });
+  replies["group.get"] = { ...room, name: "较早详情", last_hlc_key: "002" };
+  await act(async () => push("event.group_resync", {}));
+  const chat = within(screen.getByRole("region", { name: "群聊" }));
+  expect(chat.getByRole("heading").textContent).toBe("较早详情");
+  await act(async () => resolveList([{ ...room, name: "最新群名", last_hlc_key: "003", paused: true }]));
+  expect(chat.getByRole("heading").textContent).toBe("最新群名");
+  expect(screen.getByRole("button", { name: "打开群聊 最新群名" }).textContent).toContain("已暂停");
+});
+
+it("Rooms excludes removed members from the sidebar and header counts", async () => {
+  const group = { ...room, members: [scribe, { ...author, deleted: true }] };
+  await mountRooms({ "group.list": [group], "group.get": group });
+  expect(screen.getByRole("button", { name: "打开群聊 校对组" }).textContent).toContain("1 位成员");
+  await click("打开群聊 校对组");
+  expect(screen.getByRole("region", { name: "群聊" }).textContent).toContain("1 位成员 · 1 在线");
+});
+
+it("Rooms reports a changed older page without dropping the loaded window", async () => {
+  const history = Array.from({ length: 200 }, (_, i) => roomMessage(i + 1, "消息 " + (i + 1)));
+  const { replies } = await mountRooms({
+    "group.list_messages": ({ since, limit }: { since: number; limit: number }) =>
+      history.filter(m => m.seq > since && (m.seq <= 60 || m.seq > 150)).slice(0, limit),
+  });
+  await click("打开群聊 校对组");
+  let reads = 0;
+  replies["group.list_messages"] = ({ since, limit }: { since: number; limit: number }) => {
+    if (++reads > 24) return new Error("历史请求超出测试上限");
+    return history.filter(m => m.seq > since && (reads > 1 || m.seq > 150)).slice(0, limit);
+  };
+  await click("加载更早消息");
+  expect(screen.getByRole("alert").textContent).toContain("群历史分页范围已变化");
+  const log = within(screen.getByRole("log"));
+  expect(log.getByText("消息 151")).toBeTruthy();
+  expect(log.queryByText("消息 150")).toBeNull();
+  await click("加载更早消息");
+  expect(log.getByText("消息 150")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+const goal: RoomGoal = { group_id: "r", goal_md: "检查发布包", revision: 3, updated_at_ms: 1, updated_by: "local" };
+const checklist: RoomGoalTask = {
+  group_id: "r", task_id: "check", title: "校对清单", description: "逐项核对", revision: 2, status: "dispatched",
+  assignee_bot_id: "bot-1", assignee_node_id: "remote", deps: [], linked_task_id: "worker", linked_run_id: "run",
+  artifact_id: "bundle", gate_pending: true, created_at_ms: 1, updated_at_ms: 1,
+};
+const routine: BotRoutine = {
+  bot_id: "bot-1", host_node_id: "remote", routine_id: "daily", name: "每日校对", prompt: "阅读报告",
+  schedule_kind: "cron", schedule_expr: "0 9 * * *", timezone: "+08:00", missed_policy: "coalesce_latest",
+  enabled: true, paused: false, next_run_at_utc_ms: 1800000000000, last_run_at_utc_ms: 1799913600000,
+  last_status: "failed", last_error: "超出预算", revision: 4, created_at_ms: 1, updated_at_ms: 1,
+};
+const uuid = expect.stringMatching(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+const planMethod = /^(group\.(goal|task)|bot\.routine)_/;
+const routineEvent = { bot_id: "bot-1", routine_id: "daily" };
+
+it("Planning ignores disabled snapshots, timers, focus and all change notifications", async () => {
+  vi.useFakeTimers();
+  const { calls, push } = await mountBots({ "group.list": [room] }, false);
+  push("event.group_goal_updated", { group_id: "r" });
+  push("event.bot_routine_updated", routineEvent);
+  push("event.group_resync", {});
+  fireEvent.focus(window);
+  await act(async () => vi.advanceTimersByTimeAsync(60_000));
+  expect(screen.queryByRole("button", { name: /^(目标|例程)$/ })).toBeNull();
+  expect(calls.filter(c => planMethod.test(c.method))).toEqual([]);
+});
+
+it("Planning protects the original goal revision, reloads on conflict and confirms clearing", async () => {
+  const { replies, calls, push } = await mountRooms({
+    "group.goal_get": goal, "group.task_list": [], "group.goal_set": new Error("Revision conflict"),
+  });
+  await click("打开群聊 校对组");
+  expect(calls.filter(c => planMethod.test(c.method))).toEqual([]);
+  expect(screen.getByLabelText("群消息").parentElement!.querySelector("select,[role=combobox]")).toBeNull();
+  const trigger = screen.getByRole("button", { name: "目标" });
+  await click("目标");
+  expect(calls.filter(c => planMethod.test(c.method))).toEqual([
+    { method: "group.goal_get", params: { group_id: "r" } }, { method: "group.task_list", params: { group_id: "r" } },
+  ]);
+  const text = () => screen.getByLabelText<HTMLTextAreaElement>("共享目标").value;
+  expect(text()).toBe("检查发布包");
+  expect(screen.getByText(/版本 3/)).toBeTruthy();
+  typeIn("共享目标", "准备发布");
+  await click("保存目标");
+  expect(calls).toContainEqual({ method: "group.goal_set", params: {
+    group_id: "r", goal_md: "准备发布", expected_revision: 3, request_id: uuid,
+  } });
+  expect(screen.getByRole("alert").textContent).toContain("版本冲突");
+  replies["group.goal_get"] = { ...goal, goal_md: "同事已更新", revision: 4 };
+  await act(async () => push("event.group_goal_updated", { group_id: "r" }));
+  expect(text()).toBe("准备发布");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "保存目标" }).disabled).toBe(true);
+  await click("重新加载");
+  expect(text()).toBe("同事已更新");
+  typeIn("共享目标", "可以发布");
+  replies["group.goal_set"] = replies["group.goal_get"] = { ...goal, goal_md: "可以发布", revision: 5 };
+  await click("保存目标");
+  expect(calls).toContainEqual({ method: "group.goal_set", params: {
+    group_id: "r", goal_md: "可以发布", expected_revision: 4, request_id: uuid,
+  } });
+  await click("清空目标");
+  expect(calls.some(c => c.method === "group.goal_clear")).toBe(false);
+  replies["group.goal_clear"] = replies["group.goal_get"] = { ...goal, goal_md: "", revision: 6 };
+  await click("确认清空");
+  expect(calls).toContainEqual({ method: "group.goal_clear", params: { group_id: "r", expected_revision: 5, request_id: uuid } });
+  expect(text()).toBe("");
+  await click("关闭");
+  await waitFor(() => expect(document.activeElement).toBe(trigger));
+});
+
+it("Planning creates, assigns, reassigns, unblocks and cancels tasks using independent task revisions", async () => {
+  const team = { ...room, members: [scribe, author, { ...scribe, member_id: "former", slug: "former", deleted: true }] };
+  const added: RoomGoalTask = { ...checklist, task_id: "docs", title: "写说明", description: "记录变更", revision: 1,
+    status: "blocked", deps: ["check"], assignee_bot_id: null, assignee_node_id: null, gate_pending: false,
+    linked_task_id: null, linked_run_id: null, artifact_id: null };
+  const { calls, replies } = await mountRooms({ "group.list": [team], "group.get": team, "group.goal_get": goal,
+    "group.task_list": [checklist], "group.task_add": added });
+  await click("打开群聊 校对组");
+  await click("目标");
+  const linked = screen.getByRole("article", { name: "校对清单" });
+  expect(linked.textContent).toMatch(/执行中.*逐项核对.*Scribe.*DevBox.*bundle.*待审批/);
+  expect(within(linked).queryByRole("button", { name: "取消任务" })).toBeNull();
+  await click("新建任务");
+  typeIn("任务标题", "写说明");
+  typeIn("摘要", "记录变更");
+  fireEvent.click(screen.getByRole("checkbox", { name: /校对清单/ }));
+  replies["group.task_list"] = [checklist, added];
+  await click("创建任务");
+  expect(calls).toContainEqual({ method: "group.task_add", params: {
+    group_id: "r", title: "写说明", description: "记录变更", deps: ["check"], expected_revision: 0, request_id: uuid,
+  } });
+  const item = () => screen.getByRole("article", { name: "写说明" });
+  expect(item().textContent).toMatch(/阻塞.*依赖.*校对清单/);
+  expect(within(item()).queryByRole("option", { name: /former/ })).toBeNull();
+  for (const [revision, botId, host] of [[1, "bot-1", "remote"], [2, "bot-2", "local"]] as const) {
+    replies["group.task_assign"] = { ...added, revision: revision + 1, assignee_bot_id: botId, assignee_node_id: host };
+    replies["group.task_list"] = [checklist, replies["group.task_assign"]];
+    await act(async () => typeIn("指派 写说明", botId));
+    expect(calls).toContainEqual({ method: "group.task_assign", params: { group_id: "r", task_id: "docs",
+      expected_revision: revision, assignee_bot_id: botId, assignee_node_id: host, request_id: uuid } });
+  }
+  await act(async () => fireEvent.click(within(item()).getByRole("button", { name: "更新任务" })));
+  fireEvent.click(screen.getByRole("checkbox", { name: /校对清单/ }));
+  const ready = { ...added, assignee_bot_id: "bot-2", assignee_node_id: "local", status: "ready", deps: [], revision: 4 };
+  replies["group.task_update"] = ready;
+  replies["group.task_list"] = [checklist, ready];
+  await click("保存任务");
+  expect(calls).toContainEqual({ method: "group.task_update", params: {
+    group_id: "r", task_id: "docs", deps: [], expected_revision: 3, request_id: uuid,
+  } });
+  expect(item().textContent).toContain("就绪");
+  replies["group.task_cancel"] = { ...ready, status: "cancelled", revision: 5 };
+  replies["group.task_list"] = [checklist, replies["group.task_cancel"]];
+  await click("取消任务");
+  expect(calls).toContainEqual({ method: "group.task_cancel", params: {
+    group_id: "r", task_id: "docs", expected_revision: 4, request_id: uuid,
+  } });
+  expect(item().textContent).toContain("已取消");
+});
+
+it("Planning filters goal events, rejects late reads and disables writes after access loss", async () => {
+  const { push, calls, replies } = await mountRooms({ "group.goal_get": goal, "group.task_list": [] });
+  await click("打开群聊 校对组");
+  await click("目标");
+  push("event.group_goal_updated", { group_id: "other" });
+  expect(calls.filter(c => c.method === "group.goal_get").map(c => c.params)).toEqual([{ group_id: "r" }]);
+  let resolveStale!: (goal: RoomGoal) => void;
+  replies["group.goal_get"] = new Promise<RoomGoal>(resolve => { resolveStale = resolve; });
+  push("event.group_goal_updated", { group_id: "r" });
+  replies["group.goal_get"] = { ...goal, goal_md: "二次更新", revision: 6 };
+  replies["group.task_list"] = [checklist];
+  await act(async () => push("event.group_goal_updated", { group_id: "r" }));
+  await act(async () => resolveStale(goal));
+  expect(screen.getByLabelText<HTMLTextAreaElement>("共享目标").value).toBe("二次更新");
+  expect(screen.getByText("校对清单")).toBeTruthy();
+  replies["group.goal_get"] = Object.assign(new Error("Forbidden"), { code: 403 });
+  await act(async () => push("event.group_resync", {}));
+  expect(screen.getByRole("alert").textContent).toContain("无权");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "新建任务" }).disabled).toBe(true);
+});
+
+it.each([["at", "2000000000000"], ["every", "3600"], ["cron", "0 9 * * MON-FRI"]])(
+  "Planning creates %s routines and preserves rejected inputs", async (kind, expr) => {
+    const { replies, calls } = await mountBots({ "bot.routine_list": [],
+      "bot.routine_create": Object.assign(new Error("Invalid schedule"), { code: -32602 }) });
+    await click("打开对话 Scribe");
+    await click("例程");
+    await click("新建例程");
+    typeIn("名称", "检查任务");
+    typeIn("周期", kind);
+    typeIn("表达式", expr);
+    typeIn("时区", "+15:00");
+    typeIn("漏跑策略", "coalesce_latest");
+    typeIn("提示词", "检查日志");
+    await click("创建例程");
+    expect(screen.getByRole("alert").textContent).toContain("Invalid schedule");
+    expect(screen.getByLabelText<HTMLTextAreaElement>("提示词").value).toBe("检查日志");
+    typeIn("时区", "+08:00");
+    replies["bot.routine_create"] = { ...routine, name: "检查任务", prompt: "检查日志", schedule_kind: kind, schedule_expr: expr };
+    replies["bot.routine_list"] = [replies["bot.routine_create"]];
+    await click("创建例程");
+    expect(calls).toContainEqual({ method: "bot.routine_create", params: {
+      bot: "bot-1", name: "检查任务", prompt: "检查日志", schedule_kind: kind, schedule_expr: expr, timezone: "+08:00",
+      missed_policy: "coalesce_latest", request_id: uuid,
+    } });
+    expect(screen.getByRole("article", { name: "检查任务" }).textContent).toContain(expr);
+  });
+
+it("Planning edits only changed routine fields, protects drafts, pauses, resumes and confirms deletion", async () => {
+  const { calls, replies, push } = await mountBots({ "bot.routine_list": [routine], "bot.routine_update": new Error("Conflict") });
+  await click("打开对话 Scribe");
+  const trigger = screen.getByRole("button", { name: "例程" });
+  await click("例程");
+  expect(calls).toContainEqual({ method: "bot.routine_list", params: { bot: "bot-1" } });
+  const row = () => screen.getByRole("article", { name: "每日校对" });
+  expect(row().textContent).toMatch(/已启用.*cron.*0 9 \* \* \*.*\+08:00.*合并.*下次.*上次.*超出预算/);
+  await click("编辑例程");
+  typeIn("提示词", "最初草稿");
+  await click("保存例程");
+  expect(screen.getByRole("alert").textContent).toContain("版本冲突");
+  replies["bot.routine_list"] = [{ ...routine, revision: 5, prompt: "其他设备的版本" }];
+  await act(async () => push("event.bot_routine_updated", routineEvent));
+  expect(screen.getByLabelText<HTMLTextAreaElement>("提示词").value).toBe("最初草稿");
+  await click("重新加载");
+  await click("编辑例程");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("提示词").value).toBe("其他设备的版本");
+  typeIn("提示词", "请复查");
+  const base = { bot: "bot-1", routine_id: "daily", request_id: uuid };
+  for (const [action, name, version] of [["update", "保存例程", 5], ["pause", "暂停", 6], ["resume", "恢复", 7]] as const) {
+    const method = "bot.routine_" + action;
+    replies[method] = { ...routine, revision: version + 1, prompt: "请复查", paused: action === "pause" };
+    replies["bot.routine_list"] = [replies[method]];
+    await click(name);
+    expect(calls).toContainEqual({ method, params: { ...base, expected_revision: version,
+      ...(action === "update" && { prompt: "请复查" }) } });
+    expect(row().textContent).toContain(action === "pause" ? "已暂停" : "已启用");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "立即运行" }).disabled).toBe(action === "pause");
+  }
+  await click("删除例程");
+  expect(calls.some(c => c.method === "bot.routine_delete")).toBe(false);
+  replies["bot.routine_delete"] = { ...routine, enabled: false, revision: 9 };
+  replies["bot.routine_list"] = [];
+  await click("确认删除");
+  expect(calls).toContainEqual({ method: "bot.routine_delete", params: { ...base, expected_revision: 8 } });
+  expect(screen.queryByRole("article", { name: "每日校对" })).toBeNull();
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  await waitFor(() => expect(document.activeElement).toBe(trigger));
+});
+
+it("Planning preserves an uncertain run across reopen and reconciles only the current Bot", async () => {
+  const { calls, replies, push } = await mountBots({ "bot.routine_list": [routine],
+    "bot.routine_run": Object.assign(new Error("timeout"), { code: 408 }) });
+  await click("打开对话 Scribe");
+  await click("例程");
+  push("event.bot_routine_updated", { ...routineEvent, bot_id: "other" });
+  expect(calls.filter(c => c.method === "bot.routine_list").map(c => c.params)).toEqual([{ bot: "bot-1" }]);
+  await click("立即运行");
+  expect(screen.getByRole("alert").textContent).toContain("timeout");
+  await click("关闭");
+  await click("例程");
+  const runs = () => calls.filter(c => c.method === "bot.routine_run").map(c => c.params);
+  expect(runs()).toEqual([{ bot: "bot-1", routine_id: "daily", expected_revision: 4, request_id: uuid }]);
+  replies["bot.routine_run"] = { bot_id: "bot-1", host_node_id: "remote", thread_id: "home-1", turn_id: "turn",
+    slug: "scribe", accepted: true };
+  await click("重试运行");
+  expect(runs()).toEqual([runs()[0], runs()[0]]);
+  expect(screen.getByText(/已受理/)).toBeTruthy();
+  replies["bot.routine_list"] = [{ ...routine, name: "更新的计划", revision: 5 }];
+  await act(async () => push("event.bot_routine_updated", routineEvent));
+  expect(screen.getByRole("article", { name: "更新的计划" }).textContent).toContain("已启用");
+  await click("立即运行");
+  expect(runs()[2]).toEqual({ bot: "bot-1", routine_id: "daily", expected_revision: 5, request_id: uuid });
+  expect(runs()[2]).not.toMatchObject({ request_id: (runs()[0] as { request_id: string }).request_id });
+});
+
+const acceptedRun = { bot_id: "bot-1", host_node_id: "remote", thread_id: "home-1", turn_id: "turn",
+  slug: "scribe", accepted: true };
+
+it.each([409, 403, 404, -32602])("Planning releases a fresh run rejected with %i before recording", async code => {
+  const { calls, replies } = await mountBots({ "bot.routine_list": [routine],
+    "bot.routine_run": Object.assign(new Error("Rejected"), { code }) });
+  await click("打开对话 Scribe");
+  await click("例程");
+  replies["bot.routine_list"] = [{ ...routine, revision: 5, name: "修订后校对" }];
+  await click("立即运行");
+  expect(screen.queryByRole("button", { name: "重试运行" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "放弃重试" })).toBeNull();
+  if (code === 409) expect(screen.getByRole("alert").textContent).toContain("版本已变化");
+  else await click("重新加载");
+  expect(screen.getByRole("article", { name: "修订后校对" }).textContent).toContain("已启用");
+  replies["bot.routine_run"] = acceptedRun;
+  await click("立即运行");
+  const attempts = calls.filter(c => c.method === "bot.routine_run").map(c => c.params);
+  expect(attempts).toEqual([
+    { bot: "bot-1", routine_id: "daily", expected_revision: 4, request_id: uuid },
+    { bot: "bot-1", routine_id: "daily", expected_revision: 5, request_id: uuid },
+  ]);
+  expect(attempts[1]).not.toMatchObject({ request_id: (attempts[0] as { request_id: string }).request_id });
+  expect(screen.getByText(/已受理/)).toBeTruthy();
+});
+
+it.each([false, true])("Planning keeps a timed-out run until explicit abandonment (retry conflict=%s)", async retry => {
+  const { calls, replies, push } = await mountBots({ "bot.routine_list": [routine],
+    "bot.routine_run": Object.assign(new Error("timeout"), { code: 408 }) });
+  await click("打开对话 Scribe");
+  await click("例程");
+  await click("立即运行");
+  const attempts = () => calls.filter(c => c.method === "bot.routine_run").map(c => c.params);
+  const first = attempts()[0] as { request_id: string };
+  expect(first).toEqual({ bot: "bot-1", routine_id: "daily", expected_revision: 4, request_id: uuid });
+  expect(screen.getByRole("button", { name: "重试运行" })).toBeTruthy();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "放弃重试" }).disabled).toBe(false);
+  expect(screen.getByRole("alert").textContent).toContain("请核对当前状态 · Error: timeout");
+  replies["bot.routine_list"] = [{ ...routine, revision: 6 }];
+  if (retry) {
+    await act(async () => push("event.bot_routine_updated", routineEvent));
+    replies["bot.routine_run"] = Object.assign(new Error("Conflict"), { code: 409 });
+    await click("重试运行");
+    expect(screen.getByRole("button", { name: "重试运行" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "立即运行" })).toBeNull();
+  }
+  await click("放弃重试");
+  expect(attempts()).toEqual(retry ? [first, first] : [first]);
+  expect(screen.queryByRole("button", { name: "重试运行" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "放弃重试" })).toBeNull();
+  replies["bot.routine_run"] = acceptedRun;
+  await click("立即运行");
+  expect(attempts().at(-1)).toEqual({ bot: "bot-1", routine_id: "daily", expected_revision: 6, request_id: uuid });
+  expect(attempts().at(-1)).not.toMatchObject({ request_id: first.request_id });
+  expect(screen.getByText(/已受理/)).toBeTruthy();
+});
+
+it("Planning retries a failed read without discarding a draft hidden behind the error", async () => {
+  const { replies, push } = await mountBots({ "bot.routine_list": [routine] });
+  await click("打开对话 Scribe");
+  await click("例程");
+  await click("编辑例程");
+  typeIn("提示词", "待核对的修改");
+  const changed = { ...routine, revision: 5, prompt: "其他设备的内容" };
+  replies["bot.routine_list"] = [changed];
+  await act(async () => push("event.bot_routine_updated", routineEvent));
+  replies["bot.routine_list"] = Object.assign(new Error("Forbidden"), { code: 403 });
+  await act(async () => push("event.group_resync", {}));
+  expect(screen.getByRole("alert").textContent).toContain("无权");
+  replies["bot.routine_list"] = [changed];
+  await click("重新加载");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("提示词").value).toBe("待核对的修改");
+  expect(screen.getByRole("alert").textContent).toContain("版本冲突");
+  await click("重新加载");
+  expect(screen.queryByLabelText("提示词")).toBeNull();
+});
+
+it("Planning rechecks remote host availability before writes and retains the offline draft", async () => {
+  const { calls, replies } = await mountBots({ "bot.routine_list": [routine] });
+  await click("打开对话 Scribe");
+  await click("例程");
+  await click("编辑例程");
+  typeIn("提示词", "离线保留");
+  replies["hosts.list"] = { ...hosts, servers: [{ ...server, online: false }] };
+  await click("保存例程");
+  expect(screen.getByRole("dialog").textContent).toContain("离线");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "保存例程" }).disabled).toBe(true);
+  expect(screen.getByLabelText<HTMLTextAreaElement>("提示词").value).toBe("离线保留");
+  expect(calls.filter(c => planMethod.test(c.method))).toEqual([{ method: "bot.routine_list", params: { bot: "bot-1" } }]);
+});
+
+it("Planning releases an offline save without letting its late reply unlock a later save", async () => {
+  let finishOld!: (row: BotRoutine) => void;
+  let finishNew!: (row: BotRoutine) => void;
+  const { replies } = await mountBots({ "bot.routine_list": [routine],
+    "bot.routine_update": new Promise<BotRoutine>(resolve => { finishOld = resolve; }) });
+  await click("打开对话 Scribe");
+  await click("例程");
+  await click("编辑例程");
+  const save = () => screen.getByRole<HTMLButtonElement>("button", { name: "保存例程" });
+  typeIn("提示词", "旧请求");
+  await click("保存例程");
+  replies["bot.list"] = ({ target_node_id }: { target_node_id?: string }) => target_node_id ? new Error("Host timeout") : [];
+  await act(async () => fireEvent.focus(window));
+  expect(screen.getByRole("dialog").textContent).toContain("离线");
+  replies["bot.list"] = [bot];
+  await act(async () => fireEvent.focus(window));
+  expect(save().disabled).toBe(false);
+  typeIn("提示词", "新请求");
+  replies["bot.routine_update"] = new Promise<BotRoutine>(resolve => { finishNew = resolve; });
+  await click("保存例程");
+  await act(async () => finishOld({ ...routine, prompt: "旧请求" }));
+  expect(save().disabled).toBe(true);
+  expect(screen.getByLabelText<HTMLTextAreaElement>("提示词").value).toBe("新请求");
+  const updated = { ...routine, prompt: "新请求", revision: 5 };
+  replies["bot.routine_list"] = [updated];
+  await act(async () => finishNew(updated));
+  expect(screen.queryByLabelText("提示词")).toBeNull();
+});
+
+it.each([["打开群聊 校对组", "目标", "新建任务"], ["打开对话 Scribe", "例程", "新建例程"]])(
+  "Planning reconciles %s after reconnect, then forgets the drawer when disabled", async (chat, entry, action) => {
+    const { calls, socket, replies, push } = await mountRooms({ "bot.routine_list": [routine],
+      "group.goal_get": goal, "group.task_list": [] });
+    await click(chat);
+    await click(entry);
+    replies["group.task_list"] = [checklist];
+    replies["bot.routine_list"] = [{ ...routine, name: "每周检查" }];
+    vi.useFakeTimers();
+    act(() => socket.onclose!());
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: action }).disabled).toBe(true);
+    expect(screen.getByRole("dialog").textContent).toContain("离线");
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
+    expect(screen.getByRole("dialog").textContent).toContain(entry === "目标" ? "校对清单" : "每周检查");
+    const before = calls.filter(c => planMethod.test(c.method));
+    vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ node_id: "local", display_name: "Local", bots_enabled: false })));
+    act(() => socket.onclose!());
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
+    push("event.group_goal_updated", { group_id: "r" });
+    push("event.bot_routine_updated", routineEvent);
+    push("event.group_resync", {});
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByText(entry)).toBeNull();
+    expect(calls.filter(c => planMethod.test(c.method))).toEqual(before);
+  });
+
+it.each(["目标", "例程"])("Planning removes the %s drawer and ignores updates on a tombstone", async entry => {
+  const { calls, push } = await mountRooms({ "bot.routine_list": [routine], "group.goal_get": goal, "group.task_list": [] });
+  const group = entry === "目标";
+  await click(group ? "打开群聊 校对组" : "打开对话 Scribe");
+  await click(entry);
+  const before = calls.filter(c => planMethod.test(c.method));
+  await act(async () => push(group ? "event.group_updated" : "event.bot_updated", {
+    ...(group ? room : bot), deleted: true, last_hlc_key: "002",
+  }));
+  push("event.group_goal_updated", { group_id: "r" });
+  push("event.bot_routine_updated", routineEvent);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByRole("alert").textContent).toContain(group ? "群组已删除" : "Bot 已删除");
+  expect(calls.filter(c => planMethod.test(c.method))).toEqual(before);
+});
+
+it("Planning rejects foreign rows and pages the current Bot list on resync", async () => {
+  const { replies, push, calls } = await mountBots({ "bot.routine_list": [{ ...routine, host_node_id: "local" }] });
+  await click("打开对话 Scribe");
+  await click("例程");
+  expect(screen.getByRole("alert").textContent).toContain("归属不匹配");
+  expect(screen.queryByText("每日校对")).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "新建例程" }).disabled).toBe(true);
+  replies["bot.routine_list"] = Array.from({ length: 31 }, (_, i) => ({ ...routine, routine_id: String(i), name: "计划 " + i }));
+  await act(async () => push("event.group_resync", {}));
+  expect(screen.getAllByRole("article")).toHaveLength(30);
+  expect(screen.queryByText("计划 30")).toBeNull();
+  await click("加载更多例程");
+  expect(screen.getByRole("article", { name: "计划 30" }).textContent).toContain("超出预算");
+  expect(calls.filter(c => planMethod.test(c.method)).map(c => c.params)).toEqual([{ bot: "bot-1" }, { bot: "bot-1" }]);
+});
+
+it("Planning distinguishes recorded failures from lost receipts without auto-running on refresh", async () => {
+  const { replies, calls, push } = await mountBots({ "bot.routine_list": [routine],
+    "bot.routine_run": Object.assign(new Error("DailyBudgetReached"), { code: 429, data: { recorded: true } }) });
+  await click("打开对话 Scribe");
+  await click("例程");
+  await click("立即运行");
+  expect(screen.getByRole("alert").textContent).toContain("DailyBudgetReached");
+  await act(async () => push("event.bot_routine_updated", routineEvent));
+  const attempts = () => calls.filter(c => c.method === "bot.routine_run").map(c => c.params);
+  expect(attempts()).toEqual([{ bot: "bot-1", routine_id: "daily", expected_revision: 4, request_id: uuid }]);
+  replies["bot.routine_run"] = { bot_id: "bot-1", host_node_id: "remote", thread_id: "home-1", turn_id: "turn",
+    slug: "scribe", accepted: true };
+  await click("立即运行");
+  expect(attempts()[1]).not.toEqual(attempts()[0]);
+  expect(screen.getByText(/已受理/)).toBeTruthy();
+});
+
+it("Planning refuses to clear a newer goal and to delete a changed routine", async () => {
+  const { replies, calls, push } = await mountRooms({ "group.goal_get": goal, "group.task_list": [], "bot.routine_list": [routine] });
+  await click("打开群聊 校对组");
+  await click("目标");
+  await click("清空目标");
+  replies["group.goal_get"] = { ...goal, goal_md: "对端目标", revision: 4 };
+  await act(async () => push("event.group_goal_updated", { group_id: "r" }));
+  expect(screen.getByRole("alert").textContent).toContain("版本冲突");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "确认清空" }).disabled).toBe(true);
+  await click("关闭");
+  await click("打开对话 Scribe");
+  await click("例程");
+  await click("删除例程");
+  replies["bot.routine_list"] = [{ ...routine, revision: 5, prompt: "对端提示词" }];
+  await act(async () => push("event.bot_routine_updated", routineEvent));
+  expect(screen.getByRole("alert").textContent).toContain("版本冲突");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "确认删除" }).disabled).toBe(true);
+  expect(calls.filter(c => ["bot.routine_delete", "group.goal_clear"].includes(c.method))).toEqual([]);
+});
+
+it("Planning aborts a manual run if access is revoked during the host check", async () => {
+  const { calls, replies, push } = await mountBots({ "bot.routine_list": [routine] });
+  await click("打开对话 Scribe");
+  await click("例程");
+  let confirmHost!: (result: typeof hosts) => void;
+  replies["hosts.list"] = new Promise<typeof hosts>(resolve => { confirmHost = resolve; });
+  await click("立即运行");
+  replies["bot.routine_list"] = Object.assign(new Error("Forbidden"), { code: 403 });
+  await act(async () => push("event.bot_routine_updated", routineEvent));
+  await act(async () => confirmHost(hosts));
+  expect(screen.getByRole("alert").textContent).toContain("无权");
+  expect(calls.filter(c => c.method === "bot.routine_run")).toEqual([]);
+});
+
+it("Planning binds a visible retry to the original request even if the first receipt arrives during host verification", async () => {
+  let accept!: (result: object) => void;
+  const { calls, replies } = await mountBots({ "bot.routine_list": [routine],
+    "bot.routine_run": new Promise<object>(resolve => { accept = resolve; }) });
+  await click("打开对话 Scribe");
+  await click("例程");
+  await click("立即运行");
+  await click("关闭");
+  await click("例程");
+  let confirm!: (result: typeof hosts) => void;
+  replies["hosts.list"] = new Promise<typeof hosts>(resolve => { confirm = resolve; });
+  await click("重试运行");
+  const receipt = { bot_id: "bot-1", host_node_id: "remote", thread_id: "home-1", turn_id: "run", slug: "scribe", accepted: true };
+  await act(async () => accept(receipt));
+  replies["bot.routine_run"] = receipt;
+  await act(async () => confirm(hosts));
+  const attempts = calls.filter(c => c.method === "bot.routine_run").map(c => c.params);
+  expect(attempts[0]).toEqual({ bot: "bot-1", routine_id: "daily", expected_revision: 4, request_id: uuid });
+  expect(attempts).toEqual([attempts[0], attempts[0]]);
 });

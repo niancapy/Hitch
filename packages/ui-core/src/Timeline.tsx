@@ -839,7 +839,7 @@ type TimelineTurnRowProps = {
   canHandoff: boolean;
   inlineOptimisticText?: string;
   onCopy: (turnId: string, markdown: string) => void;
-  onRequestRollback: (turnId: string) => void;
+  onRequestRollback?: (turnId: string) => void;
   onOpenDiff: (path?: string) => void;
   onHandoff: () => void;
   registerTurnNode: (turnId: string, el: HTMLElement | null) => void;
@@ -1013,7 +1013,7 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
             {copied ? <IconCheck size={13.5} /> : <IconCopy size={13.5} />}
           </Button>
         )}
-        {turn.hasCheckpoint && (
+        {turn.hasCheckpoint && onRequestRollback && (
           <Button
             className="turn-action-icon" disabled={busy} aria-label="回滚到此轮前" title="回滚到此轮前"
             onClick={() => onRequestRollback(id)}
@@ -1039,7 +1039,7 @@ const TimelineTurnRow = memo(function TimelineTurnRow({
 
 export type TimelineProps = {
   events: ThreadEvent[];
-  onRollback: (turnId: string) => void;
+  onRollback?: (turnId: string) => void;
   busy: boolean;
   onOpenDiff?: (path?: string) => void;
   onHandoff?: () => void;
@@ -1298,7 +1298,7 @@ export function Timeline({
             canHandoff={canHandoff}
             inlineOptimisticText={inlineOptimisticByTurnId.get(turn.id)?.text}
             onCopy={handleCopy}
-            onRequestRollback={handleRequestRollback}
+            onRequestRollback={onRollback && handleRequestRollback}
             onOpenDiff={handleOpenDiff}
             onHandoff={handleHandoff}
             registerTurnNode={registerTurnNode}
@@ -1376,7 +1376,7 @@ export function Timeline({
             className="primary"
             disabled={busy}
             onClick={() => {
-              onRollback(selected!);
+              onRollback?.(selected!);
               setSelected(undefined);
             }}
           >

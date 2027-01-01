@@ -490,7 +490,7 @@ export function Workbench(props: WorkbenchProps) {
         sidebarColumnWidth={sidebarOpen && !compact ? 44 + sidebarWidth : undefined}
         onToggleSidebar={sidebarVisible ? toggleSidebar : props.onReturnToWorkspace}
         inspectorOpen={props.inspectorOpen}
-        onToggleInspector={sidebarVisible && !props.zen ? () => props.onInspectorChange(!props.inspectorOpen) : undefined}
+        onToggleInspector={sidebarVisible && props.inspector !== null && !props.zen ? () => props.onInspectorChange(!props.inspectorOpen) : undefined}
         onOpenCommandPalette={props.onOpenCommandPalette}
         commandPaletteVisible={props.commandPaletteVisible}
         actions={props.topbar}
