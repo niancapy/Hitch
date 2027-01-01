@@ -455,3 +455,83 @@ async fn worker_slow_handshake_does_not_block_other_parent() {
     job.abort();
     assert!(job.await.unwrap_err().is_cancelled());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_concurrent_replays_cross_the_spawn_boundary_once() {
+    use hitchd_acp::{AcpEndpoint, AcpError, AcpSessionConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct SpawnCount(AtomicUsize);
+    #[async_trait]
+    impl runtime::EndpointSpawner for SpawnCount {
+        async fn spawn(
+            &self,
+            _: &NodeAgentRegistry,
+            _: AcpSessionConfig,
+            _: Arc<dyn AcpPermissionHandler>,
+        ) -> Result<Box<dyn AcpEndpoint>, AcpError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(AcpError::Startup("fixture handshake".into()))
+        }
+    }
+
+    let (tmp, mut state, order) = fixture();
+    let count = Arc::new(SpawnCount::default());
+    Arc::get_mut(&mut state).unwrap().spawner = count.clone();
+    state.submit(order.clone(), vec![]).unwrap();
+    state.claim_orders(0).unwrap();
+    let submit = |expires_ms| scheduler::Command::Submit {
+        dispatch_id: order.id(),
+        order: Box::new(order.clone()),
+        expires_ms,
+    };
+    let peer = &order.spec.node;
+    assert_eq!(
+        state
+            .worker_request(peer, submit(now_ms() - 1))
+            .await
+            .unwrap_err()
+            .code,
+        403
+    );
+    assert_eq!(
+        state
+            .worker_request(&NodeId("unknown".into()), submit(now_ms() + 10000))
+            .await
+            .unwrap_err()
+            .code,
+        403
+    );
+    assert!(state.unsent(now_ms()).unwrap().is_empty());
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let state = state.clone();
+        let cmd = submit(now_ms() + 10000);
+        let peer = peer.clone();
+        requests.spawn(async move {
+            let response = state.worker_request(&peer, cmd).await.unwrap();
+            state.start_queued(now_ms()).await.unwrap();
+            response
+        });
+    }
+    while let Some(response) = requests.join_next().await {
+        assert_eq!(response.unwrap()["run_id"], order.run().0);
+    }
+    state
+        .orchestrator()
+        .wait_for_dispatch_exit(&order.run())
+        .await
+        .unwrap();
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+    assert_eq!(state.unsent(now_ms()).unwrap().len(), 2);
+    drop(state);
+    let state = Arc::new(GatewayState::open(HitchHomePaths::new(tmp.path())).unwrap());
+    let replay = state
+        .worker_request(peer, submit(now_ms() + 10000))
+        .await
+        .unwrap();
+    assert_eq!(replay["state"], "failed");
+    assert_eq!(replay["run_id"], order.run().0);
+    assert_eq!(replay["run"]["report"]["status"], "failed");
+}
