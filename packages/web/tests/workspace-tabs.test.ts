@@ -160,6 +160,32 @@ describe("workspaceTabs pure state", () => {
     expect(next.b?.activeTabId).toBe("other");
   });
 
+  it("matches deleted handoff tabs by storage host across workspaces", () => {
+    let store = openChatTab({}, "a", "gone", undefined, { nodeId: "peer" });
+    store = openChatTab(store, "b", "keep");
+    store = openChatTab(store, "b", "gone", undefined, { nodeId: "peer" });
+    expect(removeSessionFromAllWorkspaces(store, { thread_id: "gone", origin_node_id: "peer" }, "host")).toBe(store);
+    const next = removeSessionFromAllWorkspaces(store, { thread_id: "gone", origin_node_id: "host" }, "host");
+    expect(next.a).toEqual({ activeTabId: null, tabs: [] });
+    expect(next.b?.tabs.map(t => t.id)).toEqual(["keep"]);
+    expect(next.b?.activeTabId).toBe("keep");
+  });
+
+  it.each([
+    ["chat_host_peer_id", "host", "peer"],
+    ["chat_~485F31_~e4b8ade69687_id", "H_1", "中文"],
+    ["chat_other_peer_id", "host", "host"],
+    ["chat_host_~f_id", "host", "host"],
+    ["chat_host_~fg_id", "host", "host"],
+    ["chat_host_~ff_id", "host", "host"],
+    ["chat_host_peer_id", undefined, "executor"],
+  ] as const)("uses mesh storage for %s with controller %s", (thread_id, local, owner) => {
+    const store = openChatTab({}, "a", thread_id, undefined, { nodeId: "executor" });
+    const event = { thread_id, origin_node_id: owner };
+    expect(removeSessionFromAllWorkspaces(store, { ...event, origin_node_id: "other" }, local)).toBe(store);
+    expect(removeSessionFromAllWorkspaces(store, event, local).a?.tabs).toEqual([]);
+  });
+
   it("removes killed ptys across all workspaces", () => {
     let store: WorkspaceTabsStore = {};
     store = openTerminalTab(store, "mnt-1", "pty-1");

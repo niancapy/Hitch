@@ -1293,39 +1293,140 @@ describe("sidebar session lifecycle", () => {
     const { calls } = await mountApp();
     await click("新建 Agent 对话");
     expect(menu("切换到 新对话")).toEqual(["打开", "关闭并丢弃草稿"]);
+    expect(within(screen.getByRole("menu")).getByRole("separator").nextElementSibling?.textContent).toBe("关闭并丢弃草稿");
     await choose("关闭并丢弃草稿");
     expect(screen.queryByLabelText("切换到 新对话")).toBeNull();
     expect(calls.some(c => c.method === "thread.delete")).toBe(false);
   });
 
+  const mounted = { ...chat, thread_id: "chat_local_remote_id", origin_node_id: "remote" };
+  const handedOff = { ...chat, thread_id: "50f74c06-9a15-45eb-851f-d81a2ffca9c4", origin_node_id: "remote" };
+  const offlinePeer = { servers: [{ node_id: "remote", alias: "Workstation", online: false }], ssh_targets: [] };
+
   it("requires a second, explicit force confirmation on 409 and routes to the owning device", async () => {
-    const { calls } = await mountApp({ threads: [{ ...chat, origin_node_id: "remote" }], replies: {
+    const { calls } = await mountApp({ threads: [mounted], replies: {
       "hosts.list": { servers: [{ node_id: "remote", alias: "Workstation", online: true }], ssh_targets: [] },
-      "thread.delete": ({ force }: { force?: boolean }) => force ? { thread_id: "chat", deleted: true }
+      "thread.delete": ({ force }: { force?: boolean }) => force ? { thread_id: "chat_local_remote_id", deleted: true }
         : Object.assign(new Error("会话仍在运行"), { code: 409 }),
     } });
-    menu("打开会话 Codex · chat");
+    menu("打开会话 Codex · chat_loc");
     await choose("永久删除…");
     await click("永久删除");
     expect(screen.getByRole("dialog").textContent).toContain("Workstation");
     expect(calls.filter(c => c.method === "thread.delete").map(c => c.params))
-      .toEqual([{ thread_id: "chat", target_node_id: "remote" }]);
+      .toEqual([{ thread_id: "chat_local_remote_id", target_node_id: "remote" }]);
     await click("停止并删除");
-    expect(calls).toContainEqual({ method: "thread.delete", params: { thread_id: "chat", target_node_id: "remote", force: true } });
-    expect(screen.queryByText("Codex · chat")).toBeNull();
+    expect(calls).toContainEqual({ method: "thread.delete", params: { thread_id: "chat_local_remote_id", target_node_id: "remote", force: true } });
+    expect(screen.queryByText("Codex · chat_loc")).toBeNull();
   });
 
   it("keeps the remote record when its owner is offline", async () => {
-    const { calls } = await mountApp({ threads: [{ ...chat, origin_node_id: "remote" }], replies: {
+    const { calls } = await mountApp({ threads: [mounted], replies: {
       "hosts.list": { servers: [{ node_id: "remote", alias: "Workstation", online: false }], ssh_targets: [] },
     } });
-    menu("打开会话 Codex · chat");
+    menu("打开会话 Codex · chat_loc");
     await choose("永久删除…");
     expect(screen.getByRole("dialog").textContent).toContain("离线");
     expect((button("永久删除") as HTMLButtonElement).disabled).toBe(true);
     await click("取消");
-    expect(button("打开会话 Codex · chat").title).toBe("Codex · chat");
+    expect(button("打开会话 Codex · chat_loc").title).toBe("Codex · chat_loc");
     expect(calls.some(c => c.method === "thread.delete")).toBe(false);
+  });
+
+  it("deletes local handoff history even when the execution peer is offline", async () => {
+    const { calls } = await mountApp({ threads: [handedOff], replies: {
+      "hosts.list": offlinePeer, "thread.delete": { thread_id: handedOff.thread_id, deleted: true },
+    } });
+    menu("打开会话 Codex · 50f74c06");
+    await choose("永久删除…");
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.textContent).toContain("MacBook-Pro");
+    expect(dialog.textContent).toContain("无排队消息");
+    expect(dialog.textContent).not.toContain("离线");
+    await click("永久删除");
+    expect(calls).toContainEqual({ method: "thread.delete", params: { thread_id: handedOff.thread_id, target_node_id: "local" } });
+    expect(screen.queryByText("Codex · 50f74c06")).toBeNull();
+  });
+
+  it("clears a handoff tab and its preferences only on the storage host broadcast", async () => {
+    const { thread_id } = handedOff;
+    const { push, storage } = await mountApp({ threads: [handedOff], initialStorage: {
+      [WORKSPACE_TABS_STORAGE_KEY]: JSON.stringify({ [HOME_WORKSPACE_ID]: {
+        tabs: [{ kind: "chat", id: thread_id, threadId: thread_id, nodeId: "remote" }], activeTabId: thread_id,
+      } }),
+      "hitch.sidebar.prefs": JSON.stringify({ pinnedThreadIds: [thread_id] }),
+    }, replies: { "hosts.list": offlinePeer } });
+    const tab = button("切换到 Codex · 50f74c06");
+    await act(async () => push("event.thread_deleted", { origin_node_id: "remote", thread_id }));
+    expect(tab.isConnected).toBe(true);
+    expect(tab.getAttribute("aria-pressed")).toBe("true");
+    await act(async () => push("event.thread_deleted", { origin_node_id: "local", thread_id }));
+    expect(screen.queryByText("Codex · 50f74c06")).toBeNull();
+    expect(storage.get(WORKSPACE_TABS_STORAGE_KEY)).not.toContain(thread_id);
+    expect(JSON.parse(storage.get("hitch.sidebar.prefs")!).pinnedThreadIds).toEqual([]);
+  });
+
+  it("validates handoff deletions received before reconnect health against the new local identity", async () => {
+    const { thread_id } = handedOff;
+    const { socket, push, calls, storage } = await mountApp({ threads: [handedOff, mounted], initialStorage: {
+      [WORKSPACE_TABS_STORAGE_KEY]: JSON.stringify({ [HOME_WORKSPACE_ID]: {
+        tabs: [{ kind: "chat", id: thread_id, threadId: thread_id, nodeId: "remote" }], activeTabId: thread_id,
+      } }),
+      "hitch.sidebar.prefs": JSON.stringify({ pinnedThreadIds: [thread_id, mounted.thread_id] }),
+    }, replies: { "hosts.list": offlinePeer } });
+    let health!: (response: Response) => void;
+    vi.mocked(fetch).mockReturnValueOnce(new Promise<Response>(resolve => { health = resolve; }));
+    vi.useFakeTimers();
+    try {
+      await act(async () => socket.onclose!());
+      await act(async () => vi.advanceTimersByTimeAsync(500));
+      await act(async () => socket.onopen!());
+      await act(async () => {
+        push("event.thread_deleted", { thread_id, origin_node_id: "local" });
+        push("event.thread_deleted", { thread_id: mounted.thread_id, origin_node_id: "local" });
+      });
+      expect(calls.filter(c => c.method === "thread.list")).toHaveLength(1);
+      await act(async () => health(Response.json({ node_id: "local", display_name: "MacBook-Pro" })));
+      expect(calls.filter(c => c.method === "thread.list")).toHaveLength(2);
+      expect(screen.queryAllByText("Codex · 50f74c06")).toHaveLength(0);
+      expect(storage.get(WORKSPACE_TABS_STORAGE_KEY)).not.toContain(thread_id);
+      expect(JSON.parse(storage.get("hitch.sidebar.prefs")!).pinnedThreadIds).toEqual([mounted.thread_id]);
+      expect(button("打开会话 Codex · chat_loc").title).toBe("Codex · chat_loc");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps stale handoff lists out and ignores wrong-host broadcasts before the first list", async () => {
+    let finish!: (rows: ThreadSummary[]) => void;
+    const { push } = await mountApp({ replies: {
+      "thread.list": new Promise(resolve => { finish = resolve; }),
+    } });
+    await act(async () => {
+      push("event.thread_deleted", { origin_node_id: "local", thread_id: handedOff.thread_id });
+      push("event.thread_deleted", { origin_node_id: "local", thread_id: mounted.thread_id });
+      finish([handedOff, mounted]);
+    });
+    expect(screen.queryByLabelText("打开会话 Codex · 50f74c06")).toBeNull();
+    expect(button("打开会话 Codex · chat_loc").title).toBe("Codex · chat_loc");
+    await act(async () => push("event.thread_deleted", { origin_node_id: "remote", thread_id: mounted.thread_id }));
+    expect(screen.queryByLabelText("打开会话 Codex · chat_loc")).toBeNull();
+  });
+
+  it.each([
+    ["50f74c06", handedOff, "local"],
+    ["chat_loc", mounted, "remote"],
+  ] as const)("routes sidebar cancellation of %s to its storage host", async (label, thread, target_node_id) => {
+    const { thread_id } = thread;
+    const start = { thread_id, turn_id: "run", seq: 1, event_kind: "turn_started", payload: {}, created_at_ms: 1 };
+    const { calls, push } = await mountApp({ threads: [{ ...thread, status: "running" }], replies: {
+      "hosts.list": { servers: [{ node_id: "remote", alias: "Workstation", online: true }], ssh_targets: [] },
+      "thread.subscribe": [start],
+    } });
+    menu("打开会话 Codex · " + label);
+    await choose("停止运行");
+    await act(async () => push("event.thread_event", { event: { ...start, seq: 2, event_kind: "turn_cancelled" } }));
+    expect(calls).toContainEqual({ method: "thread.cancel", params: { thread_id, turn_id: "run", target_node_id } });
   });
 
   it("keeps a restored offline terminal unconfirmed until its owner reports exit", async () => {
@@ -1438,6 +1539,52 @@ describe("sidebar session lifecycle", () => {
     expect(document.getElementById(root.getAttribute("aria-activedescendant")!)).toBe(screen.getByRole("menuitem", { name: "打开" }));
     fireEvent.keyDown(root, { key: "Escape" });
     expect(document.activeElement).toBe(row);
+  });
+
+  it("closes the menu on a left click of the same session and leaves the plus toggle intact", async () => {
+    await mountApp({ threads: [chat] });
+    const row = button("打开会话 Codex · chat");
+    menu("打开会话 Codex · chat");
+    fireEvent.pointerDown(row, { button: 0 });
+    expect(screen.queryByRole("menu")).toBeNull();
+    await act(async () => { fireEvent.click(row); });
+    menu("切换到 Codex · chat");
+    await click("切换到 Codex · chat");
+    expect(screen.queryByRole("menu")).toBeNull();
+    const plus = button("新建标签页");
+    await click("新建标签页");
+    fireEvent.pointerDown(plus, { button: 0 });
+    expect(screen.getByRole("menu").getAttribute("aria-label")).toBe("新建标签页菜单");
+    await click("新建标签页");
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("does not show the global queue error behind a deletion prompt", async () => {
+    await mountApp({ threads: [chat], replies: { "thread.queue_list": new Error("读取队列失败") } });
+    menu("打开会话 Codex · chat");
+    await choose("永久删除…");
+    expect(screen.getByRole("dialog").textContent).toContain("排队状态未确认");
+    expect(screen.queryByText(/读取队列失败/)).toBeNull();
+  });
+
+  it("does not turn a failed force request into a conflict when the run has finished", async () => {
+    let fail!: (err: Error) => void;
+    const start = { thread_id: "chat", turn_id: "run", seq: 1, event_kind: "turn_started", payload: {}, created_at_ms: 1 };
+    const { push } = await mountApp({ threads: [{ ...chat, status: "running" }], replies: {
+      "thread.subscribe": [start], "thread.delete": new Promise(resolve => { fail = resolve; }),
+    } });
+    await click("打开会话 Codex · chat");
+    menu("切换到 Codex · chat");
+    await choose("永久删除…");
+    await click("停止并删除");
+    await act(async () => {
+      push("event.thread_event", { event: { ...start, seq: 2, event_kind: "turn_completed" } });
+      fail(new Error("设备拒绝删除"));
+    });
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.textContent).toContain("设备拒绝删除");
+    expect(dialog.textContent).not.toContain("状态冲突");
+    expect(within(dialog).getByRole("button", { name: "永久删除" }).hasAttribute("disabled")).toBe(false);
   });
 
   it("removes a background session without navigating away from device settings", async () => {

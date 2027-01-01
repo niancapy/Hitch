@@ -1,3 +1,4 @@
+import { threadStorageNodeId } from "./threadStorage";
 import type { ProjectMount, PtyRemovedNotification, ThreadDeletedNotification } from "@hitch/protocol";
 import {
   HOME_WORKSPACE_ID,
@@ -818,15 +819,20 @@ export function renameWorkspaceTab(
 export function removeSessionFromAllWorkspaces(
   store: WorkspaceTabsStore,
   session: ThreadDeletedNotification | PtyRemovedNotification,
+  localNodeId?: string,
 ): WorkspaceTabsStore {
   let next = store;
   for (const [workspaceId, state] of Object.entries(store)) {
     for (const tab of state.tabs) {
-      if (tab.nodeId && tab.nodeId !== session.origin_node_id) continue;
-      const matches = "pty_id" in session
-        ? tab.kind === "terminal" && tab.ptyId === session.pty_id
-        : tab.kind === "chat" && tab.threadId === session.thread_id;
-      if (matches) next = closeWorkspaceTab(next, workspaceId, tab.id);
+      if ("pty_id" in session) {
+        if (tab.kind !== "terminal" || tab.ptyId !== session.pty_id) continue;
+        if (tab.nodeId && tab.nodeId !== session.origin_node_id) continue;
+      } else {
+        if (tab.kind !== "chat" || tab.threadId !== session.thread_id) continue;
+        const host = threadStorageNodeId(tab.threadId, localNodeId, tab.nodeId ?? session.origin_node_id);
+        if (host !== session.origin_node_id) continue;
+      }
+      next = closeWorkspaceTab(next, workspaceId, tab.id);
     }
   }
   return next;

@@ -255,6 +255,7 @@ export type ContextMenuProps = {
   ariaLabel?: string;
   portalContainer?: HTMLElement | null;
   trigger?: HTMLElement;
+  returnFocusTo?: HTMLElement;
   compact?: boolean;
   onClose: () => void;
 };
@@ -274,6 +275,7 @@ export function ContextMenu({
   ariaLabel = "上下文菜单",
   portalContainer,
   trigger,
+  returnFocusTo = trigger,
   compact,
   onClose,
 }: ContextMenuProps) {
@@ -327,7 +329,7 @@ export function ContextMenu({
         e.preventDefault();
         e.stopPropagation();
         onClose();
-        trigger?.focus({ preventScroll: true });
+        returnFocusTo?.focus({ preventScroll: true });
         return;
       }
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
@@ -368,7 +370,7 @@ export function ContextMenu({
       window.removeEventListener("contextmenu", handleOtherContextMenu, true);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [open, onClose, trigger]);
+  }, [open, onClose, trigger, returnFocusTo]);
 
   if (!open || items.length === 0) return null;
 

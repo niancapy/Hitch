@@ -10,6 +10,7 @@ import {
   type SshBootstrapByTarget,
   type TurnWaitState,
 } from "@hitch/ui-core";
+import { threadStorageNodeId } from "./threadStorage";
 import { appendThreadEventsBatch, isBatchableDeltaEvent } from "./threadEventBatch";
 import {
   HitchRpcClient, type AgentCapabilitiesRefreshResult, type BuiltinPiProvidersSnapshot, type CachedAgentCapability, type HostsListResult, type ClientOptions, type ConnectionState,
@@ -171,9 +172,11 @@ export function useGateway(
   const threadMutationSeqRef = useRef(0);
   // IDs are never reused. An overlapping list can outlive the first post-delete refresh.
   const deletedThreads = useRef(new Map<string, string>());
-  const isThreadDeleted = (id: string) => deletedThreads.current.has(id);
-  const visibleThread = (t: ThreadSummary) =>
-    isWorkspaceThread(t) && deletedThreads.current.get(t.thread_id) !== t.origin_node_id;
+  function isThreadDeleted(id: string, originNodeId?: string) {
+    const host = deletedThreads.current.get(id);
+    return host !== undefined && host === threadStorageNodeId(id, localNodeIdRef.current, originNodeId ?? host);
+  }
+  const visibleThread = (t: ThreadSummary) => isWorkspaceThread(t) && !isThreadDeleted(t.thread_id, t.origin_node_id);
   const locallyCreatedThreadsRef = useRef(new Map<string, { thread: ThreadSummary; seq: number }>());
   function setThreads(updater: ThreadSummary[] | ((current: ThreadSummary[]) => ThreadSummary[])) {
     const raw = typeof updater === "function" ? updater(threadsRef.current) : updater;
@@ -215,7 +218,8 @@ export function useGateway(
   function forgetThread({ thread_id: id, origin_node_id }: ThreadDeletedNotification) {
     if (isThreadDeleted(id)) return false;
     const current = threadsRef.current.find(t => t.thread_id === id);
-    if (current && current.origin_node_id !== origin_node_id) return false;
+    const host = threadStorageNodeId(id, localNodeIdRef.current, current?.origin_node_id ?? origin_node_id);
+    if (host !== origin_node_id) return false;
     deletedThreads.current.set(id, origin_node_id);
     threadMutationSeqRef.current++;
     locallyCreatedThreadsRef.current.delete(id);
@@ -2338,7 +2342,7 @@ export function useGateway(
     profiles, saveProfile, deleteProfile, quotaByNode, readQuota,
     projects, mounts,
     upsertProject, deleteProject, upsertMount, deleteMount,
-    forgetThread, isThreadDeleted, forgetPty, isPtyRemoved,
+    forgetThread, isThreadDeleted, forgetPty, isPtyRemoved, getLocalNodeId: () => localNodeIdRef.current,
     threads, setThreads, syncThreadModel, getThreadsSnapshot: () => threadsRef.current,
     getThreadMutationSeq: () => threadMutationSeqRef.current, recordCreatedThread, mergeThreadListSnapshot,
     getThreadListEpoch: () => threadListEpochRef.current, waitForThreadList,
