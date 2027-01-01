@@ -5,6 +5,8 @@ import type { Gateway } from "./Bots";
 import { requestId } from "./uuid";
 import { roomMembers } from "./RoomDialog";
 import { mentionAt, useRoomHistory } from "./roomMessages";
+import { PlanningButton } from "./Planning";
+import { RoomGoals } from "./RoomGoals";
 
 const kinds = { question: "提问", handoff: "交接", status: "仅同步状态(不唤醒)" };
 
@@ -98,6 +100,7 @@ export function RoomChat({ room, gateway, sync, refresh, toggle, show, draft, up
       <h1 title={room.name}>{room.name}</h1>
       <small>{members.length} 位成员 · {members.filter(bot => bot.online || (bot.human && botsReady)).length} 在线</small>
       <Button disabled={!botsReady || gateway.busy} onClick={toggle}>{room.paused ? "恢复" : "暂停"}</Button>
+      <PlanningButton label="目标" name={room.name}><RoomGoals gateway={gateway} room={room} /></PlanningButton>
       <Button onClick={() => show("members")}>成员</Button>
       <Button onClick={() => show("edit")}>编辑设置</Button>
     </header>

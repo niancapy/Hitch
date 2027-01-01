@@ -275,7 +275,7 @@
 
 .room-drawer, .room-form h3 { font-size: 13px; }
 .room-drawer h3, .room-form h3 { font-weight: 500; margin-bottom: 6px; }
-.room-members, .room-history, .room-mentions {
+.room-members, .room-history, .room-mentions, .planning, .planning-list {
   overflow-y: auto;
   overscroll-behavior: contain;
   overflow-wrap: anywhere;
@@ -297,6 +297,35 @@
 .room-identity small { display: block; margin-top: 3px; }
 .room-members .btn, .room-head .btn { min-height: 28px; padding: 3px 7px; }
 .room-identity small, .room-chat small { color: var(--text-secondary); font-size: 12px; }
+
+.sheet.right:has(.planning) { overflow: hidden; }
+.sheet:has(.planning) > .row h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.planning {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
+  max-height: 100%;
+}
+.planning > :not(.planning-list) { flex-shrink: 0; }
+.planning select { min-width: 0; }
+.planning textarea { max-height: 28dvh; line-height: var(--chat-prose-line-height); }
+.planning small { color: var(--text-secondary); font-size: 12px; }
+.planning .btn { padding-inline: 8px; }
+.planning .room-members { max-height: 24dvh; margin-bottom: 6px; }
+.planning .bot-form input[type="checkbox"] { width: auto; margin: 0; }
+.planning-list { flex: 1; min-height: min(32dvh, 144px); max-height: 100%; }
+.planning-list article {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding-block: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+.planning-list article p { white-space: pre-wrap; }
+.planning-list .row small { flex-shrink: 0; }
+.planning-list select { flex: 1 1 140px; }
 
 .room-chat { container-type: size; }
 .room-head {
@@ -386,5 +415,10 @@
 @container (max-width: 480px) {
   .room-head { gap: 2px; padding-inline: 8px; }
   .room-head .btn { padding-inline: 4px; font-size: 12px; }
-  .room-head small { font-size: 11px; }
+  .room-head small { font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+}
+
+@container (max-width: 360px) {
+  .room-head h1 { flex: 1; }
+  .room-head small { display: none; }
 }

@@ -102,6 +102,7 @@ export function useRoomViews(gateway: Gateway, active: boolean, navigate: (open:
     navigate(true);
   }
   useEffect(() => {
+    if (active && botsEnabled && current?.deleted) gateway.setError("群组已删除，无法继续操作。");
     if (active && (!botsEnabled || !current || current.deleted)) navigate(false);
     if (!botsEnabled || (dialog?.id && (!target || target.deleted))) close();
     setDrafts(previous => {

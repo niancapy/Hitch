@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
-import type { BotDetails } from "@hitch/protocol";
+import type { BotDetails, BotRoutineActionParams } from "@hitch/protocol";
 import {
   adapterDisplayName, adapterKey, Button, type ContextMenuEntry, Dialog, IconMoreHorizontal, IconPlus,
   IconRefresh, Input, ModelEffortFields, Textarea,
@@ -35,14 +35,17 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
     navigate(true);
   };
   useEffect(() => {
+    if (active && botsEnabled && !current) gateway.setError("Bot 已删除或不可用，无法继续操作。");
     if (active && (!botsEnabled || !current)) navigate(false);
     if (!botsEnabled || (dialog && "id" in dialog && !target)) close();
   }, [active, botsEnabled, current, target, dialog]);
 
   const liveBotIds = useRef(new Set<string>());
+  const routineRuns = useRef(new Map<string, BotRoutineActionParams>());
   useLayoutEffect(() => {
     const live = new Set(botsEnabled ? bots.map(row => row.bot_id) : []);
     liveBotIds.current = live;
+    for (const [id, run] of routineRuns.current) if (!live.has(run.bot)) routineRuns.current.delete(id);
     setConversations(previous => {
       if (Array.from(previous.keys()).every(id => live.has(id))) return previous;
       return new Map(Array.from(previous).filter(([id]) => live.has(id)));
@@ -114,6 +117,7 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
       : (dialog?.kind === "create" || (dialog?.kind === "edit" && target)) &&
         <BotForm key={target?.bot_id} bot={target} gateway={gateway} close={close} open={open} />;
   const chat = active && current && <BotChat key={"chat/" + current.bot_id} bot={current} gateway={gateway}
+    routineRuns={routineRuns.current}
     conversation={conversations.get(selected)} update={(patch, settledId) => {
       if (!liveBotIds.current.has(selected)) return;
       setConversations(previous => {

@@ -1,8 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { BotDetails } from "@hitch/protocol";
+import type { BotDetails, BotRoutineActionParams } from "@hitch/protocol";
 import { Button, Composer, Timeline, type OptimisticTimelineMessage } from "@hitch/ui-core";
 import { requestId } from "./uuid";
 import type { Gateway } from "./Bots";
+import { PlanningButton } from "./Planning";
+import { BotRoutines } from "./BotRoutines";
 
 type Mode = "send" | "consult";
 type Receipt = { thread: string; message: OptimisticTimelineMessage };
@@ -15,7 +17,8 @@ export type BotConversation = {
   error?: string;
 };
 
-export function BotChat({ bot, gateway, hostLabel, online, onToggle, onMind, conversation, update }: {
+export function BotChat({ bot, gateway, hostLabel, online, onToggle, onMind, conversation, update, routineRuns }: {
+  routineRuns: Map<string, BotRoutineActionParams>;
   conversation?: BotConversation; update: (patch: BotConversation, settledId?: string) => void;
   bot: BotDetails; gateway: Gateway; hostLabel: string; online: boolean; onToggle: () => void; onMind: () => void;
 }) {
@@ -84,6 +87,9 @@ export function BotChat({ bot, gateway, hostLabel, online, onToggle, onMind, con
         </Button>)}
       </div>
       <Button disabled={!online || gateway.busy || sending} onClick={onToggle}>{sleeping ? "唤醒" : "休眠"}</Button>
+      <PlanningButton label="例程" name={bot.name}>
+        <BotRoutines gateway={gateway} bot={bot} online={online} runs={routineRuns} />
+      </PlanningButton>
       <Button onClick={onMind}>SOUL 与记忆</Button>
     </header>
     {mode === "consult" && <p className="bot-notice">每次咨询单独运行，不写入私聊或记忆。这里只显示最近一次咨询。</p>}

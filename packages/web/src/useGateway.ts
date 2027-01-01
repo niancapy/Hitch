@@ -823,15 +823,22 @@ export function useGateway(
   }
 
   const roomEvents = useRef<Pick<ClientOptions, "onGroupUpdated" | "onGroupResync" | "onGroupMessageReceived">>({});
+  const planningEvents = useRef<Pick<ClientOptions, "onGroupGoalUpdated" | "onBotRoutineUpdated" | "onGroupResync">>({});
   const [client] = useState(() => new HitchRpcClient(socketUrl(), {
     onGroupUpdated: room => roomEvents.current.onGroupUpdated?.(room),
-    onGroupResync: () => roomEvents.current.onGroupResync?.(),
+    onGroupGoalUpdated: change => planningEvents.current.onGroupGoalUpdated?.(change),
+    onBotRoutineUpdated: change => planningEvents.current.onBotRoutineUpdated?.(change),
+    onGroupResync: () => {
+      roomEvents.current.onGroupResync?.();
+      planningEvents.current.onGroupResync?.();
+    },
     onGroupMessageReceived: message => roomEvents.current.onGroupMessageReceived?.(message),
     socketFactory,
     onStateChange(nextState) {
       const prevState = stateRef.current;
       stateRef.current = nextState;
       if (nextState !== "connected") {
+        planningEvents.current = {};
         flushPendingThreadEvents();
         for (const check of turnWaiters.current) check();
         deferredQueueErrorRef.current = null;
@@ -2401,7 +2408,7 @@ export function useGateway(
     queueByThread, queueLoadedByThread, loadThreadQueue, markThreadQueueConfirmedEmpty, setActiveQueueThread, clearDeferredQueueError, reconnectEpoch,
     enqueueThreadMessage, editThreadQueueItem, removeThreadQueueItem,
     continuationsByThread, cancelTurnContinuation,
-    ...catalog, roomEvents, requests, inboxAlerts, refreshInbox, resolvePermission, resolveProposal, pendingApprovalIds,
+    ...catalog, roomEvents, planningEvents, requests, inboxAlerts, refreshInbox, resolvePermission, resolveProposal, pendingApprovalIds,
     prefs, setPrefs, terminals, setTerminals,
     threadsHydrated, mountsHydrated, terminalsHydrated, confirmedPtyNodes,
     snapshot, loadNode, prepareNodeLoad, setDesiredNode, getCommittedNodeId, nodes, online, local, hosts, getLatestHosts: () => latestHostsRef.current, refreshHosts,
