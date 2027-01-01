@@ -10,7 +10,7 @@ export type BotConversation = {
   consult?: Receipt;
   drafts?: Record<Mode, string>;
   attempts?: Partial<Record<Mode, { id: string; text: string }>>;
-  sending?: boolean;
+  pendingId?: string;
   error?: string;
 };
 
@@ -23,12 +23,13 @@ function requestId() {
 }
 
 export function BotChat({ bot, gateway, hostLabel, online, onToggle, onMind, conversation, update }: {
-  conversation?: BotConversation; update: (patch: BotConversation) => void;
+  conversation?: BotConversation; update: (patch: BotConversation, settledId?: string) => void;
   bot: BotDetails; gateway: Gateway; hostLabel: string; online: boolean; onToggle: () => void; onMind: () => void;
 }) {
   const { client } = gateway;
   const [mode, setMode] = useState<Mode>("send");
-  const { drafts = { send: "", consult: "" }, attempts = {}, sending, error } = conversation ?? {};
+  const { drafts = { send: "", consult: "" }, attempts = {}, error } = conversation ?? {};
+  const sending = !!conversation?.pendingId;
   const [replayError, setReplayError] = useState("");
   const [retry, setRetry] = useState(0);
   const history = useRef<HTMLDivElement>(null);
@@ -60,7 +61,7 @@ export function BotChat({ bot, gateway, hostLabel, online, onToggle, onMind, con
     if (disabled) return;
     const attempt = attempts[mode];
     const id = attempt?.text === text ? attempt.id : requestId();
-    update({ sending: true, error: "", attempts: { ...attempts, [mode]: { id, text } } });
+    update({ pendingId: id, error: "", attempts: { ...attempts, [mode]: { id, text } } });
     try {
       await gateway.requireHost(bot.host_node_id);
       const result = await client.botSend({ bot: bot.bot_id, text, mode, request_id: id });
@@ -69,11 +70,11 @@ export function BotChat({ bot, gateway, hostLabel, online, onToggle, onMind, con
       pinned.current = true;
       update({
         [mode]: { thread: result.thread_id, message: { id, turnId: result.turn_id, text, createdAtMs: Date.now() } },
-        drafts: { ...drafts, [mode]: "" }, attempts: { ...attempts, [mode]: undefined }, sending: false,
-      });
+        drafts: { ...drafts, [mode]: "" }, attempts: { ...attempts, [mode]: undefined }, pendingId: undefined,
+      }, id);
       if (replayError) setRetry(n => n + 1);
     } catch (cause) {
-      update({ error: String(cause), sending: false });
+      update({ error: String(cause), pendingId: undefined }, id);
     }
   }
 
@@ -98,7 +99,7 @@ export function BotChat({ bot, gateway, hostLabel, online, onToggle, onMind, con
       pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 56;
     }}>
       {!receipt && !events.length && bot.description && <p className="bot-notice">{bot.description}</p>}
-      <Timeline key={thread} events={events} busy={!!sending} turnWaitState={thread ? gateway.getTurnClockSnapshot(thread) : undefined}
+      <Timeline key={thread} events={events} busy={sending} turnWaitState={thread ? gateway.getTurnClockSnapshot(thread) : undefined}
         optimisticMessages={receipt ? [receipt.message] : undefined} />
     </div>
     {replayError && <p role="alert">对话加载失败 · {replayError} <Button onClick={() => setRetry(n => n + 1)}>重试加载</Button></p>}

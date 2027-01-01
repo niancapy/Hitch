@@ -239,7 +239,7 @@ function endpointKey(peer: RemovedSession) {
   return JSON.stringify(["pty_id" in peer ? "terminal" : "chat", peer.origin_node_id, sessionKey(peer)]);
 }
 
-type SessionMenu = { wsId: string; item: WorkspaceTabItem; isTab: boolean; returnFocusTo?: HTMLElement };
+type SessionMenu = { wsId: string; item: WorkspaceTabItem; isTab: boolean };
 type RemovalPrompt = {
   session: RemovedSession;
   title: string;
@@ -1122,7 +1122,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     },
     [],
   );
-  const [contextMenu, setContextMenu] = useState<(ContextMenuState & { createIn?: string; session?: SessionMenu; botId?: string }) | null>(null);
+  const [contextMenu, setContextMenu] = useState<(ContextMenuState & { createIn?: string; session?: SessionMenu; botId?: string; returnFocusTo?: HTMLElement }) | null>(null);
   const [tabMenuOpen, setTabMenuOpen] = useState(false);
   const closeContextMenu = useCallback(() => setContextMenu(null), []);
   const [removal, setRemoval] = useState<RemovalPrompt | null>(null);
@@ -4700,7 +4700,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
     if (shouldIgnoreContextMenuEvent(event.target)) return;
     event.preventDefault();
     event.stopPropagation();
-    if (event.currentTarget instanceof Element && event.currentTarget.closest(".sheet.left")) setSidebarCollapsed(true);
+    const botId = typeof target === "object" && "botId" in target ? target.botId : undefined;
+    // Keep the compact trigger mounted until a Bot action is chosen, so Escape can restore focus.
+    if (!botId && event.currentTarget instanceof Element && event.currentTarget.closest(".sheet.left")) setSidebarCollapsed(true);
     const x = "clientX" in event ? event.clientX : 0;
     const y = "clientY" in event ? event.clientY : 0;
     const hasCoords = x !== 0 || y !== 0;
@@ -4715,7 +4717,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
       ariaLabel,
       createIn,
       session: typeof target === "object" && "wsId" in target ? target : undefined,
-      botId: typeof target === "object" && "botId" in target ? target.botId : undefined,
+      botId,
+      returnFocusTo: typeof target === "object" && event.target instanceof Element
+        ? event.target.closest("button") ?? event.currentTarget.querySelector("button") ?? undefined : undefined,
     });
   }
 
@@ -5607,9 +5611,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       onQuickCreate={quickCreate}
       onSelectSession={selectSession}
       onSessionContextMenu={(wsId, item, isTab, event) =>
-        openMenuAt(event, [], "会话 " + item.label + " 菜单", {
-          wsId, item, isTab, returnFocusTo: event.target instanceof Element ? event.target.closest("button") ?? undefined : undefined,
-        })}
+        openMenuAt(event, [], "会话 " + item.label + " 菜单", { wsId, item, isTab })}
       onRemoveTerminal={requestPtyRemoval}
       onCloseSession={(wsId, tabId) => closeTabInActiveWorkspace(tabId, wsId)}
       onManageProject={project => setManagedProjectId(project.project_id)}
@@ -6285,9 +6287,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
       x={contextMenu?.x ?? 0}
       y={contextMenu?.y ?? 0}
       items={contextMenu?.session ? sessionMenu(contextMenu.session)
-        : contextMenu?.botId ? botViews.menuItems?.(contextMenu.botId) ?? [] : contextItems}
+        : contextMenu?.botId ? botViews.menuItems?.(contextMenu.botId, () => {
+          if (contextMenu.returnFocusTo?.closest(".sheet.left")) setSidebarCollapsed(true);
+        }) ?? [] : contextItems}
       compact={Boolean(contextMenu?.session)}
-      returnFocusTo={contextMenu?.session?.returnFocusTo}
+      returnFocusTo={contextMenu?.returnFocusTo}
       ariaLabel={contextMenu?.ariaLabel}
       onClose={closeContextMenu}
     />

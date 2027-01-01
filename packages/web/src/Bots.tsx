@@ -1,4 +1,4 @@
-import { useEffect, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import type { BotDetails } from "@hitch/protocol";
 import {
   adapterDisplayName, adapterKey, Button, type ContextMenuEntry, Dialog, IconMoreHorizontal, IconPlus,
@@ -39,12 +39,13 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
     if (!botsEnabled || (dialog && "id" in dialog && !target)) close();
   }, [active, botsEnabled, current, target, dialog]);
 
-  useEffect(() => {
+  const liveBotIds = useRef(new Set<string>());
+  useLayoutEffect(() => {
+    const live = new Set(botsEnabled ? bots.map(row => row.bot_id) : []);
+    liveBotIds.current = live;
     setConversations(previous => {
-      if (!previous.size) return previous;
-      const live = new Set(bots.map(row => row.bot_id));
-      if (botsEnabled && Array.from(previous.keys()).every(id => live.has(id))) return previous;
-      return new Map(Array.from(previous).filter(([id]) => botsEnabled && live.has(id)));
+      if (Array.from(previous.keys()).every(id => live.has(id))) return previous;
+      return new Map(Array.from(previous).filter(([id]) => live.has(id)));
     });
   }, [bots, botsEnabled]);
 
@@ -60,17 +61,18 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
     openMenu(event, [], "Bot · " + bot.name + " 菜单", { botId: bot.bot_id });
   }
 
-  function menuItems(id: string): ContextMenuEntry[] {
+  function menuItems(id: string, onAction: () => void): ContextMenuEntry[] {
     const bot = bots.find(row => row.bot_id === id);
     if (!bot) return [];
     const disabled = busy || !identity(gateway, bot).online;
+    const select = (action: () => void) => () => { onAction(); action(); };
     return [
-      { type: "item", id: "dm", label: "打开对话", onSelect: () => open(id) },
-      { type: "item", id: "wake", label: bot.sleep_status === "awake" ? "休眠" : "唤醒", disabled, onSelect: () => toggle(bot) },
-      { type: "item", id: "edit", label: "编辑设置", onSelect: () => setDialog({ kind: "edit", id }) },
-      { type: "item", id: "mind", label: "SOUL 与记忆", onSelect: () => setDialog({ kind: "mind", id }) },
+      { type: "item", id: "dm", label: "打开对话", onSelect: select(() => open(id)) },
+      { type: "item", id: "wake", label: bot.sleep_status === "awake" ? "休眠" : "唤醒", disabled, onSelect: select(() => toggle(bot)) },
+      { type: "item", id: "edit", label: "编辑设置", onSelect: select(() => setDialog({ kind: "edit", id })) },
+      { type: "item", id: "mind", label: "SOUL 与记忆", onSelect: select(() => setDialog({ kind: "mind", id })) },
       { type: "separator" },
-      { type: "item", id: "delete", label: "删除 Bot", disabled, danger: true, onSelect: () => setDialog({ kind: "delete", id }) },
+      { type: "item", id: "delete", label: "删除 Bot", disabled, danger: true, onSelect: select(() => setDialog({ kind: "delete", id })) },
     ];
   }
 
@@ -112,8 +114,14 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
       : (dialog?.kind === "create" || (dialog?.kind === "edit" && target)) &&
         <BotForm key={target?.bot_id} bot={target} gateway={gateway} close={close} open={open} />;
   const chat = active && current && <BotChat key={"chat/" + current.bot_id} bot={current} gateway={gateway}
-    conversation={conversations.get(selected)} update={patch => setConversations(previous =>
-      new Map(previous).set(selected, { ...previous.get(selected), ...patch }))}
+    conversation={conversations.get(selected)} update={(patch, settledId) => {
+      if (!liveBotIds.current.has(selected)) return;
+      setConversations(previous => {
+        const chat = previous.get(selected);
+        if (settledId && chat?.pendingId !== settledId) return previous;
+        return new Map(previous).set(selected, { ...chat, ...patch });
+      });
+    }}
     {...identity(gateway, current)} onToggle={() => toggle(current)}
     onMind={() => setDialog({ kind: "mind", id: current.bot_id })} />;
   return { sidebar, modal, chat, menuItems };
@@ -208,6 +216,7 @@ function BotForm({ bot: initial, gateway, close, open }: {
         <label>名称<Input required value={name} onChange={e => setName(e.target.value)} /></label>
         <label>@slug<Input disabled={!!bot} maxLength={64} value={handle}
           onChange={e => setSlug(e.target.value.toLowerCase().replace(/^@/, ""))} /></label>
+        {!bot && slug === "" && <p role="alert">请输入 @slug。</p>}
         {!bot && handle && !validSlug && <p role="alert">请以小写字母或数字开头，仅可再使用短横线和下划线。</p>}
         <label className="col-span-full">专长简介<Input name="description" defaultValue={bot?.description} /></label>
         <label>宿主设备<select value={host} disabled={!!bot} onChange={e => { setHost(e.target.value); setSlot(""); }}>

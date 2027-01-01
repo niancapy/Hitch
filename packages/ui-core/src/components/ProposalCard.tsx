@@ -82,7 +82,8 @@ export function ProposalCard({ item, onResolve, busy }: Props) {
           {binding.node_id} · <code>{binding.local_path}</code> · {text(binding.workspace_strategy) || "git_worktree"}
         </p>)}
         <p>默认引擎 {draft.default_adapter ? text(adapterDisplayName(draft.default_adapter)) : draft.default_profile}</p>
-        {draft.default_model && <p>模型 · {draft.default_model} {draft.default_effort}</p>}
+        {text(draft.default_model) && <p>模型 · {text(draft.default_model)}</p>}
+        {text(draft.default_effort) && <p>推理档位 · {text(draft.default_effort)}</p>}
         <p style={{ whiteSpace: "pre-wrap" }}>{soul.length > 240 ? soul.slice(0, 240) + "…" : soul}</p>
         <details>
           <summary>微调</summary>

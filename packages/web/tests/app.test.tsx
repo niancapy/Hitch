@@ -39,8 +39,7 @@ afterEach(() => {
 });
 
 async function mount(compact = false, onBackgroundPermission?: (request: PermissionRequest) => void, ids = ["t"],
-  initial: Record<string, unknown> = {}, botsEnabled?: boolean) {
-  const storage = new Map<string, string>();
+  initial: Record<string, unknown> = {}, botsEnabled?: boolean, storage = new Map<string, string>()) {
   vi.stubGlobal("localStorage", { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({ node_id: "local", display_name: "Local", ...(botsEnabled !== undefined && { bots_enabled: botsEnabled }) }) }));
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -3469,7 +3468,7 @@ it("Bots edits settings from the keyboard, sleeps, wakes, and confirms deletion"
   expect(screen.getByLabelText<HTMLSelectElement>("宿主设备").disabled).toBe(true);
   typeIn("专长简介", "审校");
   await click("保存设置");
-  expect(calls).toContainEqual({ method: "bot.update", params: expect.objectContaining({ bot: "bot-1", description: "审校" }) });
+  expect(calls).toContainEqual({ method: "bot.update", params: { bot: "bot-1", description: "审校" } });
   await botMenu("休眠");
   expect(calls).toContainEqual({ method: "bot.sleep", params: { bot_id: "bot-1" } });
   await click("打开对话 Scribe");
@@ -3693,4 +3692,134 @@ it("Bots checks current host availability even for a menu opened before a catalo
   expect(sleep.disabled).toBe(true);
   await act(async () => fireEvent.click(sleep));
   expect(calls.map(call => call.method)).not.toContain("bot.sleep");
+});
+
+it("Bots explicitly clears stored model and effort when returning to engine defaults", async () => {
+  const { calls } = await mountBots({ "bot.update": bot });
+  await botMenu("编辑设置");
+  typeIn("模型", "");
+  typeIn("推理档位", "");
+  await click("保存设置");
+  expect(calls).toContainEqual({ method: "bot.update", params: { bot: "bot-1", model: "", effort: "" } });
+});
+
+it("Bots clears stored overrides when switching engines without choosing a model", async () => {
+  const local = { ...bot, host_node_id: "local" };
+  const { calls } = await mountBots({ "bot.list": [local], "bot.update": local });
+  await botMenu("编辑设置");
+  typeIn("引擎", "system_pi");
+  await click("保存设置");
+  expect(calls).toContainEqual({ method: "bot.update", params: {
+    bot: "bot-1", adapter: { slot: "system_pi" }, model: "", effort: "",
+  } });
+});
+
+it("Bots clears only the stored effort for a model without reasoning levels", async () => {
+  const entry = modelCatalog({ node_id: "remote" }).entries[0];
+  const { calls } = await mountBots({ "bot.update": bot, "agent.capabilities_refresh": {
+    entries: [{ ...entry, models: ["fast", "plain"],
+      model_info: [{ id: "plain", label: "Plain", source: "test", reasoning_efforts: [] }] }], degraded_slots: [],
+  } });
+  await botMenu("编辑设置");
+  typeIn("模型", "plain");
+  expect(screen.getByLabelText<HTMLSelectElement>("推理档位").disabled).toBe(true);
+  await click("保存设置");
+  expect(calls).toContainEqual({ method: "bot.update", params: { bot: "bot-1", model: "plain", effort: "" } });
+});
+
+it("Bots omits already empty overrides when renaming a Bot with an enabled engine", async () => {
+  const defaults = { ...bot, default_model: null, default_effort: null };
+  const { calls } = await mountBots({ "bot.list": [defaults], "bot.update": defaults });
+  await botMenu("编辑设置");
+  typeIn("名称", "Writer");
+  await click("保存设置");
+  expect(calls).toContainEqual({ method: "bot.update", params: { bot: "bot-1", name: "Writer" } });
+});
+
+it.each([false, true])("Bots returns focus to the exact menu trigger on Escape (compact=%s)", async compact => {
+  await mount(compact, undefined, [], { ...remoteReplies, "bot.list": [bot] }, true);
+  if (compact) await click("切换侧栏");
+  const link = screen.getByRole("button", { name: "打开对话 Scribe" });
+  const more = screen.getByRole("button", { name: "Scribe 菜单" });
+  fireEvent.contextMenu(within(link).getByText("Scribe"));
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  expect(document.activeElement).toBe(link);
+  fireEvent.keyDown(more, { key: "F10", shiftKey: true });
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  expect(document.activeElement).toBe(more);
+});
+
+it("Bots explains why a manually cleared slug blocks creation", async () => {
+  await mountBots();
+  await click("新建 Bot");
+  const form = within(screen.getByRole("dialog"));
+  expect(form.queryByRole("alert")).toBeNull();
+  typeIn("名称", "Writer");
+  typeIn("@slug", "");
+  expect(form.getByRole("alert").textContent).toContain("@slug");
+  expect(form.getByRole<HTMLButtonElement>("button", { name: "创建 Bot" }).disabled).toBe(true);
+  typeIn("@slug", "writer");
+  expect(form.queryByRole("alert")).toBeNull();
+  expect(form.getByRole<HTMLButtonElement>("button", { name: "创建 Bot" }).disabled).toBe(false);
+});
+
+it.each(["removed", "restored", "resending"])("Bots ignores a late result when the catalog entry is %s", async state => {
+  let finish!: (reply: object) => void;
+  const { calls, replies } = await mountBots({ "bot.send": new Promise(resolve => { finish = resolve; }) });
+  await click("打开对话 Scribe");
+  await click("只读咨询");
+  typeIn("消息", "旧咨询");
+  await click("发送");
+  expect(calls).toContainEqual({ method: "bot.send", params: { bot: "bot-1", text: "旧咨询", mode: "consult",
+    request_id: expect.any(String) } });
+  replies["bot.list"] = [];
+  await click("刷新 Bots");
+  expect(screen.queryByRole("button", { name: "打开对话 Scribe" })).toBeNull();
+  async function restore() {
+    replies["bot.list"] = [bot];
+    await click("刷新 Bots");
+    await click("打开对话 Scribe");
+  }
+  if (state !== "removed") await restore();
+  if (state === "restored") typeIn("消息", "新草稿");
+  let complete!: (reply: object) => void;
+  if (state === "resending") {
+    replies["bot.send"] = new Promise(resolve => { complete = resolve; });
+    typeIn("消息", "新私聊");
+    await click("发送");
+  }
+  await act(async () => finish(state === "resending" ? new Error("stale failure") : {
+    bot_id: "bot-1", host_node_id: "remote", accepted: true, thread_id: "removed-consult", turn_id: "t",
+  }));
+  if (state === "removed") await restore();
+  if (state === "resending") {
+    expect(screen.queryByText(/stale failure/)).toBeNull();
+    expect(screen.getByLabelText<HTMLTextAreaElement>("消息").disabled).toBe(true);
+    await act(async () => complete({ bot_id: "bot-1", host_node_id: "remote", accepted: true,
+      thread_id: "home-1", turn_id: "new" }));
+    expect(screen.getByLabelText<HTMLTextAreaElement>("消息").disabled).toBe(false);
+    expect(screen.getByText("新私聊").textContent).toBe("新私聊");
+  }
+  if (state === "restored") expect(screen.getByLabelText<HTMLTextAreaElement>("消息").value).toBe("新草稿");
+  await click("只读咨询");
+  expect(calls).not.toContainEqual({ method: "thread.subscribe", params: { thread_id: "removed-consult", after_seq: 0 } });
+  expect(screen.queryByText("旧咨询")).toBeNull();
+});
+
+it("Bots switches from DM to a preserved unavailable tab and shows the retry action", async () => {
+  const storage = new Map([["hitch.workspace.tabs.v1", JSON.stringify({
+    __home__: { activeTabId: "missing", tabs: [{ id: "missing", kind: "chat", threadId: "missing", nodeId: "remote" }] },
+  })]]);
+  await mount(false, undefined, [], { ...remoteReplies, "bot.list": [bot], "thread.subscribe": [] }, true, storage);
+  await click("打开对话 Scribe");
+  expect(screen.getByRole("heading", { name: "Scribe" }).textContent).toBe("Scribe");
+  await click("切换到 对话 · missing");
+  expect(screen.queryByRole("region", { name: "Bot 对话" })).toBeNull();
+  expect(screen.getByRole("button", { name: "重试加载" }).closest('[role="alert"]')?.textContent).toContain("该会话暂不可用");
+});
+
+it("Bots shows the proposed reasoning effort even without a model override", async () => {
+  await mountBots({ "inbox.list_proposals": [{ ...offer, draft: { ...offer.draft, default_effort: "high" } }] });
+  await click("审批");
+  expect(screen.getByText(/推理档位/).textContent).toBe("推理档位 · high");
 });
