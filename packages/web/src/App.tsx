@@ -17,6 +17,7 @@ import {
 import type { TerminalCanvasContextMenuEvent } from "@hitch/ui-terminal";
 import { handoffLink, handoffSource, matches, useHandoffLinks, type Endpoint, type Session } from "./handoff";
 import { threadStorageNodeId } from "./threadStorage";
+import { SubtaskPanel } from "./SubtaskPanel";
 import { isWorkspaceThread, useGateway } from "./useGateway";
 import { useTheme } from "./theme";
 import { giveBackUnsentDraft } from "./unsentDraft";
@@ -5900,10 +5901,16 @@ export function App({ socketFactory, onBackgroundPermission }: {
     return Array.from(seen.values());
   }, [snapshot, gateway.mounts, gateway.projects, threads, terminals]);
 
+  const parentHost = thread && local && thread.thread_kind === "direct" && !thread.bot_id &&
+    thread.thread_id === activeExistingChatThreadId && threadStorageNodeId(thread.thread_id, local.node_id, thread.origin_node_id);
   const chatPane = <>
       {handoff && thread && <HandoffSummary result={{ ...handoff, to_node_id: thread.origin_node_id,
         to_adapter: thread.adapter }} deviceName={deviceName} />}
       {thread ? <div className="chat-viewport">
+        {parentHost && <SubtaskPanel key={JSON.stringify([local?.node_id, parentHost, thread.thread_id])}
+          client={client} parentId={thread.thread_id} host={parentHost} nodes={nodes} onOpenDevice={manage}
+          ready={state === "connected" && gateway.getLocalNodeId() === local?.node_id && threadSubscribeState === "ready"}
+          epoch={gateway.reconnectEpoch} />}
         <div className="history" ref={scroll} onScroll={e => {
           const view = e.currentTarget;
           const nearBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 56;

@@ -212,6 +212,7 @@ async function mountApp(options: {
     "thread.list": [existingMacThread],
     "thread.subscribe": [],
     "thread.unsubscribe": { ok: true },
+    "orchestrator.tasks_list": ({ parent_thread_id }: { parent_thread_id: string }) => ({ parent_thread_id, hold: false, tasks: [], runs: [] }),
     "thread.queue_list": { items: [] },
     "thread.create": (params: Record<string, unknown>) => ({
       thread_id: `thr-created-${++createdThreadSeq}`,

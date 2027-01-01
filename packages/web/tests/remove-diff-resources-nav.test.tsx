@@ -166,6 +166,7 @@ async function mountApp(options: {
       degraded_slots: [],
     } satisfies AgentCapabilitiesRefreshResult,
     "thread.list": options.threads ?? [],
+    "orchestrator.tasks_list": ({ parent_thread_id }: { parent_thread_id: string }) => ({ parent_thread_id, hold: false, tasks: [], runs: [] }),
     "thread.queue_list": { items: [] },
     "inbox.list": [],
     "workspace.diff": sampleDiffFiles,

@@ -32,3 +32,97 @@
   font-weight: 400;
 }
 .tui-engines .btn > svg:last-child { color: var(--text-muted); }
+
+.subtask-panel {
+  max-height: min(55%, 420px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.subtask-panel > * {
+  max-width: var(--chat-reading-width);
+  margin-inline: auto;
+  padding-inline: 12px;
+}
+
+.subtask-head {
+  position: sticky;
+  top: 0;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  background: var(--bg-canvas);
+  padding-block: 3px;
+  gap: 2px;
+}
+
+.subtask-panel .btn {
+  white-space: normal;
+  padding-inline: 8px;
+}
+
+.subtask-head .badge {
+  color: var(--accent);
+  font: inherit;
+}
+
+.subtask-panel strong { color: var(--text-primary); }
+
+.subtask-panel :disabled {
+  opacity: 1;
+  color: var(--text-secondary);
+  background: var(--bg-rail);
+  cursor: not-allowed;
+}
+
+.subtask-row {
+  border-top: 1px solid var(--border-subtle);
+  padding-block: 10px;
+}
+
+.subtask-row > .row .btn { margin-inline-start: auto; }
+.subtask-row > strong { color: var(--status-warn); }
+.subtask-row p { white-space: pre-wrap; }
+.subtask-row summary { padding-block: 4px; }
+.subtask-row summary svg { display: inline; }
+.subtask-details[open] summary span { display: none; }
+.subtask-details summary span {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.subtask-delivery {
+  padding-inline-start: 10px;
+  border-inline-start: 1px solid var(--border-strong);
+  margin-block: 4px;
+}
+
+.decision-gate {
+  display: flex;
+  flex-direction: column;
+  align-items: start;
+  gap: 6px;
+  margin-block: 8px;
+  padding: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.decision-gate > * { max-width: 100%; }
+.decision-gate details { width: 100%; }
+.decision-gate p { color: var(--text-primary); }
+.decision-gate input[type="radio"] {
+  width: auto;
+  flex: none;
+  min-height: auto;
+  padding: 0;
+  accent-color: var(--accent);
+}

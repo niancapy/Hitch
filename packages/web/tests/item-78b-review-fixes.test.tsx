@@ -142,6 +142,7 @@ async function mountApp(options: {
     } as unknown as AgentCapabilitiesRefreshResult,
     "thread.list": options.threads ?? [],
     "thread.subscribe": [],
+    "orchestrator.tasks_list": ({ parent_thread_id }: { parent_thread_id: string }) => ({ parent_thread_id, hold: false, tasks: [], runs: [] }),
     "thread.queue_list": { items: [] },
     "thread.set_model": ({ thread_id }: { thread_id: string }) => options.threads?.find(t => t.thread_id === thread_id),
     "thread.prompt": { turn_id: "turn-new" },
