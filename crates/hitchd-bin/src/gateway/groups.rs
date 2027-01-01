@@ -137,7 +137,7 @@ impl GatewayState {
                 .and_then(|t| t.root.clone())
         });
         if let Some(root) = &inherited
-            && !root.current(&self.group(&root.group_id)?)
+            && !root.live(self)?
         {
             return Err(error(409, "Room stopped"));
         }
@@ -186,15 +186,21 @@ impl GatewayState {
             origin_node_id: local.clone(),
             created_at_ms: now_ms(),
         };
-        let root = inherited.unwrap_or_else(|| Root {
+        let mut root = inherited.unwrap_or_else(|| Root {
             root_id: msg.message_id.clone(),
             node: local.clone(),
             group_id: group.group_id.clone(),
             hold_id: group.hold_id.clone(),
+            via: vec![],
         });
+        if root.hold_for(&group.group_id).is_none() {
+            root.via
+                .push((group.group_id.clone(), group.hold_id.clone()));
+        }
         self.commit_group_message(
             &group,
             Delivery {
+                forwarded: (!root.via.is_empty()).then(|| root.clone()),
                 room: RoomMessage {
                     message: msg,
                     seq: 0,
@@ -246,7 +252,6 @@ impl GatewayState {
         replay: bool,
         request: Option<&history::Request>,
     ) -> RpcResult<RoomMessage> {
-        let local = self.mesh.identity.node_id();
         if serde_json::to_vec(&delivery).map_err(internal)?.len() > 64 * 1024 {
             return Err(invalid());
         }
@@ -315,11 +320,6 @@ impl GatewayState {
         {
             return Err(error(403, "Invalid group sender"));
         }
-        let peers = if &msg.origin_node_id == local {
-            Some(self.mesh.peers.list_peers().map_err(internal)?)
-        } else {
-            None
-        };
         if delivery
             .room
             .root_id
@@ -335,6 +335,16 @@ impl GatewayState {
         {
             return Err(invalid());
         }
+        if let Some(root) = &delivery.forwarded
+            && (msg.sender_kind != GroupSenderKind::Bot
+                || root.via.len() > usize::from(msg.chain_depth)
+                || Some(&root.root_id) != delivery.room.root_id.as_ref()
+                || Some(&root.node) != delivery.room.root_node_id.as_ref()
+                || root.hold_for(&msg.group_id) != Some(delivery.hold_id.as_str())
+                || self.redactor.redact_json(&json!(root)) != json!(root))
+        {
+            return Err(invalid());
+        }
         if !self.save_delivery(&mut delivery, replay, request)? {
             if let Some(req) = request {
                 return self
@@ -346,10 +356,23 @@ impl GatewayState {
         if inactive_sender {
             return Ok(delivery.room);
         }
+        self.publish_delivery(group, &delivery)?;
+        // Legacy multi-hop history is readable but cannot prove a complete chain.
+        if !legacy {
+            for bot in self.wake_targets(group, &delivery) {
+                self.schedule_bot_wake(bot, BotWake::Group(Box::new(delivery.clone())));
+            }
+        }
+        Ok(delivery.room)
+    }
+
+    fn publish_delivery(&self, group: &RoomRecord, delivery: &Delivery) -> RpcResult<()> {
         let _ = self
             .group_updates
             .send(RpcEvent::GroupMessageReceived(delivery.room.clone()));
-        if let Some(peers) = peers {
+        let local = self.mesh.identity.node_id();
+        if &delivery.room.message.origin_node_id == local {
+            let peers = self.mesh.peers.list_peers().map_err(internal)?;
             let payload = json!({"group_msg":delivery});
             let destinations: HashSet<_> = group
                 .members
@@ -368,13 +391,7 @@ impl GatewayState {
                 }
             }
         }
-        // Legacy multi-hop history is readable but cannot prove a complete chain.
-        if !legacy {
-            for bot in self.wake_targets(group, &delivery) {
-                self.schedule_bot_wake(bot, BotWake::Group(Box::new(delivery.clone())));
-            }
-        }
-        Ok(delivery.room)
+        Ok(())
     }
 
     pub(super) fn receive_group_message(
@@ -435,20 +452,23 @@ impl GatewayState {
             BotWake::Group(d) => {
                 let msg = &d.room.message;
                 (
-                    Some(Root {
-                        group_id: msg.group_id.clone(),
-                        root_id: d
-                            .room
-                            .root_id
-                            .clone()
-                            .unwrap_or_else(|| msg.message_id.clone()),
-                        node: d
-                            .room
-                            .root_node_id
-                            .clone()
-                            .unwrap_or_else(|| msg.origin_node_id.clone()),
-                        hold_id: d.hold_id.clone(),
-                    }),
+                    Some(d.forwarded.clone().unwrap_or_else(|| {
+                        Root {
+                            via: vec![],
+                            group_id: msg.group_id.clone(),
+                            root_id: d
+                                .room
+                                .root_id
+                                .clone()
+                                .unwrap_or_else(|| msg.message_id.clone()),
+                            node: d
+                                .room
+                                .root_node_id
+                                .clone()
+                                .unwrap_or_else(|| msg.origin_node_id.clone()),
+                            hold_id: d.hold_id.clone(),
+                        }
+                    })),
                     msg.message_id.clone(),
                 )
             }
@@ -456,11 +476,19 @@ impl GatewayState {
                 (root.clone(), GroupMessageId(Uuid::now_v7().to_string()))
             }
         };
-        if let Some(root) = &root
-            && !self.reserve_wake(root, &trigger, &id).await?
-        {
-            return Ok(());
-        }
+        let _reservation = if let Some(root) = &root {
+            if !root.live(self)? || !self.reserve_wake(root, &trigger, &id).await? {
+                return Ok(());
+            }
+            Some(control::Reservation(
+                self.clone(),
+                root.clone(),
+                trigger,
+                id.clone(),
+            ))
+        } else {
+            None
+        };
         // A burst or a replay can deliver several messages for the same busy BotHome.
         let locked = loop {
             match self.try_lock_session_and_workspace(&thread, false) {
@@ -543,7 +571,7 @@ impl GatewayState {
         );
         let guard = TurnGuard(self, turn.clone());
         if let Some(root) = &root
-            && !root.current(&self.group(&root.group_id)?)
+            && !root.live(self)?
         {
             return Ok(());
         }

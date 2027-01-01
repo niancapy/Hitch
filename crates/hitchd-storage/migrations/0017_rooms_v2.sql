@@ -37,9 +37,14 @@ CREATE TABLE bot_group_reservations (
     trigger_id TEXT NOT NULL,
     bot_id TEXT NOT NULL,
     host_node_id TEXT NOT NULL,
+    via TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY(group_id, root_id, trigger_id, bot_id, host_node_id),
     FOREIGN KEY(group_id, root_id) REFERENCES bot_group_root_turns(group_id, root_id)
 );
+
+CREATE INDEX idx_room_active_reservations ON bot_group_reservations(group_id) WHERE active=1;
+CREATE INDEX idx_room_mutes ON mesh_oplog(entity_id) WHERE entity_kind='bot_group_mute';
 
 -- Local ingestion order also includes delayed deliveries with older source timestamps.
 ALTER TABLE bot_group_messages ADD COLUMN seq INTEGER;

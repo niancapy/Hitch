@@ -1,6 +1,9 @@
 use super::*;
 
 async fn room_id(c: &mut Client, key: &str) -> Result<Value> {
+    if uuid::Uuid::parse_str(key).is_ok_and(|id| id.to_string() == key) {
+        return Ok(json!(key));
+    }
     let rooms = c.call("group.list", json!({})).await?;
     let rows = rooms
         .as_array()
@@ -16,7 +19,7 @@ async fn room_id(c: &mut Client, key: &str) -> Result<Value> {
     Ok(row["group_id"].clone())
 }
 
-pub async fn run(c: &mut Client, a: &Args, local: &Local) -> Result<Option<Value>> {
+pub async fn run(c: &mut Client, a: &Args, home: &HitchHomePaths) -> Result<Option<Value>> {
     let mut p = json!({});
     if let Some(key) = a.words.first() {
         p["group_id"] = room_id(c, key).await?
@@ -85,8 +88,29 @@ pub async fn run(c: &mut Client, a: &Args, local: &Local) -> Result<Option<Value
                 loop {
                     match watch(c, &mut p, limit).await {
                         Err(e) if e.code == "CONNECTION_CLOSED" => {
-                            tokio::time::sleep(Duration::from_millis(250)).await;
-                            *c = local.connect(&local.health().await?, None).await?;
+                            let mut delay = Duration::from_millis(250);
+                            loop {
+                                tokio::time::sleep(delay).await;
+                                let local = Local::discover(home, a.get("listen"))?;
+                                if local.config.node_id != c.node {
+                                    return Err(Error::auth());
+                                }
+                                let result = async {
+                                    let health = local.health().await?;
+                                    local.connect(&health, None).await
+                                }
+                                .await;
+                                match result {
+                                    Ok(next) => {
+                                        *c = next;
+                                        break;
+                                    }
+                                    Err(e) if e.retryable => {
+                                        delay = (delay * 2).min(Duration::from_secs(3))
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
                         }
                         result => return result,
                     }

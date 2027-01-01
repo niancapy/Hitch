@@ -788,9 +788,11 @@ impl GatewayState {
                             .iter()
                             .filter_map(|op| match op.entity_kind.as_str() {
                                 "bot_group" => Some(GroupId(op.entity_id.clone())),
-                                "bot_group_member" => op.payload_json["group_id"]
-                                    .as_str()
-                                    .map(|id| GroupId(id.into())),
+                                "bot_group_member" | "bot_group_mute" => {
+                                    op.payload_json["group_id"]
+                                        .as_str()
+                                        .map(|id| GroupId(id.into()))
+                                }
                                 _ => None,
                             })
                             .collect();

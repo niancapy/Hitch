@@ -10,11 +10,34 @@ pub(in crate::gateway) struct Root {
     pub root_id: GroupMessageId,
     pub node: NodeId,
     pub hold_id: String,
+    #[serde(default)]
+    pub via: Vec<(GroupId, String)>,
 }
 
 impl Root {
-    pub(super) fn current(&self, g: &RoomRecord) -> bool {
-        !g.deleted && !g.paused && g.hold_id == self.hold_id
+    pub(super) fn hold_for(&self, id: &GroupId) -> Option<&str> {
+        if id == &self.group_id {
+            return Some(&self.hold_id);
+        }
+        self.via
+            .iter()
+            .find(|(room, _)| room == id)
+            .map(|(_, hold)| hold.as_str())
+    }
+
+    pub(super) fn live(&self, state: &GatewayState) -> RpcResult<bool> {
+        if self.via.len() > usize::from(MAX_GROUP_BOT_CHAIN) {
+            return Err(invalid());
+        }
+        for (id, hold) in std::iter::once((&self.group_id, &self.hold_id))
+            .chain(self.via.iter().map(|(id, hold)| (id, hold)))
+        {
+            let g = state.group(id)?;
+            if g.paused || &g.hold_id != hold {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -25,11 +48,54 @@ enum Control {
         trigger: GroupMessageId,
         bot: BotId,
     },
+    Release {
+        group_id: GroupId,
+        root_id: GroupMessageId,
+        trigger: GroupMessageId,
+        bot: BotId,
+    },
     Confirm {
         group_id: GroupId,
         hold_id: String,
         deleted: bool,
     },
+}
+
+pub(super) struct Reservation(
+    pub Arc<GatewayState>,
+    pub Root,
+    pub GroupMessageId,
+    pub BotId,
+);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let Self(state, root, trigger, bot) = self;
+        let request = Control::Release {
+            group_id: root.group_id.clone(),
+            root_id: root.root_id.clone(),
+            trigger: trigger.clone(),
+            bot: bot.clone(),
+        };
+        let state = state.clone();
+        let node = root.node.clone();
+        tokio::spawn(async move {
+            let release = async {
+                let value = encode(request)?;
+                if state.remote(&node) {
+                    state
+                        .mesh
+                        .request(&node, JsonRpcId::Null, room_step(value)?)
+                        .await
+                } else {
+                    state.room_control(&node, value).await
+                }
+            };
+            if release.await.is_err() {
+                eprintln!("Room release deferred until stop confirmation");
+            }
+        });
+    }
 }
 
 impl GatewayState {
@@ -42,6 +108,19 @@ impl GatewayState {
         match serde_json::from_value(value).map_err(|_| invalid())? {
             Control::Reserve { root, trigger, bot } => {
                 encode(self.reserve(&root, &trigger, &bot, peer)?)
+            }
+            Control::Release {
+                group_id,
+                root_id,
+                trigger,
+                bot,
+            } => {
+                self.hub.storage.transaction(|tx| {
+                    tx.execute("UPDATE bot_group_reservations SET active=0 WHERE group_id=? AND root_id=? AND trigger_id=? AND bot_id=? AND host_node_id=?",
+                        params![group_id.0, root_id.0, trigger.0, bot.0, peer.0])?;
+                    Ok(())
+                }).map_err(internal)?;
+                Ok(json!(true))
             }
             Control::Confirm {
                 group_id,
@@ -56,7 +135,7 @@ impl GatewayState {
                         {
                             self.stop_obsolete_turns(&g);
                             self.await_stop(&group_id).await?;
-                            return Ok(json!(true));
+                            return encode(self.stop_hosts(&group_id)?);
                         }
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
@@ -71,8 +150,8 @@ impl GatewayState {
         let mut turns = self.group_turns.lock().unwrap();
         for (id, t) in turns.iter_mut() {
             if let Some(root) = &t.root
-                && root.group_id == g.group_id
-                && !root.current(g)
+                && let Some(hold) = root.hold_for(&g.group_id)
+                && (g.deleted || g.paused || hold != g.hold_id)
             {
                 t.stopped = true;
                 let _ = self.cancel(ThreadTurnParams {
@@ -91,7 +170,7 @@ impl GatewayState {
                 .lock()
                 .unwrap()
                 .values()
-                .any(|t| t.stopped && t.root.as_ref().is_some_and(|r| r.group_id == *id))
+                .any(|t| t.stopped && t.root.as_ref().is_some_and(|r| r.hold_for(id).is_some()))
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -100,36 +179,64 @@ impl GatewayState {
         .map_err(|_| error(408, "Room stop not confirmed"))
     }
 
+    // A reservation can outlive membership or delegate to a private recipient.
+    fn stop_hosts(&self, id: &GroupId) -> RpcResult<HashSet<NodeId>> {
+        self.hub.storage.transaction(|tx| {
+            let mut q = tx.prepare("SELECT host_node_id FROM bot_group_reservations
+                WHERE active=1 AND (group_id=?1 OR EXISTS (SELECT 1 FROM json_each(via) WHERE value->>0=?1))")?;
+            Ok(q.query_map([&id.0], |r| Ok(NodeId(r.get(0)?)))?.collect::<rusqlite::Result<_>>()?)
+        }).map_err(internal)
+    }
+
     pub(super) async fn confirm_stopped(&self, g: &RoomRecord) -> RpcResult<()> {
         self.await_stop(&g.group_id).await?;
-        let hosts: HashSet<_> = g
-            .members
-            .iter()
-            .filter_map(|m| m.member.bot_host_node_id.as_ref())
-            .filter(|id| self.remote(id))
-            .collect();
+        let mut hosts = self.stop_hosts(&g.group_id)?;
+        hosts.extend(
+            g.members
+                .iter()
+                .filter_map(|m| m.member.bot_host_node_id.clone()),
+        );
+        let origins: Vec<_> = self
+            .hub
+            .storage
+            .transaction(|tx| {
+                let mut q = tx.prepare(
+                    "SELECT DISTINCT coalesce(root_node_id,origin_node_id) FROM bot_group_messages
+                WHERE group_id=? AND held=0 AND message_kind<>'status'",
+                )?;
+                Ok(q.query_map([&g.group_id.0], |r| Ok(NodeId(r.get(0)?)))?
+                    .collect::<rusqlite::Result<_>>()?)
+            })
+            .map_err(internal)?;
+        hosts.extend(origins);
         let control = encode(Control::Confirm {
             group_id: g.group_id.clone(),
             hold_id: g.hold_id.clone(),
             deleted: g.deleted,
         })?;
-        futures::future::try_join_all(hosts.into_iter().map(|host| async {
-            if self
-                .mesh
-                .request_with_timeout(
-                    host,
-                    JsonRpcId::Null,
-                    room_step(control.clone())?,
-                    Duration::from_secs(7),
-                )
-                .await?
-                != true
-            {
-                return Err(error(408, "Room stop not confirmed"));
-            }
-            Ok(())
-        }))
-        .await?;
+        let mut confirmed = HashSet::from([self.mesh.identity.node_id().clone()]);
+        while !hosts.is_empty() {
+            let pending: Vec<_> = hosts
+                .drain()
+                .filter(|id| confirmed.insert(id.clone()))
+                .collect();
+            let responses = futures::future::try_join_all(pending.iter().map(|host| async {
+                self.require_group_peer(host)?;
+                let response = self
+                    .mesh
+                    .request_with_timeout(
+                        host,
+                        JsonRpcId::Null,
+                        room_step(control.clone())?,
+                        Duration::from_secs(7),
+                    )
+                    .await?;
+                serde_json::from_value::<HashSet<NodeId>>(response)
+                    .map_err(|_| error(408, "Room stop not confirmed"))
+            }))
+            .await?;
+            hosts.extend(responses.into_iter().flatten());
+        }
         Ok(())
     }
 
@@ -163,7 +270,7 @@ impl GatewayState {
         host: &NodeId,
     ) -> RpcResult<bool> {
         let g = self.group(&root.group_id)?;
-        if !root.current(&g)
+        if !root.live(self)?
             || root.node != *self.mesh.identity.node_id()
             || !valid_id(trigger)
             || !self
@@ -182,7 +289,7 @@ impl GatewayState {
             .transaction(|tx| {
                 if !tx.prepare("SELECT 1 FROM bot_group_messages m JOIN bot_groups g USING(group_id)
                     WHERE m.group_id=? AND message_id=? AND origin_node_id=? AND m.hold_id=? AND
-                    g.hold_id=m.hold_id
+                    (m.root_id IS NULL OR m.root_id=m.message_id) AND g.hold_id=m.hold_id
                     AND g.paused=0 AND g.deleted=0 AND held=0 AND message_kind<>'status' AND
                     sender_kind<>'system'")?.exists(params![
                     g.group_id.0,
@@ -190,61 +297,67 @@ impl GatewayState {
                     root.node.0,
                     root.hold_id
                 ])? {
-                    return Ok((false, false));
+                    return Ok((false, None));
                 }
                 let args = params![g.group_id.0, key, trigger.0, bot.0, host.0];
                 tx.execute("INSERT OR IGNORE INTO bot_group_root_turns(group_id, root_id) VALUES(?,?)", params![g.group_id.0, key])?;
                 if tx.prepare("SELECT 1 FROM bot_group_reservations WHERE group_id=? AND root_id=? AND trigger_id=? AND
                     bot_id=? AND host_node_id=?")?.exists(args)? {
-                    return Ok((true, false));
+                    return Ok((true, None));
                 }
                 if tx.execute("UPDATE bot_group_root_turns SET turns=turns+1 WHERE group_id=? AND root_id=? AND exhausted=0
                     AND turns<?", params![g.group_id.0, key, g.max_root_turns])? == 1 {
-                    tx.execute("INSERT INTO bot_group_reservations VALUES(?,?,?,?,?)", args)?;
-                    Ok((true, false))
+                    tx.execute("INSERT INTO bot_group_reservations(group_id,root_id,trigger_id,bot_id,host_node_id,via)
+                        VALUES(?,?,?,?,?,?)", params![g.group_id.0, key, trigger.0, bot.0, host.0, serde_json::to_string(&root.via)?])?;
+                    Ok((true, None))
                 } else {
-                    Ok((
-                        false,
-                        tx.execute("UPDATE bot_group_root_turns SET exhausted=1 WHERE group_id=? AND root_id=? AND exhausted=0", params![g.group_id.0, key])? == 1,
-                    ))
+                    let claimed = tx.execute("UPDATE bot_group_root_turns SET exhausted=1 WHERE group_id=? AND root_id=? AND exhausted=0",
+                        params![g.group_id.0, key])?;
+                    if claimed == 0 {
+                        return Ok((false, None));
+                    }
+                    let mut hint = limit_notice(&g, root);
+                    if !self.insert_delivery(tx, &mut hint, false, None)? {
+                        return Err(StorageError::InvalidGroupMessageId);
+                    }
+                    Ok((false, Some(hint)))
                 }
-            })
-            .map_err(internal)?;
-        if notify {
-            let message = BotGroupMessage {
-                group_id: g.group_id.clone(),
-                message_id: GroupMessageId(Uuid::now_v7().to_string()),
-                sender_kind: GroupSenderKind::System,
-                sender_id: "system".into(),
-                sender_name: "Hitch".into(),
-                body_md: format!(
-                    "Room turn limit reached ({}). Start a new message to continue.",
-                    g.max_root_turns
-                ),
-                mentions: vec![],
-                reply_to_id: Some(root.root_id.clone()),
-                chain_depth: 0,
-                origin_node_id: root.node.clone(),
-                created_at_ms: now_ms(),
-            };
-            self.commit_group_message(
-                &g,
-                Delivery {
-                    room: RoomMessage {
-                        message,
-                        message_kind: GroupMessageKind::Status,
-                        root_id: Some(root.root_id.clone()),
-                        root_node_id: Some(root.node.clone()),
-                        seq: 0,
-                    },
-                    delegation_chain: vec![],
-                    hold_id: g.hold_id.clone(),
-                    held: false,
-                },
-                false,
-                None,
-            )?;
+            }).map_err(internal)?;
+        if let Some(hint) = notify {
+            self.publish_delivery(&g, &hint)?;
         }
         Ok(allowed)
+    }
+}
+
+fn limit_notice(g: &RoomRecord, root: &Root) -> Delivery {
+    let message = BotGroupMessage {
+        group_id: g.group_id.clone(),
+        message_id: GroupMessageId(Uuid::now_v7().to_string()),
+        sender_kind: GroupSenderKind::System,
+        sender_id: "system".into(),
+        sender_name: "Hitch".into(),
+        body_md: format!(
+            "Room turn limit reached ({}). Start a new message to continue.",
+            g.max_root_turns
+        ),
+        mentions: vec![],
+        reply_to_id: Some(root.root_id.clone()),
+        chain_depth: 0,
+        origin_node_id: root.node.clone(),
+        created_at_ms: now_ms(),
+    };
+    Delivery {
+        forwarded: None,
+        room: RoomMessage {
+            message,
+            message_kind: GroupMessageKind::Status,
+            root_id: Some(root.root_id.clone()),
+            root_node_id: Some(root.node.clone()),
+            seq: 0,
+        },
+        delegation_chain: vec![],
+        hold_id: g.hold_id.clone(),
+        held: false,
     }
 }

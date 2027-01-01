@@ -819,7 +819,9 @@ async fn rooms_cli_and_group_alias() {
         let rows = cli(&a, &[cmd, "messages", id, "--since", "0", "--limit", "1"]).await;
         assert_eq!(rows[0]["message_kind"], "status");
         assert_eq!(rows[0]["message_id"], m["message_id"]);
-        assert_eq!(cli(&a, &[cmd, "delete", id]).await["deleted"], true);
+        for _ in 0..2 {
+            assert_eq!(cli(&a, &[cmd, "delete", id]).await["deleted"], true);
+        }
     }
     let skills = cli(&a, &["skills", "get", "rooms"]).await;
     let ctx = cli(&a, &["agent-context"]).await;
@@ -927,10 +929,11 @@ async fn rooms_watch_replays_then_streams_until_timeout() {
     let mut ws = host.connect().await;
     let g = rpc(&mut ws, "group.create", json!({"name":"Updates"})).await;
     let id = g["group_id"].as_str().unwrap();
+    let dir = host.dir.clone();
     let command = || {
         ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
-            .env("HITCH_HOME", host.dir.path())
-            .cwd(host.dir.path())
+            .env("HITCH_HOME", dir.path())
+            .cwd(dir.path())
             .arg("--json")
     };
     let mut write = ManagedChild::spawn(
@@ -949,6 +952,28 @@ async fn rooms_watch_replays_then_streams_until_timeout() {
         .unwrap();
     assert!(out.status.success());
     let first: Value = serde_json::from_slice(&out.stdout).unwrap();
+    drop(ws);
+    host.shutdown().await;
+    // Aborting the in-process listener leaves upgraded sockets alive.
+    let mut daemon = ManagedChild::spawn(
+        ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+            .cwd(dir.path())
+            .env("HITCH_HOME", dir.path())
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env("HITCH_DISABLE_PATH_HYDRATION", "1")
+            .args(["daemon", "--listen", "127.0.0.1:0"]),
+    )
+    .unwrap();
+    let mut startup = tokio::io::BufReader::new(daemon.take_stdout().unwrap()).lines();
+    assert!(
+        timeout(Duration::from_secs(5), startup.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .starts_with("hitchd listening on ")
+    );
     let mut watch = ManagedChild::spawn(command().args([
         "group",
         "messages",
@@ -957,7 +982,7 @@ async fn rooms_watch_replays_then_streams_until_timeout() {
         "--limit",
         "1",
         "--timeout",
-        "2s",
+        "4s",
     ]))
     .unwrap();
     let mut lines = tokio::io::BufReader::new(watch.take_stdout().unwrap()).lines();
@@ -965,6 +990,12 @@ async fn rooms_watch_replays_then_streams_until_timeout() {
     let row = read(lines.next_line().await.unwrap().unwrap());
     assert_eq!(row["body_md"], "first");
     assert_eq!(row["message_id"], first["message_id"]);
+    daemon.terminate().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    let state = GatewayState::open(HitchHomePaths::new(dir.path()))
+        .unwrap()
+        .with_bots_enabled_for_test();
+    let host = Server::bind(dir, state).await;
     let second = cli_workspace::cli(
         &host,
         &[
@@ -980,7 +1011,7 @@ async fn rooms_watch_replays_then_streams_until_timeout() {
     )
     .await;
     let row = read(lines.next_line().await.unwrap().unwrap());
-    assert_eq!(row["message_id"], second["message_id"]);
+    assert_eq!(row["message_id"], second["message_id"], "{row}");
     assert_eq!(row["reply_to_id"], first["message_id"]);
     assert_eq!(row["seq"], 2);
     let end = read(lines.next_line().await.unwrap().unwrap());

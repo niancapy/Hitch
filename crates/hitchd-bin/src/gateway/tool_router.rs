@@ -384,15 +384,17 @@ impl BotToolRouter {
                         state.require_bots().map_err(|_| DENIED)?;
                         let mut p: GroupListMessagesParams =
                             serde_json::from_value(payload).map_err(|_| INVALID)?;
-                        let g = state.group(&p.group_id).map_err(|_| DENIED)?;
-                        if !super::groups::member_host(&g, &id.0, &bot.host_node_id) {
-                            return Err(DENIED);
-                        }
                         if action == "group_members" {
+                            let g = state.group(&p.group_id).map_err(|_| DENIED)?;
+                            if !super::groups::member_host(&g, &id.0, &bot.host_node_id) {
+                                return Err(DENIED);
+                            }
                             return Ok(json!({"members":g.members}));
                         }
                         p.limit = Some(p.limit.unwrap_or(20).clamp(1, 50));
-                        let messages = state.room_messages(p).map_err(|_| INVALID)?;
+                        let messages = state
+                            .room_messages(p, Some(id))
+                            .map_err(|e| if e.code == 403 { DENIED } else { INVALID })?;
                         Ok(json!({"messages":messages}))
                     }
                     _ => Err(INVALID),

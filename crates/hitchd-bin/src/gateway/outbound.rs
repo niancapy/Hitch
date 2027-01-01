@@ -289,7 +289,13 @@ impl GatewayState {
         }
         let turn = dm.root.as_ref().map_or_else(
             || TurnId(Uuid::new_v4().to_string()),
-            |root| super::groups::room_turn(&root.group_id),
+            |root| {
+                TurnId(format!(
+                    "room_dm-{}_{}",
+                    hex::encode(&root.group_id.0),
+                    Uuid::new_v4()
+                ))
+            },
         );
         let event = self.hub.append(&thread_id,&turn,ThreadEventKind::UserMessage,
             &json!({"channel":"bot_dm","message_kind":dm.message_kind,"sender_id":sender,"chain_depth":dm.chain_depth,"delegation_chain":dm.delegation_chain,"text":self.redactor.redact_str(&dm.text)}))

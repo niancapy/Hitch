@@ -705,6 +705,7 @@ async fn mixed_group_dm_preserves_ancestry_and_three_hop_limit() {
     c.turns = turns;
     c.server = Server::bind(dir, state).await;
     let t = c.turn("ask gamma").await;
+    assert!(!t.prompt.contains("private question"));
     let (_proxy, mut tools) = t.tools();
     let report = tools
         .tool(
@@ -834,4 +835,50 @@ async fn rooms_hold_cancels_remote_turn_and_status_never_wakes() {
             .iter()
             .all(|t| t.thread_kind == ThreadKind::BotHome)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rooms_cross_room_handoff_preserves_source_budget_and_hold() {
+    let ([mut a, mut b, _c], room) = team("source", [("a", "A"), ("b", "B"), ("c", "C")]).await;
+    let mut ws = a.server.connect().await;
+    let other = rpc(
+        &mut ws,
+        "group.create",
+        json!({"name":"target","members":["a","b"]}),
+    )
+    .await["group_id"]
+        .clone();
+    let msg = rpc(
+        &mut ws,
+        "group.post_message",
+        json!({"group_id":room,"body_md":"start","mentions":["a"]}),
+    )
+    .await;
+    let t = a.turn("start").await;
+    let (_proxy, mut tools) = t.tools();
+    post(&mut tools, &other, "forward", &["b"]).await;
+    t.finish.send(()).unwrap();
+    let forwarded = b.turn("forward").await;
+    let db = rusqlite::Connection::open(a.server.dir.path().join("state.sqlite")).unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT turns FROM bot_group_root_turns WHERE root_id=?",
+            [msg["message_id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 2);
+    rpc(
+        &mut ws,
+        "group.remove_member",
+        json!({"group_id":room,"bot_id":"b"}),
+    )
+    .await;
+    rpc(
+        &mut ws,
+        "group.update",
+        json!({"group_id":room,"paused":true}),
+    )
+    .await;
+    assert!(forwarded.finish.is_closed());
 }

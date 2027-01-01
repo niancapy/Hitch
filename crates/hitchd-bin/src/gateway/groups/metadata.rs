@@ -188,9 +188,23 @@ impl GatewayState {
         Ok(group)
     }
 
-    async fn candidates(&self, id: &GroupId) -> RpcResult<Vec<RoomMember>> {
+    async fn candidates(&self, id: &GroupId, keys: &[String]) -> RpcResult<Vec<RoomMember>> {
         let mut known = self.hub.storage.bot_details(None).map_err(internal)?;
-        for current in self.bot_catalog(false, false).await? {
+        let handles = keys
+            .iter()
+            .any(|k| k.starts_with('@') || !known.iter().any(|b| b.record.bot_id.0 == *k));
+        for mut current in self.bot_catalog(false, handles).await? {
+            // Only a confirmed legacy Bot without a handle can use its old @name.
+            let name = &current.record.name;
+            if current.slug.is_none()
+                && (1..=64).contains(&name.len())
+                && name.as_bytes()[0].is_ascii_alphanumeric()
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+            {
+                current.slug = Some(name.to_ascii_lowercase());
+            }
             if let Some(b) = known.iter_mut().find(|b| {
                 b.record.bot_id == current.record.bot_id
                     && b.record.host_node_id == current.record.host_node_id
@@ -203,7 +217,7 @@ impl GatewayState {
         Ok(known
             .into_iter()
             .map(|b| RoomMember {
-                slug: b.slug.or_else(|| Some(b.record.name.to_ascii_lowercase())),
+                slug: b.slug,
                 member: BotGroupMember {
                     group_id: id.clone(),
                     member_kind: GroupMemberKind::Bot,
@@ -231,7 +245,7 @@ impl GatewayState {
             RpcCall::GroupGet(p) => return encode(self.group(&p.group_id)?),
             RpcCall::GroupList(_) => return encode(self.rooms(None)?),
             RpcCall::GroupPostMessage(p) => return encode(self.post_group_message(p, None)?),
-            RpcCall::GroupListMessages(p) => return encode(self.room_messages(p)?),
+            RpcCall::GroupListMessages(p) => return encode(self.room_messages(p, None)?),
             RpcCall::GroupSyncSince(p) => return encode(self.group_page(p, None)?.public()),
             RpcCall::GroupCreate(p) => {
                 let id = GroupId(Uuid::now_v7().to_string());
@@ -241,7 +255,7 @@ impl GatewayState {
                 }
                 let mut members = vec![];
                 if !keys.is_empty() {
-                    let candidates = self.candidates(&id).await?;
+                    let candidates = self.candidates(&id, &keys).await?;
                     for key in keys {
                         let m = resolve(&candidates, &key)?;
                         if !members.contains(m) {
@@ -340,7 +354,13 @@ impl GatewayState {
                         return Err(invalid());
                     }
                     let key = selector(p.bot_id.or(p.member_id), p.slug)?;
-                    let m = resolve(&self.candidates(&g.group_id).await?, &key)?.clone();
+                    let m = resolve(
+                        &self
+                            .candidates(&g.group_id, std::slice::from_ref(&key))
+                            .await?,
+                        &key,
+                    )?
+                    .clone();
                     if p.bot_host_node_id.is_some()
                         && p.bot_host_node_id != m.member.bot_host_node_id
                     {
@@ -383,7 +403,15 @@ impl GatewayState {
                 let g = self.group(&p.group_id)?;
                 let mut m = resolve(&g.members, &selector(p.bot_id, p.slug)?)?.clone();
                 m.member.muted = p.muted;
-                ops.push(member_op(&m, false)?);
+                let r = &m.member;
+                let key = serde_json::to_string(&(
+                    &r.group_id,
+                    r.member_kind,
+                    &r.member_id,
+                    &r.last_hlc_key,
+                ))
+                .map_err(internal)?;
+                ops.push(("bot_group_mute", key, "upsert", encode(m)?));
                 g
             }
             _ => return Err(invalid()),
@@ -429,6 +457,14 @@ impl GatewayState {
                         .exists(params![room.group_id.0, room.last_hlc_key])?
                 {
                     return Ok(None);
+                }
+                for (kind, _, action, payload) in &ops {
+                    if (*kind == "bot_group_mute" || (*kind == "bot_group_member" && *action == "delete"))
+                        && !tx.prepare("SELECT 1 FROM bot_group_members WHERE group_id=? AND member_kind=?
+                            AND member_id=? AND last_hlc_key=? AND deleted=0")?
+                            .exists(params![room.group_id.0,payload["member_kind"].as_str(),payload["member_id"].as_str(),payload["last_hlc_key"].as_str()])? {
+                        return Ok(None);
+                    }
                 }
                 let mut changes = vec![];
                 for (kind, key, action, payload) in ops {
