@@ -92,3 +92,42 @@ fn m4_requests_and_notifications_round_trip() {
         wire
     );
 }
+
+#[test]
+fn workspace_handoff_and_manual_excerpt_wire_contract() {
+    for (method, params) in [
+        ("pty.export_excerpt", json!({"pty_id":"p"})),
+        (
+            "pty.export_excerpt",
+            json!({"target_node_id":"a","pty_id":"p","max_chars":42}),
+        ),
+        (
+            "workspace.handoff",
+            json!({"source":{"kind":"chat","thread_id":"t"},"target_kind":"tui","target_profile_id":"profile"}),
+        ),
+        (
+            "workspace.handoff",
+            json!({"source":{"kind":"terminal","origin_node_id":"a","pty_id":"p","label":"Shell"},"confirmed_brief":"ok","extra_instruction":"review","target_kind":"chat","target_node_id":"b","target_mount_id":"m","target_adapter":{"slot":"codex"},"model":"model","effort":"high"}),
+        ),
+    ] {
+        let wire = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        assert_eq!(
+            to_value(from_value::<JsonRpcRequest>(wire.clone()).unwrap()).unwrap(),
+            wire
+        );
+        assert_eq!(
+            to_value(from_value::<RpcMethod>(json!(method)).unwrap()).unwrap(),
+            method
+        );
+    }
+    let excerpt = json!({"origin_node_id":"a","pty_id":"p","excerpt":"你好","truncated":true,"touched_files":[]});
+    assert_eq!(
+        to_value(from_value::<PtyExportExcerptResult>(excerpt.clone()).unwrap()).unwrap(),
+        excerpt
+    );
+    let result = json!({"source":{"kind":"chat","thread_id":"t"},"from_node_id":"a","to_node_id":"b","to_adapter":{"slot":"codex"},"target_kind":"tui","to_pty_id":"p","brief_path":"handoff-briefs/b.md","handoff_context":{"goal_summary":"go","completed_steps":[],"touched_files":["a"],"source_label":"Chat","git_status_summary":"M a","next_instruction":"review"}});
+    assert_eq!(
+        to_value(from_value::<WorkspaceHandoffResult>(result.clone()).unwrap()).unwrap(),
+        result
+    );
+}

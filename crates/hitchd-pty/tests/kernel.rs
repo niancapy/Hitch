@@ -924,3 +924,161 @@ async fn omp_native_tui_uses_thinking_and_round_trips_the_stored_slot() {
     );
     f.manager.kill(&id).await.unwrap();
 }
+
+#[tokio::test]
+async fn remove_requires_force_and_reaps_before_forgetting() {
+    let f = Fixture::new(|_, _| {});
+    let req = f.request("console.log('pid='+process.pid+'!'); setTimeout(()=>{},60000)");
+    let id = f.manager.spawn(req, "A").await.unwrap().pty_id;
+    let text = f.until(&id, "!").await;
+    let pid = text
+        .split_once("pid=")
+        .unwrap()
+        .1
+        .split_once('!')
+        .unwrap()
+        .0
+        .parse()
+        .unwrap();
+    assert!(matches!(
+        f.manager.remove(&id, false).await,
+        Err(PtyError::Running)
+    ));
+    assert!(alive(pid));
+    assert!(f.manager.remove(&id, true).await.unwrap().removed);
+    assert!(!alive(pid));
+    assert_eq!(f.registry.active_session_count(), 0);
+    assert!(f.storage.get_pty_session(&id).unwrap().is_none());
+    assert!(!f.manager.remove(&id, true).await.unwrap().removed);
+}
+
+#[tokio::test]
+async fn remove_exited_is_idempotent_even_with_immediate_retention_cleanup() {
+    for retention in [3600, 0] {
+        let f = Fixture::new(|cfg, _| cfg.terminal_and_surface.exited_retention_secs = retention);
+        let mut exits = f.manager.subscribe_exits();
+        let id = f
+            .manager
+            .spawn(f.request("process.exit(3)"), "A")
+            .await
+            .unwrap()
+            .pty_id;
+        assert_eq!(
+            timeout(Duration::from_secs(5), exits.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .exit_code,
+            Some(3)
+        );
+        let (a, b) = tokio::join!(f.manager.remove(&id, false), f.manager.remove(&id, false));
+        let removed = [a.unwrap().removed, b.unwrap().removed];
+        assert!(!removed[0] || !removed[1]);
+        if retention > 0 {
+            assert!(removed.contains(&true));
+        }
+        assert!(
+            f.manager
+                .list(PtyListParams {
+                    target_node_id: NodeId("local".into()),
+                    project_id: None,
+                    running_only: None
+                })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(f.storage.get_pty_session(&id).unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn handoff_private_brief_lives_only_with_the_tui() {
+    let f = Fixture::new(|c, _| {
+        c.agents.codex.tui_extra_args = vec![
+            "-e".into(),
+            "console.log(process.argv.slice(1)); setInterval(()=>{},1000)".into(),
+        ];
+    });
+    let repo = f.dir.path().join("project");
+    git2::Repository::init(&repo).unwrap();
+    let mut request = f.request("");
+    request.cwd = Some(repo.to_string_lossy().into());
+    let PtySessionKind::AgentTuiWorker { extra_args, .. } = &mut request.session_kind else {
+        unreachable!()
+    };
+    extra_args.clear();
+    let (session, relative) = f
+        .manager
+        .spawn_handoff(request.clone(), "approved brief".into())
+        .await
+        .unwrap();
+    let path = f.dir.path().join(&relative);
+    assert_eq!(path.parent().unwrap(), f.dir.path().join("handoff-briefs"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "approved brief");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let out = f.until(&session.pty_id, ".md").await;
+    assert!(!out.contains("approved brief"));
+    assert_eq!(session.session_kind, request.session_kind);
+    assert_eq!(
+        f.storage
+            .get_pty_session(&session.pty_id)
+            .unwrap()
+            .unwrap()
+            .command_line,
+        "node"
+    );
+    f.manager.kill(&session.pty_id).await.unwrap();
+    assert!(!path.exists());
+    request.cwd = Some(f.dir.path().to_string_lossy().into());
+    assert!(
+        f.manager
+            .spawn_handoff(request, "private".into())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn handoff_refuses_custom_acp_without_tui() {
+    let f = Fixture::new(|c, _| {
+        c.agents
+            .custom_acp
+            .push(hitchd_acp::config::CustomAcpSlotConfig {
+                slot_id: "test".into(),
+                label: "Test".into(),
+                enabled: true,
+                command: "node".into(),
+                args: vec![],
+                extra_env: Default::default(),
+                opens_as: Default::default(),
+                default_provider: None,
+                default_model: None,
+                default_effort: None,
+                tui_command: None,
+                tui_extra_args: vec![],
+            })
+    });
+    let mut req = f.request("");
+    let root = tempfile::tempdir().unwrap();
+    req.cwd = Some(root.path().to_string_lossy().into());
+    req.session_kind = PtySessionKind::AgentTuiWorker {
+        adapter: AdapterKind::CustomAcp {
+            slot_id: "test".into(),
+        },
+        model: None,
+        effort: None,
+        extra_args: vec![],
+    };
+    assert!(
+        matches!(f.manager.spawn_handoff(req, "private".into()).await,
+        Err(PtyError::Invalid(message)) if message.contains("TUI"))
+    );
+}

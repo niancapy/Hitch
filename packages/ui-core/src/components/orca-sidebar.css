@@ -323,6 +323,14 @@ button.orca-search-clear {
 }
 .orca-sessions small { padding: 4px; }
 .orca-available { margin-top: 4px; }
+.orca-session[data-exited="true"] .orca-session-link:not([aria-pressed="true"]) { color: var(--text-muted); }
+.orca-session-link small {
+  flex: none;
+  margin-left: auto;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.orca-session[data-exited="true"] .orca-reveal:hover { color: var(--status-danger); }
 .orca-side-foot {
   display: flex;
   align-items: center;

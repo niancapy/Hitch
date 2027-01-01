@@ -46,6 +46,10 @@ pub enum StorageError {
     WalUnavailable,
     #[error("thread does not exist")]
     ThreadNotFound,
+    #[error("system or referenced thread cannot be deleted")]
+    ProtectedThread,
+    #[error("pending approval requires confirmation")]
+    PendingApproval,
     #[error("queued message does not exist or is no longer queued")]
     QueuedMessageNotFound,
     #[error("invalid queued message identifier")]

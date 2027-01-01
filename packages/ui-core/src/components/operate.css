@@ -99,3 +99,65 @@
 @media (max-width: 650px), (min-width: 1001px) and (max-width: 1160px) {
   .topbar .btn > span { display: none; }
 }
+
+.modal:has(.handoff-form) {
+  width: min(92vw, 500px);
+  box-shadow: none;
+}
+
+.handoff-form, .handoff-form fieldset {
+  gap: 12px;
+  font-size: 13px;
+}
+
+.handoff-form .fields {
+  margin: 0;
+  gap: 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.handoff-form :is(label, select, input, .grow) { min-width: 0; }
+.handoff-form :is(select, input, textarea) { width: 100%; }
+.handoff-form :is(label, [role="alert"]), .handoff-form textarea::placeholder {
+  color: var(--text-secondary);
+}
+.handoff-form :disabled, .handoff-link:disabled {
+  color: var(--text-secondary);
+  opacity: 1;
+}
+.handoff-form .btn.primary:disabled {
+  background: var(--bg-active);
+  color: var(--text-secondary);
+}
+
+.handoff-links { flex: none; max-height: 30%; overflow-y: auto; }
+.handoff-link { width: 100%; }
+.handoff-link, .handoff-brief {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 8px;
+  padding: 6px 12px;
+  font-size: 13px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.handoff-link:hover:enabled { background: var(--bg-hover); }
+.handoff-link > :last-child {
+  color: var(--text-secondary);
+  margin-left: auto;
+  white-space: nowrap;
+}
+.handoff-link > svg { flex: none; }
+.handoff-brief { flex-wrap: wrap; overflow-wrap: anywhere; }
+.handoff-brief .btn { min-height: 26px; padding: 0 4px; }
+
+@media (max-width: 480px) {
+  .modal:has(.handoff-form) { padding: 14px; gap: 10px; }
+  .handoff-form, .handoff-form fieldset { gap: 8px; }
+  .handoff-form .fields { gap: 8px; }
+  .handoff-form .fields .btn { padding-inline: 6px; }
+  .handoff-form :is(select, input) { padding-inline: 6px; }
+  .handoff-form .surface-choice .btn { padding-inline: 4px; }
+}

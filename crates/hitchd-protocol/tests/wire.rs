@@ -64,6 +64,10 @@ fn gateway_extensions_round_trip_with_optional_fields_and_safe_sequences() {
     for wire in [
         json!({"method":"thread.prompt","params":{"thread_id":"t","text":"hi"}}),
         json!({"method":"thread.prompt","params":{"thread_id":"t","text":"hi","permission_mode":"ask"}}),
+        json!({"method":"orchestrator.tasks_list","params":{"parent_thread_id":"t"}}),
+        json!({"method":"orchestrator.tasks_list","params":{"parent_thread_id":"t","target_node_id":"peer"}}),
+        json!({"method":"orchestrator.hold_set","params":{"parent_thread_id":"t","hold":true}}),
+        json!({"method":"orchestrator.hold_set","params":{"parent_thread_id":"t","target_node_id":"peer","hold":false}}),
         json!({"method":"thread.list","params":{}}),
         json!({"method":"thread.list","params":{"project_id":"p"}}),
         json!({"method":"inbox.resolve_permission","params":{
@@ -411,4 +415,87 @@ fn omp_is_a_standard_adapter_slot() {
     assert_eq!(to_value(AdapterKind::Omp).unwrap(), slot);
     assert_eq!(from_value::<AdapterKind>(slot).unwrap(), AdapterKind::Omp);
     assert_eq!(AdapterKind::Omp.to_string(), "OMP");
+}
+
+#[test]
+fn session_lifecycle_wire() {
+    assert_eq!(to_value(RpcMethod::PtyRemove).unwrap(), "pty.remove");
+    assert_eq!(to_value(RpcMethod::ThreadDelete).unwrap(), "thread.delete");
+    let removed = json!({"pty_id":"p","removed":false});
+    let deleted = json!({"thread_id":"t","deleted":true});
+    assert_eq!(
+        to_value(from_value::<PtyRemoveResult>(removed.clone()).unwrap()).unwrap(),
+        removed
+    );
+    assert_eq!(
+        to_value(from_value::<ThreadDeleteResult>(deleted.clone()).unwrap()).unwrap(),
+        deleted
+    );
+    for wire in [
+        json!({"method":"pty.remove","params":{"pty_id":"p"}}),
+        json!({"method":"pty.remove","params":{"target_node_id":"n","pty_id":"p","force":true}}),
+        json!({"method":"thread.delete","params":{"thread_id":"t"}}),
+        json!({"method":"thread.delete","params":{"target_node_id":"n","thread_id":"t","force":false}}),
+    ] {
+        assert_eq!(
+            to_value(from_value::<RpcCall>(wire.clone()).unwrap()).unwrap(),
+            wire
+        );
+    }
+    for wire in [
+        json!({"jsonrpc":"2.0","method":"event.pty_removed","params":{"origin_node_id":"n","pty_id":"p"}}),
+        json!({"jsonrpc":"2.0","method":"event.thread_deleted","params":{"origin_node_id":"n","thread_id":"t"}}),
+        json!({"jsonrpc":"2.0","method":"event.pty_exited","params":{"origin_node_id":"n","pty_id":"p","exit_code":null,"reason":"disconnected"}}),
+        json!({"jsonrpc":"2.0","method":"event.pty_exited","params":{"origin_node_id":"n","pty_id":"p","exit_code":1,"reason":"exited"}}),
+    ] {
+        assert_eq!(
+            to_value(from_value::<JsonRpcNotification>(wire.clone()).unwrap()).unwrap(),
+            wire
+        );
+    }
+}
+
+#[test]
+fn worker_panel_wire_keeps_gate_identity_and_feedback() {
+    let mut params =
+        json!({"parent_thread_id":"p","target_node_id":"host","dispatch_id":"d","run_id":"r"});
+    for method in ["orchestrator.task_cancel", "orchestrator.gate_resolve"] {
+        if method.ends_with("resolve") {
+            params["request_id"] = json!("q");
+            params["content_id"] = json!("c");
+            params["decision"] = json!("reject_once");
+        }
+        let raw = json!({"method":method,"params":params});
+        assert_eq!(
+            to_value(from_value::<RpcCall>(raw.clone()).unwrap()).unwrap(),
+            raw
+        );
+    }
+    let started =
+        json!({"source":"worker_feedback","batch_id":"b","watermarks":{"d":42},"text":"untrusted"});
+    assert_eq!(
+        to_value(from_value::<TurnStartedPayload>(started.clone()).unwrap()).unwrap(),
+        started
+    );
+    let update = json!({"method":"event.orchestrator_updated","params":{"parent_thread_id":"p","origin_node_id":"host"}});
+    assert_eq!(
+        to_value(from_value::<RpcEvent>(update.clone()).unwrap()).unwrap(),
+        update
+    );
+}
+
+#[test]
+fn worker_gate_expiry_is_a_safe_integer_in_both_directions() {
+    let mut wire = json!({"request_version":1,"dispatch_id":"d","run_id":"r","request_id":"q","content_id":"v",
+        "kind":"permission","requires_human":true,"node_id":"n","adapter":{"slot":"codex"},"action":"write",
+        "impact":"file","summary":"write","options":["allow_once","reject_once"],"expires_at_ms":0});
+    for sign in [-1_i64, 1] {
+        wire["expires_at_ms"] = json!(sign * 9_007_199_254_740_991);
+        let mut gate = from_value::<WorkerGate>(wire.clone()).unwrap();
+        assert_eq!(to_value(&gate).unwrap(), wire);
+        gate.expires_at_ms += sign;
+        wire["expires_at_ms"] = json!(gate.expires_at_ms);
+        assert!(from_value::<WorkerGate>(wire.clone()).is_err());
+        assert!(to_value(gate).is_err());
+    }
 }

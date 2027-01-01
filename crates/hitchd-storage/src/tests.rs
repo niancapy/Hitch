@@ -85,7 +85,7 @@ fn migration_and_thread_roundtrip() {
     assert_eq!(reopened.list_threads().unwrap(), [first, other]);
     let conn = reopened.connection.lock().unwrap();
     for (pragma, expected) in [
-        ("user_version", 13),
+        ("user_version", 15),
         ("synchronous", 1),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
@@ -108,13 +108,88 @@ fn migration_and_thread_roundtrip() {
             |row| row.get::<_, i64>(0)
         )
         .unwrap(),
-        28
+        36
     );
     assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_oplog_hlc', 'idx_ssh_canonical_dedup')", [], |row| row.get::<_,i64>(0)).unwrap(), 2);
-    conn.execute_batch("PRAGMA user_version=14").unwrap();
+    conn.execute_batch("PRAGMA user_version=16").unwrap();
     drop(conn);
     drop(reopened);
-    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(14))));
+    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(16))));
+}
+
+#[test]
+fn v14_orchestration_migration_is_atomic_and_reopens_without_gateway() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("state.sqlite");
+    let db = Connection::open(&file).unwrap();
+    for sql in &migrations::MIGRATIONS[..13] {
+        db.execute_batch(sql).unwrap();
+    }
+    db.execute_batch("PRAGMA user_version=13; CREATE TABLE worker_feedback_inbox(bad INTEGER);")
+        .unwrap();
+    drop(db);
+    let open = || Storage::open(dir.path(), SecretRedactor::default());
+    assert!(matches!(open(), Err(StorageError::Sql(_))));
+    let db = Connection::open(&file).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        13
+    );
+    assert!(
+        !db.prepare("SELECT 1 FROM sqlite_master WHERE name='orchestration_tasks'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    db.execute_batch("DROP TABLE worker_feedback_inbox")
+        .unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let storage = open().unwrap();
+        let db = storage.db().unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            15
+        );
+        for (kind, names) in [
+            (
+                "table",
+                &[
+                    "orchestration_tasks",
+                    "worker_dispatches",
+                    "worker_feedback_inbox",
+                    "worker_feedback_outbox",
+                    "parent_wakeup_batches",
+                    "worker_gates",
+                    "worker_deliveries",
+                    "worker_scopes",
+                ][..],
+            ),
+            (
+                "trigger",
+                &[
+                    "accept_worker_feedback",
+                    "protect_worker_fence",
+                    "revoke_worker_pair",
+                    "revoke_worker_mount",
+                    "report_unverified_exit",
+                ],
+            ),
+            ("view", &["idle_worker_parents"]),
+        ] {
+            for name in names {
+                assert!(
+                    db.prepare("SELECT 1 FROM sqlite_master WHERE type=?1 AND name=?2")
+                        .unwrap()
+                        .exists([kind, *name])
+                        .unwrap(),
+                    "missing {kind} {name}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -176,7 +251,7 @@ fn v12_workspace_upgrade_preserves_legacy_rows_and_mount_filter_across_reopen() 
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        13
+        15
     );
     assert!(
         db.prepare("SELECT 1 FROM pragma_index_list('threads') WHERE name='idx_threads_mount_id'")
@@ -216,7 +291,7 @@ fn v1_migration_preserves_tables_and_data_across_reopen() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            13
+            15
         );
         let mode: String = db
             .query_row(
@@ -441,6 +516,15 @@ fn pty_metadata_round_trips_filters_exits_and_deletes() {
                 .get::<_, i64>(0))
             .unwrap(),
         0
+    );
+}
+
+#[test]
+fn handoff_masks_absolute_paths_inside_markdown() {
+    let input = r"`/outside/private` [C:\outside\private] [/other/[id]/file] `src/lib.rs`";
+    assert_eq!(
+        SecretRedactor::default().redact_handoff(input),
+        "`[PATH]` [[PATH]] [[PATH]] `src/lib.rs`"
     );
 }
 
@@ -1102,4 +1186,81 @@ fn inherited_descriptor_does_not_delay_restart() {
         Err(StorageError::InstanceAlreadyLocked { .. })
     ));
     drop(restarted);
+}
+
+#[test]
+fn handoff_first_event_failure_rolls_back_the_thread() {
+    let dir = tempdir().unwrap();
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let t = thread("handoff");
+    let bad = TurnId("sk-123456789".into());
+    let message = json!({"text":"Bearer abcdefghijkl"});
+    assert!(matches!(
+        storage.create_thread_with_message(&t, &bad, &message),
+        Err(StorageError::SensitiveIdentifier)
+    ));
+    assert!(storage.get_thread(&t.thread_id).unwrap().is_none());
+    let e = storage
+        .create_thread_with_message(&t, &TurnId("first".into()), &message)
+        .unwrap();
+    assert_eq!(e.seq, 1);
+    assert_eq!(e.payload["text"], "[REDACTED]");
+    assert_eq!(
+        storage.get_thread(&t.thread_id).unwrap().unwrap().last_seq,
+        1
+    );
+}
+
+#[test]
+fn worker_scope_backfill_binds_v14_controller_and_revokes_on_unpair() {
+    let dir = tempdir().unwrap();
+    let db = Connection::open(dir.path().join("state.sqlite")).unwrap();
+    for sql in &migrations::MIGRATIONS[..14] {
+        db.execute_batch(sql).unwrap();
+    }
+    db.execute_batch("PRAGMA user_version=14;
+      INSERT INTO mesh_peers(peer_node_id,alias,peer_source,public_key_hex,endpoints_json,updated_at_ms)
+      VALUES('ctrl-1','fixture','access_link','00','[]',1);").unwrap();
+    for (run, parent) in [
+        ("r1", "chat_ctrl-1_host_uuid"),
+        ("r2", "chat_~435f32_host_uuid"),
+        ("r3", "private"),
+    ] {
+        db.execute("INSERT INTO threads(thread_id,origin_node_id,trace_id,thread_kind,adapter_slot,last_seq,status,created_at_ms,updated_at_ms)
+            VALUES(?1,'host','t','direct','codex',0,'idle',1,1)",[parent]).unwrap();
+        db.execute("INSERT INTO worker_runs(run_id,parent_thread_id,thread_id,node_id,adapter_json,depth,status,created_at_ms,updated_at_ms)
+            VALUES(?1,?2,?1,'exec','{}',1,'waiting_reply',1,1)",[run,parent]).unwrap();
+        db.execute("INSERT INTO orchestration_tasks(parent_thread_id,task_id,deps_json,spec,node_id,dispatch_id,run_id,status)
+            VALUES(?1,?2,'[]','{}','exec',?2,?2,'dispatched')",[parent,run]).unwrap();
+    }
+    db.execute_batch("INSERT INTO worker_runs(run_id,thread_id,node_id,adapter_json,depth,status,created_at_ms,updated_at_ms)
+        VALUES('r4','remote','exec','{}',1,'waiting_reply',1,1);
+        INSERT INTO worker_dispatches(controller_node_id,dispatch_id,run_id,digest,order_json,state)
+        VALUES('host','remote','r4','digest',json_object('spec',json_object('parent','chat_ctrl-1_host_other')),'waiting_reply');").unwrap();
+    drop(db);
+    let s = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let db = s.db().unwrap();
+    let controller = |id: &str| {
+        db.query_row(
+            "SELECT controller FROM worker_scopes WHERE run_id=?1",
+            [id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(controller("r1").as_deref(), Some("ctrl-1"));
+    assert_eq!(controller("r2").as_deref(), Some("C_2"));
+    assert_eq!(controller("r3"), None);
+    assert_eq!(controller("r4").as_deref(), Some("ctrl-1"));
+    db.execute("DELETE FROM mesh_peers WHERE peer_node_id='ctrl-1'", [])
+        .unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM worker_scopes WHERE run_id IN ('r1','r4')",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
 }

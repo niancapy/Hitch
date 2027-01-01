@@ -35,6 +35,7 @@
 pub mod acp_pool;
 mod bot_factory;
 mod groups;
+mod handoff;
 mod outbound;
 mod events;
 mod inbox;
@@ -119,6 +120,7 @@ pub struct GatewayState {
     bots: hitchd_orchestrator::bot_host::BotHostManager,
     tool_mind: Arc<hitchd_orchestrator::bot_mind::BotMindStore>,
     takeovers: hitchd_orchestrator::takeover::ProjectTakeoverManager,
+    removals: tokio::sync::broadcast::Sender<hitchd_protocol::RpcEvent>,
     group_updates: tokio::sync::broadcast::Sender<hitchd_protocol::RpcEvent>,
     group_sync: Mutex<groups::SyncCursors>,
     group_turns: Mutex<HashMap<hitchd_protocol::TurnId, groups::BotChain>>,
@@ -126,6 +128,8 @@ pub struct GatewayState {
     active_version: Mutex<String>,
     upgrade: Arc<tokio::sync::Mutex<m6::UpgradeController>>,
     lody: lody::LodyRuntime,
+    workers: std::sync::OnceLock<Arc<hitchd_orchestrator::WorkerOrchestrator>>,
+    dispatch: orchestration::direct::Scheduler,
 }
 
 impl GatewayState {
@@ -146,6 +150,12 @@ impl GatewayState {
     pub fn open(home: HitchHomePaths) -> Result<Self, Box<dyn std::error::Error>> {
         let redactor = SecretRedactor::default();
         let storage = Storage::open(home.state_sqlite().parent().unwrap(), redactor.clone())?;
+        storage.transaction(|tx| {
+            // A process handle cannot survive the gateway. Never reclaim a possibly live writer.
+            tx.execute("UPDATE worker_dispatches SET state='unverifiable' WHERE state IN ('running','stopping','suspending')", [])?;
+            tx.execute("UPDATE worker_gates SET answer='[closed]' WHERE answer IS NULL AND run_id IN (SELECT run_id FROM worker_dispatches WHERE state='unverifiable')",[])?;
+            Self::reset_worker_links(tx, None)
+        })?;
         let hub = Arc::new(ThreadEventHub::new(storage));
         let registry = Arc::new(NodeAgentRegistry::load(home.clone())?);
         let pty = Arc::new(hitchd_pty::PtySessionManager::new(
@@ -168,6 +178,7 @@ impl GatewayState {
             bots,
             tool_mind,
             takeovers,
+            removals: tokio::sync::broadcast::channel(128).0,
             group_updates: tokio::sync::broadcast::channel(256).0,
             group_turns: Mutex::default(),
             group_sync: Mutex::default(),
@@ -175,6 +186,8 @@ impl GatewayState {
             active_version: Mutex::new(VERSION.to_owned()),
             upgrade,
             lody,
+            workers: Default::default(),
+            dispatch: Default::default(),
             capability_warmup: Default::default(),
             registry,
             hub,
@@ -282,6 +295,7 @@ impl GatewayServer {
         let state = self.state.clone();
         tokio::select! {
             result = self.serve_listeners() => result,
+            () = state.schedule_workers() => unreachable!(),
             () = state.reap_idle_sessions() => unreachable!(),
             () = state.run_capability_warmups() => unreachable!(),
         }

@@ -1,6 +1,7 @@
 use super::{
     GatewayState,
     mesh::ChatChange,
+    orchestration::direct::PanelChange,
     pty,
     rpc::{self, RpcResult},
 };
@@ -9,7 +10,7 @@ use futures::{SinkExt, StreamExt};
 use hitchd_protocol::*;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -127,8 +128,13 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
     };
     let mut updates = state.inbox.updates.subscribe();
     let mut remote_updates = state.mesh.chat_approvals.subscribe();
+    let mut removals = state.removals.subscribe();
     let mut proposals = state.inbox.proposals.subscribe();
     let mut progress = state.mesh.progress.subscribe();
+    let mut panels = state.dispatch.updates.subscribe();
+    let seen_panels = Arc::new(std::sync::Mutex::new(
+        HashMap::<NodeId, HashSet<ThreadId>>::new(),
+    ));
     let mut quotas = state.quota_updates.subscribe();
     let mut group_updates = state.group_updates.subscribe();
     let mut capabilities = state.lody.capability_updates.subscribe();
@@ -199,9 +205,57 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                     Err(e) if e.is_cancelled() => continue,
                     _ => return Err(()),
                 },
+                event = panels.recv() => {
+                    // Reconcile only this socket's snapshots, without flooding the shared queue again.
+                    let peer = match event {
+                        Ok(PanelChange::Updated(event)) => {
+                            let message = notification(RpcEvent::OrchestratorUpdated(event))?;
+                            out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
+                            continue;
+                        }
+                        Ok(PanelChange::Resync(node)) => Some(node),
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            panels = panels.resubscribe();
+                            None
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return Err(()),
+                    };
+                    let seen: Vec<_> = seen_panels.lock().unwrap().iter()
+                        .filter(|(node, _)| peer.as_ref().is_none_or(|p| p == *node))
+                        .map(|(node, parents)| (node.clone(), parents.clone()))
+                        .collect();
+                    for (node, parents) in seen {
+                        if state.remote(&node) && !state.mesh.peers.get_peer(&node).is_ok_and(|p| p.is_some()) {
+                            continue;
+                        }
+                        for parent_thread_id in parents {
+                            let event = OrchestratorUpdatedNotification { parent_thread_id, origin_node_id: node.clone() };
+                            let message = notification(RpcEvent::OrchestratorUpdated(event))?;
+                            out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
+                        }
+                    }
+                    continue;
+                }
                 event = quotas.recv() => {
                     let message = notification(RpcEvent::QuotaUpdated(event.map_err(|_| ())?))?;
                     out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
+                    continue;
+                }
+                event = removals.recv() => {
+                    let event = event.map_err(|_| ())?;
+                    match &event {
+                        RpcEvent::ThreadDeleted(e) => {
+                            if let Some(parents) = seen_panels.lock().unwrap().get_mut(&e.origin_node_id) {
+                                parents.remove(&e.thread_id);
+                            }
+                            if let Some(task) = subscriptions.remove(&e.thread_id) {
+                                task.abort();
+                            }
+                        }
+                        RpcEvent::PtyRemoved(e) => pty_tx.send(pty::Command::Removed(e.clone())).await.map_err(|_| ())?,
+                        _ => unreachable!(),
+                    }
+                    out.high_priority_tx.send(Some(notification(event)?)).await.map_err(|_| ())?;
                     continue;
                 }
                 event = proposals.recv() => {
@@ -361,6 +415,10 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                 if let Some(previous) = subscriptions.insert(key, task) {
                     previous.abort();
                 }
+            } else if notification && matches!(
+                call, Ok(rpc::Call::Standard(RpcCall::WorkspaceHandoff(_) | RpcCall::PtyExportExcerpt(_)))
+            ) {
+                continue;
             } else if let Ok(rpc::Call::Standard(RpcCall::PtyWriteInput(p))) = call {
                 if !notification {
                     pty::enqueue_input(
@@ -379,6 +437,8 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                 | RpcCall::PtyAttach(_)
                 | RpcCall::PtyDetach(_)
                 | RpcCall::PtyResize(_)
+                | RpcCall::PtyExportExcerpt(_)
+                | RpcCall::PtyRemove(_)
                 | RpcCall::PtyKill(_)),
             )) = call
             {
@@ -390,6 +450,17 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                     .await
                     .map_err(|_| ())?;
             } else {
+                let panel = match &call {
+                    Ok(
+                        rpc::Call::Standard(RpcCall::OrchestratorTasksList(p))
+                        | rpc::Call::Remote(_, RpcCall::OrchestratorTasksList(p)),
+                    ) => Some((seen_panels.clone(), p.parent_thread_id.clone())),
+                    Ok(
+                        rpc::Call::Standard(RpcCall::OrchestratorHoldSet(p))
+                        | rpc::Call::Remote(_, RpcCall::OrchestratorHoldSet(p)),
+                    ) => Some((seen_panels.clone(), p.parent_thread_id.clone())),
+                    _ => None,
+                };
                 jobs.spawn(async move {
                     let result = match call {
                         Ok(rpc::Call::Standard(call)) => state.dispatch(call).await,
@@ -404,6 +475,19 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                     };
                     if notification {
                         return Ok(());
+                    }
+                    if let Some((panels, parent)) = panel
+                        && result.is_ok()
+                    {
+                        let owner = state
+                            .chat_owner(&parent)
+                            .unwrap_or_else(|| state.mesh.identity.node_id().clone());
+                        panels
+                            .lock()
+                            .unwrap()
+                            .entry(owner)
+                            .or_default()
+                            .insert(parent);
                     }
                     out.reply(id, result).await
                 });
@@ -510,6 +594,17 @@ async fn subscribe(
         if more {
             match page(&state, &thread, owner.as_ref(), cursor).await {
                 Ok(next) => (replay, more) = next,
+                // Only the owner can confirm a missing thread. An offline route also returns 404.
+                Err(e)
+                    if let Some(node) = &owner
+                        && e.code == 404
+                        && e.data
+                            .as_ref()
+                            .is_some_and(|d| d["kind"] == "thread_missing") =>
+                {
+                    state.thread_deleted(node, &thread);
+                    return Ok(());
+                }
                 // The initial RPC has already replied. Retry from the same cursor on
                 // the next hint or poll without closing unrelated subscriptions.
                 Err(e) if owner.is_some() => {

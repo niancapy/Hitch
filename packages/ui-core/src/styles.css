@@ -1257,8 +1257,9 @@ main, .studio {
   background: var(--bg-rail);
 }
 
-.terminal-drawer > .btn {
-  width: 100%;
+.terminal-drawer > header .btn:first-child {
+  min-width: 0;
+  flex: 1;
   justify-content: flex-start;
   border-radius: 0;
   padding: 6px 12px;
@@ -1334,6 +1335,17 @@ pre {
   max-width: 100%;
   scroll-margin-top: 16px;
 }
+
+.worker-feedback {
+  border-inline-start: 2px solid var(--border-strong);
+  padding-inline: 12px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+}
+
+.worker-feedback strong { color: var(--text-primary); }
+.worker-feedback > div { margin-top: 6px; }
 
 .turn:first-child {
   padding-top: 4px;
@@ -3128,6 +3140,15 @@ summary.activity-summary {
   border-radius: var(--radius-lg);
   animation: hitch-dialog-in var(--duration-normal) var(--ease-standard);
 }
+
+.session-removal {
+  display: grid;
+  gap: 10px;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+
+.session-removal p { margin: 0; }
 
 .modal > .row:first-child,
 .sheet > .row:first-child {

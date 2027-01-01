@@ -1,6 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { isWorkspaceModeShortcut, type DesktopPlatform } from "../desktopWindow";
+import type { DesktopPlatform } from "../desktopWindow";
 import { IconCheck, IconChevronRight } from "../icons";
 
 export type ContextMenuSwatch = {
@@ -29,6 +29,7 @@ export type ContextMenuItemEntry = {
   label: string;
   icon?: ReactNode;
   shortcut?: string;
+  description?: string;
   disabled?: boolean;
   danger?: boolean;
   checked?: boolean;
@@ -254,6 +255,8 @@ export type ContextMenuProps = {
   ariaLabel?: string;
   portalContainer?: HTMLElement | null;
   trigger?: HTMLElement;
+  returnFocusTo?: HTMLElement;
+  compact?: boolean;
   onClose: () => void;
 };
 
@@ -272,9 +275,12 @@ export function ContextMenu({
   ariaLabel = "上下文菜单",
   portalContainer,
   trigger,
+  returnFocusTo = trigger,
+  compact,
   onClose,
 }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
+  const menuIdPrefix = useId();
   const [pos, setPos] = useState(() => clampMenuPosition(x, y, 224, 240));
   const [activeId, setActiveId] = useState<string>();
   const activeIndex = menuIndex(items, activeId);
@@ -323,11 +329,12 @@ export function ContextMenu({
         e.preventDefault();
         e.stopPropagation();
         onClose();
+        returnFocusTo?.focus({ preventScroll: true });
         return;
       }
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         const lower = e.key.toLowerCase();
-        if (e.key === "," || lower === "k" || lower === "b" || (!e.repeat && isWorkspaceModeShortcut(e))) {
+        if (e.key === "," || lower === "k" || lower === "b") {
           onClose();
         }
       }
@@ -363,7 +370,7 @@ export function ContextMenu({
       window.removeEventListener("contextmenu", handleOtherContextMenu, true);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [open, onClose, trigger]);
+  }, [open, onClose, trigger, returnFocusTo]);
 
   if (!open || items.length === 0) return null;
 
@@ -435,8 +442,9 @@ export function ContextMenu({
         ref={menuRef}
         role="menu"
         aria-label={ariaLabel}
+        aria-activedescendant={activeIndex >= 0 ? menuIdPrefix + activeIndex : undefined}
         tabIndex={-1}
-        className="hitch-context-menu"
+        className="hitch-context-menu" data-compact={compact}
         style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
         onKeyDown={handleMenuKeyDown}
         onContextMenu={e => e.preventDefault()}
@@ -498,6 +506,9 @@ export function ContextMenu({
               type="button"
               role="menuitem"
               data-menu-idx={idx}
+              id={menuIdPrefix + idx}
+              title={entry.description}
+              aria-description={entry.description}
               className={className}
               disabled={entry.disabled}
               aria-disabled={entry.disabled ? "true" : undefined}

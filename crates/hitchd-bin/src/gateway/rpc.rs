@@ -45,6 +45,8 @@ pub(super) fn target(call: &RpcCall) -> RpcResult<Option<&NodeId>> {
         RpcCall::PtyAttach(p) => Some(&p.target_node_id),
         RpcCall::PtyDetach(p) => Some(&p.target_node_id),
         RpcCall::PtyResize(p) => Some(&p.target_node_id),
+        RpcCall::PtyExportExcerpt(p) => p.target_node_id.as_ref(),
+        RpcCall::PtyRemove(p) => p.target_node_id.as_ref(),
         RpcCall::PtyKill(p) => Some(&p.target_node_id),
         RpcCall::PtyWriteInput(p) => p.target_node_id.as_ref(),
         RpcCall::AgentCapabilitiesRefresh(p) => p.node_id.as_ref(),
@@ -164,6 +166,8 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
         | RpcCall::PtyAttach(_)
         | RpcCall::PtyDetach(_)
         | RpcCall::PtyResize(_)
+        | RpcCall::PtyExportExcerpt(_)
+        | RpcCall::PtyRemove(_)
         | RpcCall::PtyKill(_)
         | RpcCall::PtyWriteInput(_) => {}
         _ => {
@@ -246,6 +250,7 @@ impl GatewayState {
         p: ThreadPromptParams,
         mind_access_mode: BotMindAccessMode,
     ) -> RpcResult<Value> {
+        let _admission = self.admit_thread(&p.thread_id)?;
         let _ = self.cancel_pending_continuations(&p.thread_id, "user_message");
         let overrides = super::runtime::PromptOverrides {
             permission_mode: p.permission_mode,
@@ -295,6 +300,24 @@ impl GatewayState {
                     .clear_cooldown(self.mesh.identity.node_id(), &p.adapter)
                     .map_err(internal)?;
                 encode(self.publish_quota()?)
+            }
+            RpcCall::WorkspaceHandoff(p) => encode(self.workspace_handoff(p).await?),
+            RpcCall::OrchestratorTasksList(p) => {
+                self.check_parent_target(p.target_node_id.as_ref())?;
+                encode(self.orchestration_snapshot(&p.parent_thread_id, None)?)
+            }
+            RpcCall::OrchestratorGateResolve(p) => {
+                self.check_parent_target(p.target_node_id.as_ref())?;
+                self.resolve_worker_gate(p,true).await?;
+                encode(OrchestratorGateResolveResult { resolved:true })
+            }
+            RpcCall::OrchestratorTaskCancel(p) => {
+                self.check_parent_target(p.target_node_id.as_ref())?;
+                self.cancel_worker_task(p).await
+            }
+            RpcCall::OrchestratorHoldSet(p) => {
+                self.check_parent_target(p.target_node_id.as_ref())?;
+                encode(self.orchestration_snapshot(&p.parent_thread_id, Some(p.hold))?)
             }
             RpcCall::ThreadHandoff(p) => encode(self.handoff(p).await?),
             RpcCall::MeshListArtifacts(p) => encode(
@@ -374,12 +397,13 @@ impl GatewayState {
             RpcCall::ObservabilityMeshDashboard(p) => encode(self.mesh_dashboard(p, true).await?),
             RpcCall::ThreadPrompt(p) => self.dispatch_prompt(p, BotMindAccessMode::ReadWrite).await,
             RpcCall::ThreadSteer(p) => {
-                let _ = self.cancel_pending_continuations(&p.thread_id, "user_steer");
                 self.steer(p).await?;
                 Ok(Value::Null)
             }
             RpcCall::ThreadSetModel(p) => encode(self.set_model(p).await?),
+            RpcCall::ThreadDelete(p) => encode(self.delete_thread(p, None).await?),
             RpcCall::ThreadCancel(p) => {
+                let _admission = self.admit_thread(&p.thread_id)?;
                 let cancelled_cont =
                     self.cancel_pending_continuations(&p.thread_id, "user_cancelled")?;
                 match self.cancel(p) {
@@ -394,6 +418,7 @@ impl GatewayState {
             }
             RpcCall::InboxResolveProposal(params) => encode(self.resolve_proposal(params).await?),
             RpcCall::ThreadRollback(p) => {
+                let _admission = self.admit_thread(&p.thread_id)?;
                 let _ = self.cancel_pending_continuations(&p.thread_id, "user_rollback");
                 encode(self.workspace()?.rollback(p).await?)
             }
@@ -402,6 +427,7 @@ impl GatewayState {
             ),
             RpcCall::WorkspaceDiff(p) => encode(self.workspace()?.diff(p).await?),
             RpcCall::WorkspaceSubmitReviewBatch(p) => {
+                let _admission = self.admit_thread(&p.thread_id)?;
                 let _ = self.cancel_pending_continuations(&p.thread_id, "user_review");
                 encode(self.workspace()?.submit_review_batch(p).await?)
             }

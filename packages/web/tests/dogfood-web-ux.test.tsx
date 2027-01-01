@@ -136,6 +136,7 @@ async function mountApp(options: {
     "bot.list": [],
     "takeover.list": [],
     "turn.continuation_list": { continuations: [] },
+    "orchestrator.tasks_list": ({ parent_thread_id }: { parent_thread_id: string }) => ({ parent_thread_id, hold: false, tasks: [], runs: [] }),
     "thread.queue_list": ({ thread_id }: { thread_id: string }) => ({ thread_id, items: [] }),
     "quota.status_get": ({ target_node_id }: { target_node_id: string }) => ({
       node_id: target_node_id,

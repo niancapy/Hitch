@@ -29,7 +29,9 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, oneshot};
+use tokio::sync::{
+    Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock, mpsc, oneshot,
+};
 use uuid::Uuid;
 
 #[async_trait]
@@ -55,6 +57,17 @@ pub trait EndpointSpawner: Send + Sync {
     ) -> Result<Box<dyn AcpEndpoint>, AcpError> {
         self.spawn(registry, config, handler).await
     }
+}
+
+pub(super) fn attach_proxy(config: &mut AcpSessionConfig, tools: &BotToolBroker, name: &str) -> RpcResult<()> {
+    if config.adapter != AdapterKind::BuiltinPi {
+        config.mcp_servers.push(json!({
+            "name":name,"command":std::env::current_exe().map_err(internal)?.to_str().ok_or_else(invalid)?,
+            "args":["tool-proxy","--url",tools.url(),"--token-env",HITCH_TOOL_BROKER_TOKEN],
+            "env":[{"name":HITCH_TOOL_BROKER_TOKEN,"value":tools.token()}]
+        }));
+    }
+    Ok(())
 }
 
 pub(super) struct DefaultSpawner;
@@ -98,12 +111,39 @@ pub(super) struct WorkspaceOwner {
     waiters: HashMap<ThreadId, Weak<GatewayState>>,
 }
 
+impl WorkspaceOwner {
+    fn busy(&self) -> JsonRpcError {
+        error(409, &format!("Workspace busy by thread {}", self.thread.0))
+    }
+}
+
+fn roots_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
 type Owners = Arc<Mutex<HashMap<PathBuf, WorkspaceOwner>>>;
 
 #[derive(Default)]
 pub(super) struct ActiveWorkspaces {
     owners: Owners,
     pub(super) standby: super::acp_pool::StandbyPool,
+}
+
+impl ActiveWorkspaces {
+    pub(super) fn check_available(
+        &self,
+        root: &Path,
+        releasing: Option<&ThreadId>,
+    ) -> RpcResult<()> {
+        let owners = self.owners.lock().unwrap();
+        if let Some((_, owner)) = owners
+            .iter()
+            .find(|(path, owner)| Some(&owner.thread) != releasing && roots_overlap(root, path))
+        {
+            return Err(owner.busy());
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct WorkspaceGuard {
@@ -203,7 +243,8 @@ pub(super) struct Session {
     pub(super) last_idle_since: Mutex<Option<Instant>>,
     thread_compaction_mark: Mutex<String>,
     spawned: Mutex<Option<SpawnedConfig>>,
-    pub(super) tool_broker: Mutex<Option<(BotToolBroker, Arc<BotToolRouter>)>>,
+    pub(super) tool_broker: Mutex<Option<(BotToolBroker, Option<Arc<BotToolRouter>>)>>,
+    admission: Arc<RwLock<()>>,
     active: Mutex<Option<Active>>,
 }
 
@@ -217,6 +258,13 @@ impl Session {
             ),
             None => CompactDecision::None,
         }
+    }
+
+    fn admit(&self) -> RpcResult<OwnedRwLockReadGuard<()>> {
+        self.admission
+            .clone()
+            .try_read_owned()
+            .map_err(|_| error(409, "Thread deletion in progress"))
     }
 
     fn try_lock(&self) -> RpcResult<OwnedMutexGuard<Endpoint>> {
@@ -236,10 +284,27 @@ fn nonblank(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-pub(super) type LockedSession = (Arc<Session>, OwnedMutexGuard<Endpoint>, WorkspaceGuard);
+pub(super) type LockedSession = (
+    Arc<Session>,
+    OwnedMutexGuard<Endpoint>,
+    WorkspaceGuard,
+    OwnedRwLockReadGuard<()>,
+);
 
 impl GatewayState {
     pub(super) fn create(
+        &self,
+        params: ThreadCreateParams,
+        path: Option<PathBuf>,
+        controller: Option<&NodeId>,
+    ) -> RpcResult<ThreadSummary> {
+        let thread = self.prepare_thread(params, path, controller)?;
+        self.hub.storage.create_thread(&thread)
+            .map_err(|err| self.diagnostic("Create thread", err))?;
+        Ok(thread)
+    }
+
+    pub(super) fn prepare_thread(
         &self,
         params: ThreadCreateParams,
         path: Option<PathBuf>,
@@ -315,10 +380,6 @@ impl GatewayState {
             created_at_ms: now,
             updated_at_ms: now,
         };
-        self.hub
-            .storage
-            .create_thread(&thread)
-            .map_err(|err| self.diagnostic("Create thread", err))?;
         Ok(thread)
     }
 
@@ -343,6 +404,7 @@ impl GatewayState {
                     thread_compaction_mark: Mutex::default(),
                     spawned: Mutex::default(),
                     tool_broker: Mutex::default(),
+                    admission: Arc::default(),
                     active: Mutex::default(),
                 })
             })
@@ -382,7 +444,7 @@ impl GatewayState {
         let mut owners = self.workspaces.owners.lock().unwrap();
         if let Some((_, owner)) = owners
             .iter_mut()
-            .find(|(path, _)| root.starts_with(path) || path.starts_with(&root))
+            .find(|(path, _)| roots_overlap(&root, path))
         {
             // Register under the ownership lock so a concurrent drop cannot miss the waiter.
             if let Some(state) = waiter
@@ -390,10 +452,7 @@ impl GatewayState {
             {
                 owner.waiters.insert(thread_id, state);
             }
-            return Err(error(
-                409,
-                &format!("Workspace busy by thread {}", owner.thread.0),
-            ));
+            return Err(owner.busy());
         }
         owners.insert(
             root.clone(),
@@ -414,6 +473,7 @@ impl GatewayState {
         wake_queue: bool,
     ) -> RpcResult<LockedSession> {
         let session = self.session(thread);
+        let admission = session.admit()?;
         if session.active.lock().unwrap().is_some() {
             return Err(error(409, "Thread busy"));
         }
@@ -425,7 +485,7 @@ impl GatewayState {
             wake_queue.then(|| Arc::downgrade(self)),
         )?;
         let endpoint = session.try_lock()?;
-        Ok((session, endpoint, workspace))
+        Ok((session, endpoint, workspace, admission))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -562,28 +622,26 @@ impl GatewayState {
             self.registry.config().config_revision,
             mind_access_mode,
         );
-        // Worker launches use session_config directly, never this verified BotHome path.
-        let broker = if self.bots_enabled && config.adapter != AdapterKind::SystemPi {
-            BotToolRouter::start(self, thread, mind_access_mode).await?
+        let broker = if config.adapter == AdapterKind::SystemPi {
+            None
+        } else if thread.thread_kind == ThreadKind::Direct && thread.bot_id.is_none()
+            && !self.remote(&thread.origin_node_id) {
+            Some((self.direct_broker(thread).await?, None))
+        } else if self.bots_enabled {
+            BotToolRouter::start(self, thread, mind_access_mode).await?.map(|(b, r)| (b, Some(r)))
         } else {
             None
         };
-        if let Some((tools, _)) = &broker
-            && config.adapter != AdapterKind::BuiltinPi
-        {
-            config.mcp_servers.push(json!({
-                "name":"hitch","command":std::env::current_exe().map_err(internal)?.to_str().ok_or_else(invalid)?,
-                "args":["tool-proxy","--url",tools.url(),"--token-env",HITCH_TOOL_BROKER_TOKEN],
-                "env":[{"name":HITCH_TOOL_BROKER_TOKEN,"value":tools.token()}]
-            }));
+        if let Some((tools, _)) = &broker {
+            attach_proxy(&mut config, tools, "hitch")?;
         }
-        // A standby has already captured an empty MCP configuration.
         *endpoint = Some(
-            if broker.is_none()
+            if !matches!(broker, Some((_, Some(_))))
                 && let Some(standby) = self.take_standby(&config)?
             {
                 Box::new(
                     standby
+                        .with_session_tools(config.mcp_servers)
                         .open_session(session.handler.clone(), config.model, config.effort)
                         .await
                         .map_err(|err| self.diagnostic("ACP session handshake", err))?,
@@ -695,12 +753,11 @@ impl GatewayState {
         }
     }
 
-    pub(super) fn lock_workspace(
-        &self,
-        thread: &ThreadSummary,
-    ) -> RpcResult<(OwnedMutexGuard<Endpoint>, WorkspaceGuard)> {
-        let endpoint = self.session(thread).try_lock()?;
-        Ok((endpoint, self.claim_workspace(thread)?))
+    pub(super) fn lock_workspace(&self, thread: &ThreadSummary) -> RpcResult<LockedSession> {
+        let session = self.session(thread);
+        let admission = session.admit()?;
+        let endpoint = session.try_lock()?;
+        Ok((session, endpoint, self.claim_workspace(thread)?, admission))
     }
 
     pub(super) async fn prompt(
@@ -785,7 +842,7 @@ impl GatewayState {
         let mut budget = hitchd_orchestrator::TurnBudget::new(max_turn_budget_usd)
             .map_err(super::orchestration::orchestration_error)?;
         let handoff = match &prompt {
-            Prompt::Handoff(_, _, context) => Some(context.clone()),
+            Prompt::Handoff(_, _, context) => context.clone(),
             _ => None,
         };
         let end_at_reply = matches!(
@@ -796,7 +853,7 @@ impl GatewayState {
         if !remote {
             self.check_quota(&adapter)?;
         }
-        let (session, endpoint, workspace) = match prelocked {
+        let (session, endpoint, workspace, _admission) = match prelocked {
             Some(locked) => locked,
             None => self.try_lock_session_and_workspace(&thread, false)?,
         };
@@ -829,8 +886,12 @@ impl GatewayState {
             .await?
         };
         let effective_mode = mode_override.unwrap_or_else(|| *session.mode.lock().unwrap());
-        let user_message = handoff.is_none();
-        let append_user_message = user_message && !matches!(prompt, Prompt::StoredBotDm(_));
+        let user_message = !matches!(prompt, Prompt::Handoff(..));
+        let feedback = match &prompt {
+            Prompt::WorkerFeedback(_, batch) => Some(batch.clone()),
+            _ => None,
+        };
+        let append_user_message = user_message && feedback.is_none() && !matches!(prompt, Prompt::StoredBotDm(_));
         let resident = self.bots_enabled
             && user_message
             && thread.thread_kind == ThreadKind::BotHome
@@ -921,17 +982,26 @@ impl GatewayState {
                     let mut frozen = overrides.frozen_config.clone().unwrap_or_default();
                     frozen.permission_mode =
                         Some(super::lody::canonical_permission_mode(effective_mode).into());
-                    let turn_started_payload = json!(TurnStartedPayload {
+                    let mut turn_started_payload = TurnStartedPayload {
                         has_checkpoint: Some(has_checkpoint),
                         queue_id: overrides.queue_id.clone(),
                         frozen_config: Some(frozen),
                         continuation: overrides.is_continuation.then_some(true),
-                    });
+                        ..Default::default()
+                    };
+                    if let Some(batch) = &feedback {
+                        state.authorize_parent(&thread.thread_id)?;
+                        state.check_quota(&thread.adapter)?;
+                        turn_started_payload.source = Some(TurnSource::WorkerFeedback);
+                        turn_started_payload.batch_id = Some(super::orchestration::direct::digest((&thread.thread_id, batch)));
+                        turn_started_payload.watermarks = Some(batch.clone());
+                        turn_started_payload.text = Some(text.clone());
+                    }
                     hub.append(
                         &thread.thread_id,
                         &id,
                         Kind::TurnStarted,
-                        &turn_started_payload,
+                        &json!(turn_started_payload),
                     )
                     .map_err(|err| state.diagnostic("Record turn start", err))?;
                     if append_user_message {
@@ -948,9 +1018,11 @@ impl GatewayState {
                         hub.append(&thread.thread_id, &id, Kind::UserMessage, &user_payload)
                             .map_err(|err| state.diagnostic("Record user message", err))?;
                     }
-                    hub.storage
-                        .update_thread_status(&thread.thread_id, ThreadStatus::Running, now_ms())
-                        .map_err(|err| state.diagnostic("Start turn", err))?;
+                    if feedback.is_none() {
+                        hub.storage
+                            .update_thread_status(&thread.thread_id, ThreadStatus::Running, now_ms())
+                            .map_err(|err| state.diagnostic("Start turn", err))?;
+                    }
                     Ok::<_, JsonRpcError>((text, wire_text, injected_mind))
                 };
                 let prepared = prepare().inspect_err(|_| {
@@ -1079,21 +1151,24 @@ impl GatewayState {
             let completed = matches!(&result, Ok(r) if matches!(
                 r.stop_reason, AcpStopReason::EndTurn | AcpStopReason::MaxTokens
             ));
+            let mut retiring = events.timed_out_endpoint.take();
             if result.is_err()
                 || endpoint.is_none()
                 || ((!hot || injected_mind) && !completed)
                 || matches!(&result, Ok(r) if matches!(r.stop_reason, AcpStopReason::QuotaExhausted { .. }))
             {
+                if endpoint.is_some() {
+                    retiring = endpoint.take();
+                }
                 state.retire_endpoint(&thread_id, &session, &mut endpoint);
             }
-            session.turn_guard.mark_prompt_settled();
             *session.last_idle_since.lock().unwrap() = Some(Instant::now());
             let outcome = terminal(&state, result);
             let prewarm = hot
                 && completed
                 && endpoint.is_some()
                 && !state.remote(&target)
-                && session.tool_broker.lock().unwrap().is_none();
+                && !matches!(*session.tool_broker.lock().unwrap(), Some((_, Some(_))));
             if prewarm {
                 state.prewarm_stdio(&adapter, workspace::root(&thread).unwrap(), effective_mode);
             }
@@ -1106,6 +1181,12 @@ impl GatewayState {
                     // work only after the terminal broadcast and publication lock release.
                     waiters = workspace.release();
                     drop(workspace);
+                    // A waiting delete must observe shutdown errors even after ACP cancellation timed out.
+                    if session.admission.try_read().is_err() && retiring.is_some() {
+                        *endpoint = retiring.take();
+                    }
+                    drop(retiring);
+                    session.turn_guard.mark_prompt_settled();
                     drop(endpoint);
                 })
             })
@@ -1117,6 +1198,7 @@ impl GatewayState {
             if completed {
                 state.schedule_queue_dispatch(thread_id);
             }
+            state.dispatch.notify.notify_one();
         });
         Ok(id)
     }
@@ -1133,6 +1215,9 @@ impl GatewayState {
         let thread = self.thread(&params.thread_id)?;
         self.local(&thread.origin_node_id)?;
         let session = self.session(&thread);
+        let _admission = session.admit()?;
+        self.thread(&params.thread_id)?;
+        let _ = self.cancel_pending_continuations(&params.thread_id, "user_steer");
         if let Some(active) = session.active.lock().unwrap().as_mut() {
             if active.steering.len() >= 16 {
                 return Err(error(409, "Steering queue full"));
@@ -1162,6 +1247,7 @@ impl GatewayState {
             .map_err(disabled)?
             .config;
         let session = self.session(&self.thread(&params.thread_id)?);
+        let _admission = session.admit()?;
         let mut endpoint = session.try_lock()?;
         if session.active.lock().unwrap().is_some() {
             return Err(error(409, "Thread busy"));
@@ -1298,6 +1384,127 @@ impl GatewayState {
         self.thread(&thread.thread_id)
     }
 
+    pub(super) fn admit_thread(&self, id: &ThreadId) -> RpcResult<OwnedRwLockReadGuard<()>> {
+        self.session(&self.thread(id)?).admit()
+    }
+
+    pub(super) async fn delete_thread(
+        &self,
+        params: ThreadDeleteParams,
+        controller: Option<&NodeId>,
+    ) -> RpcResult<ThreadDeleteResult> {
+        let id = params.thread_id;
+        let force = params.force.unwrap_or(false);
+        let thread = self.thread(&id)?;
+        // A handoff or quota fallback can change the executor without moving the local history.
+        if controller.is_some() {
+            self.local(&thread.origin_node_id)?;
+        }
+        if let Some(node) = &params.target_node_id
+            && node != &thread.origin_node_id
+        {
+            self.local(node)?;
+        }
+        let protected = |e| match e {
+            hitchd_storage::StorageError::ProtectedThread => {
+                error(403, "Protected thread or revoked deletion authority")
+            }
+            hitchd_storage::StorageError::PendingApproval => error(
+                409,
+                "Pending approval. Confirm stop and deletion with force=true",
+            ),
+            other => internal(other),
+        };
+        let session = self.session(&thread);
+        // Preparation holds a read guard through active-turn registration, never through execution.
+        let _deleting = session
+            .admission
+            .try_write()
+            .map_err(|_| error(409, "Thread busy"))?;
+        if !self
+            .hub
+            .storage
+            .check_thread_deletion(&id, force)
+            .map_err(protected)?
+        {
+            return Err(error(404, "Unknown thread"));
+        }
+        let busy = || {
+            error(
+                409,
+                "Thread busy. Confirm stop and deletion with force=true",
+            )
+        };
+        let mut cancelled_turn = false;
+        let mut endpoint = if force {
+            self.cancel_pending_continuations(&id, "thread_deleted")?;
+            if let Some(turn) = session.active.lock().unwrap().take() {
+                cancelled_turn = true;
+                session.turn_guard.mark_cancel_requested();
+                let _ = turn.cancel.send(());
+            }
+            tokio::time::timeout(Duration::from_secs(5), session.endpoint.lock())
+                .await
+                .map_err(|_| error(408, "Timed out waiting for turn completion"))?
+        } else {
+            if self
+                .inbox
+                .updates
+                .borrow()
+                .iter()
+                .any(|p| p.thread_id == id)
+            {
+                return Err(busy());
+            }
+            session.endpoint.try_lock().map_err(|_| busy())?
+        };
+        // A restart can leave a busy status beyond the continuation recovery window.
+        if session.turn_guard.is_in_flight()
+            || session.active.lock().unwrap().is_some()
+            || ((!force || cancelled_turn)
+                && matches!(
+                    self.thread(&id)?.status,
+                    ThreadStatus::Running | ThreadStatus::AwaitingPermission
+                ))
+        {
+            return Err(error(409, "Turn completion not confirmed"));
+        }
+        self.inbox.withdraw(&id);
+        let previous = endpoint.take();
+        self.retire_endpoint(&id, &session, &mut endpoint);
+        if let Some(root) = thread.workspace_path.as_deref() {
+            self.workspaces
+                .standby
+                .discard(&thread.adapter, Path::new(root));
+        }
+        if let Some(engine) = previous {
+            tokio::time::timeout(Duration::from_secs(5), engine.shutdown())
+                .await
+                .map_err(|_| error(408, "Timed out stopping thread process"))?
+                .map_err(|_| error(500, "Thread process shutdown failed"))?;
+        }
+        if let Some(peer) = controller {
+            let scope = super::mesh::chat::prefix(peer, self.mesh.identity.node_id());
+            self.authorize_chat(&id, &scope, true)?;
+        }
+        let deleted = self
+            .hub
+            .storage
+            .delete_thread(&id, force, controller)
+            .map_err(protected)?;
+        self.sessions.lock().unwrap().remove(&id);
+        if deleted {
+            self.thread_deleted(self.mesh.identity.node_id(), &id);
+            if controller.is_none() {
+                self.publish_chat_deletion(&id);
+            }
+        }
+        Ok(ThreadDeleteResult {
+            thread_id: id,
+            deleted,
+        })
+    }
+
     pub(super) fn cancel(&self, params: ThreadTurnParams) -> RpcResult<()> {
         let sessions = self.sessions.lock().unwrap();
         let session = sessions.get(&params.thread_id).ok_or_else(invalid)?;
@@ -1391,6 +1598,7 @@ pub(super) enum EventSink {
 pub(super) struct TurnEvents {
     pub(super) sink: EventSink,
     batch: DeltaBatch,
+    timed_out_endpoint: Endpoint,
 }
 
 impl TurnEvents {
@@ -1398,6 +1606,7 @@ impl TurnEvents {
         Self {
             sink,
             batch: DeltaBatch::default(),
+            timed_out_endpoint: None,
         }
     }
 
@@ -1695,7 +1904,13 @@ async fn drive_prompt(
             let cancelled = match tokio::time::timeout_at(deadline.into(), engine.cancel()).await {
                 Ok(result) => result,
                 Err(_) => {
-                    *endpoint = None;
+                    if let Some(events) = events
+                        && matches!(events.sink, EventSink::Thread { .. })
+                    {
+                        events.timed_out_endpoint = endpoint.take();
+                    } else {
+                        *endpoint = None;
+                    }
                     Ok(())
                 }
             };
@@ -1881,4 +2096,40 @@ pub(super) fn terminal(
     };
     payload["stop_reason"] = json!(reason);
     (kind, status, payload)
+}
+
+#[tokio::test(start_paused = true)]
+async fn thread_delete_and_rollback_exclude_each_other_with_an_idle_endpoint() {
+    use hitchd_acp::config::{HitchHomePaths, NodeLocalConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.codex.enabled = true;
+    config.save_atomic(&home).unwrap();
+    let state = GatewayState::open(home).unwrap();
+    let params = serde_json::from_value(json!({
+        "target_node_id":config.node_id,"adapter":{"slot":"codex"},
+        "thread_kind":"direct","permission_mode":"ask"
+    }))
+    .unwrap();
+    let thread = state.create(params, Some(dir.path().into()), None).unwrap();
+    let delete = ThreadDeleteParams {
+        thread_id: thread.thread_id.clone(),
+        target_node_id: None,
+        force: Some(true),
+    };
+    let rollback = state.lock_workspace(&thread).unwrap();
+    let denied = state.delete_thread(delete.clone(), None).await.unwrap_err();
+    assert_eq!(denied.code, 409);
+    drop(rollback);
+
+    let session = state.session(&thread);
+    let deleting = session.admission.write().await;
+    assert!(
+        state
+            .lock_workspace(&thread)
+            .is_err_and(|err| err.code == 409)
+    );
+    drop(deleting);
+    assert!(state.delete_thread(delete, None).await.unwrap().deleted);
 }

@@ -10,6 +10,7 @@ use git2::{
 };
 use globset::{GlobBuilder, GlobSetBuilder};
 use hitchd_acp::process_cage::{ManagedCommandSpec, StdioMode, spawn_and_capture};
+use hitchd_protocol::WorkerOmission;
 use hitchd_storage::SecretRedactor;
 use tempfile::NamedTempFile;
 
@@ -29,6 +30,22 @@ pub struct WorktreeManager {
     pub worktree_root: PathBuf,
     pub setup_timeout: Duration,
     pub redactor: SecretRedactor,
+}
+
+pub fn worker_path_label<'a>(root: &Path, path: &'a Path) -> &'a str {
+    let canonical = root.canonicalize().ok();
+    let actual = canonical.as_deref().unwrap_or(root);
+    let relative = path
+        .strip_prefix(actual)
+        .or_else(|_| path.strip_prefix(root))
+        .unwrap_or(path);
+    if relative.as_os_str().is_empty() {
+        return ".";
+    }
+    if checked_path(actual, relative, false).is_err() {
+        return "[outside or unverified path]";
+    }
+    relative.to_str().unwrap_or("[unverified path]")
 }
 
 fn safe_name(name: &str) -> Result<String> {
@@ -127,8 +144,7 @@ impl WorktreeManager {
         result
     }
 
-    /// Remove only a clean managed checkout. Preserve a branch that gained commits.
-    pub fn remove_worktree(&self, name: &str) -> Result<()> {
+    fn linked(&self, name: &str) -> Result<Repository> {
         let name = safe_name(name)?;
         let branch = format!("hitch-{name}");
         let repo = Repository::open(&self.source)?;
@@ -148,13 +164,241 @@ impl WorktreeManager {
         {
             return Err(WorkspaceError::UnsafePath);
         }
-        let initial = fs::read_to_string(linked.path().join("hitch-created"))?;
-        if !matches!(tree.is_locked()?, WorktreeLockStatus::Unlocked)
+        if linked.head()?.name()? != format!("refs/heads/{branch}")
+            || linked
+                .workdir()
+                .ok_or(WorkspaceError::UnsafePath)?
+                .canonicalize()?
+                != path.canonicalize()?
+            || !path.join(".git").symlink_metadata()?.is_file()
+        {
+            return Err(WorkspaceError::UnsafePath);
+        }
+        Ok(linked)
+    }
+
+    pub fn worker_baseline(&self, name: &str) -> Result<String> {
+        let linked = self.linked(name)?;
+        let marker = linked.path().join("hitch-created");
+        let metadata = marker.symlink_metadata()?;
+        if !metadata.is_file() || metadata.len() != 40 {
+            return Err(WorkspaceError::UnsafePath);
+        }
+        let id = git2::Oid::from_str(&fs::read_to_string(marker)?)?;
+        Ok(linked.find_commit(id)?.id().to_string())
+    }
+
+    /// Commit only tracked changes. Never replace partially staged content.
+    pub fn commit_worker(&self, name: &str, baseline: &str) -> Result<String> {
+        let repo = self.linked(name)?;
+        let head = repo.head()?;
+        let parent = head.peel_to_commit()?;
+        let initial = git2::Oid::from_str(baseline)?;
+        if (parent.id() != initial && !repo.graph_descendant_of(parent.id(), initial)?)
+            || repo.state() != git2::RepositoryState::Clean
+            || repo.index()?.has_conflicts()
+        {
+            return Err(WorkspaceError::WorktreeBusy);
+        }
+        let root = repo.workdir().ok_or(WorkspaceError::UnsafePath)?;
+        let mut index = repo.index()?;
+        for entry in repo.statuses(None)?.iter() {
+            let status = entry.status();
+            if status == Status::WT_NEW {
+                continue;
+            }
+            let path = entry.path()?;
+            if path.split('/').any(crate::inspect::is_sensitive_filename)
+                || (status.intersects(
+                    Status::INDEX_MODIFIED
+                        | Status::INDEX_NEW
+                        | Status::INDEX_DELETED
+                        | Status::INDEX_RENAMED
+                        | Status::INDEX_TYPECHANGE,
+                ) && status.intersects(
+                    Status::WT_MODIFIED
+                        | Status::WT_DELETED
+                        | Status::WT_TYPECHANGE
+                        | Status::WT_NEW,
+                ))
+            {
+                return Err(WorkspaceError::WorktreeBusy);
+            }
+            let path = Path::new(path);
+            // An ignored working copy after rm --cached does not set WT_NEW.
+            if status.is_index_deleted()
+                && !matches!(root.join(path).symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            {
+                return Err(WorkspaceError::WorktreeBusy);
+            }
+            if status.is_wt_deleted() {
+                index.remove_path(path)?;
+            } else if status.is_wt_modified() || status.is_wt_typechange() {
+                checked_path(root, path, false)?;
+                self.check_commit_bytes(&fs::read(root.join(path))?)?;
+                index.add_path(path)?;
+            }
+        }
+        let tree = repo.find_tree(index.write_tree()?)?;
+        // A worker can commit before handing back a clean checkout.
+        let base = repo.find_commit(initial)?.tree()?;
+        for delta in repo
+            .diff_tree_to_tree(Some(&base), Some(&tree), None)?
+            .deltas()
+        {
+            if delta.status() == git2::Delta::Deleted {
+                continue;
+            }
+            let file = delta.new_file();
+            let path = file
+                .path()
+                .and_then(Path::to_str)
+                .ok_or(WorkspaceError::UnsafePath)?;
+            if path.split('/').any(crate::inspect::is_sensitive_filename) {
+                return Err(WorkspaceError::UnsafePath);
+            }
+            self.check_commit_bytes(repo.find_blob(file.id())?.content())?;
+        }
+        if tree.id() == parent.tree_id() {
+            return Ok(parent.id().to_string());
+        }
+        let sig = git2::Signature::now("Hitch Worker", "worker@hitch.invalid")?;
+        let commit = repo.commit(None, &sig, &sig, "Worker delivery", &tree, &[&parent])?;
+        // An endpoint may have switched HEAD. CAS only the named isolation ref.
+        let branch = format!("refs/heads/hitch-{}", safe_name(name)?);
+        if repo.head()?.name()? != branch {
+            return Err(WorkspaceError::UnsafePath);
+        }
+        repo.reference_matching(&branch, commit, true, parent.id(), "Worker delivery")?;
+        index.write()?;
+        Ok(commit.to_string())
+    }
+
+    fn check_commit_bytes(&self, bytes: &[u8]) -> Result<()> {
+        let text = String::from_utf8_lossy(bytes);
+        if self.redactor.redact_credentials(&text) != text {
+            return Err(WorkspaceError::UnsafePath);
+        }
+        Ok(())
+    }
+
+    pub fn worker_patch(
+        &self,
+        name: &str,
+        baseline: &str,
+    ) -> Result<(Vec<u8>, Vec<WorkerOmission>)> {
+        const FILE_LIMIT: u64 = 1024 * 1024;
+        const PATCH_LIMIT: usize = 8 * 1024 * 1024;
+        let repo = self.linked(name)?;
+        let base = repo.find_commit(git2::Oid::from_str(baseline)?)?.tree()?;
+        let mut options = git2::DiffOptions::new();
+        options
+            .include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .max_size(FILE_LIMIT as i64);
+        let diff = repo.diff_tree_to_workdir_with_index(Some(&base), Some(&mut options))?;
+        let mut bytes = Vec::new();
+        let mut omitted = Vec::new();
+        for (i, d) in diff.deltas().enumerate() {
+            let file = d.new_file();
+            let path = file
+                .path()
+                .and_then(Path::to_str)
+                .ok_or(WorkspaceError::UnsafePath)?;
+            let sensitive = path.contains(['\\', ':'])
+                || path.len() > 4096
+                || path.split('/').any(crate::inspect::is_sensitive_filename)
+                || path.chars().any(char::is_control)
+                || self.redactor.redact_credentials(path) != path;
+            let reason = if sensitive {
+                "sensitive"
+            } else if d.status() == git2::Delta::Untracked {
+                "untracked"
+            } else if file.size() > FILE_LIMIT
+                || d.old_file().size() > FILE_LIMIT
+                || (!d.old_file().id().is_zero()
+                    && repo.odb()?.read_header(d.old_file().id())?.0 as u64 > FILE_LIMIT)
+            {
+                "too_large"
+            } else if let Some(mut patch) = git2::Patch::from_diff(&diff, i)? {
+                let buf = patch.to_buf()?;
+                if patch.delta().new_file().is_binary()
+                    || patch.delta().old_file().is_binary()
+                    || buf.contains(&0)
+                {
+                    "binary"
+                } else if bytes.len() + buf.len() > PATCH_LIMIT {
+                    "too_large"
+                } else if let Ok(text) = std::str::from_utf8(&buf) {
+                    if self.redactor.redact_credentials(text) == text {
+                        bytes.extend_from_slice(&buf);
+                        continue;
+                    }
+                    "sensitive"
+                } else {
+                    "binary"
+                }
+            } else {
+                "binary"
+            };
+            // Omission metadata shares the bounded receipt frame with the task report.
+            if omitted.len() == 128 {
+                return Err(WorkspaceError::WorktreeBusy);
+            }
+            omitted.push(WorkerOmission {
+                path: if sensitive {
+                    "[REDACTED]".into()
+                } else {
+                    path.into()
+                },
+                reason: reason.into(),
+            });
+        }
+        Ok((bytes, omitted))
+    }
+
+    pub fn remove_delivered_patch(&self, name: &str, baseline: &str) -> Result<()> {
+        let linked = self.linked(name)?;
+        let head = linked.head()?.peel_to_commit()?;
+        if self.worker_baseline(name)? != baseline
+            || head.id().to_string() != baseline
             || !linked
                 .statuses(Some(
                     StatusOptions::new()
                         .include_untracked(true)
-                        .include_ignored(false),
+                        .include_ignored(true),
+                ))?
+                .is_empty()
+            || crate::checkpoint::snapshot_workdir_tree_oid(
+                linked.workdir().ok_or(WorkspaceError::UnsafePath)?,
+            )? != head.tree_id().to_string()
+        {
+            return Err(WorkspaceError::WorktreeBusy);
+        }
+        self.prune_clean(name, true)
+    }
+
+    /// Explicit removal is for user-managed trees. Worker trees require a delivery ACK.
+    pub fn remove_worktree(&self, name: &str) -> Result<()> {
+        if name.starts_with("worker-") {
+            return Err(WorkspaceError::WorktreeBusy);
+        }
+        self.prune_clean(name, false)
+    }
+
+    fn prune_clean(&self, name: &str, worker: bool) -> Result<()> {
+        let linked = self.linked(name)?;
+        let branch = format!("hitch-{}", safe_name(name)?);
+        let repo = Repository::open(&self.source)?;
+        let tree = repo.find_worktree(&branch)?;
+        let initial = fs::read_to_string(linked.path().join("hitch-created"))?;
+        if (worker && linked.head()?.peel_to_commit()?.id().to_string() != initial)
+            || !matches!(tree.is_locked()?, WorktreeLockStatus::Unlocked)
+            || !linked
+                .statuses(Some(
+                    StatusOptions::new()
+                        .include_untracked(true)
+                        .include_ignored(worker),
                 ))?
                 .is_empty()
         {

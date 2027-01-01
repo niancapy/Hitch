@@ -102,13 +102,16 @@ impl PtyGatewayService for Terminal {
         }
         self.cursors.lock().unwrap().push(p.last_byte_offset);
         let bytes = self.bytes.lock().unwrap();
-        let output_rx = self.output.lock().unwrap().as_ref().unwrap().subscribe();
+        let output = self.output.lock().unwrap();
+        let output_rx = output
+            .as_ref()
+            .map_or_else(|| broadcast::channel(1).1, broadcast::Sender::subscribe);
         Ok(PtyAttachSession {
             snapshot: bytes[p.last_byte_offset as usize..].to_vec(),
             current_byte_offset: bytes.len() as u64,
             cols: 80,
             rows: 24,
-            running: true,
+            running: output.is_some(),
             exit_code: None,
             output_rx,
         })
@@ -232,6 +235,7 @@ async fn remote_exit_follows_all_tail_bytes() {
     terminal
         .exits
         .send(PtyExitedNotification {
+            reason: None,
             origin_node_id: NodeId(target.node.clone()),
             pty_id: PtySessionId(ID.into()),
             exit_code: Some(7),
@@ -761,6 +765,7 @@ async fn disconnect_detaches_reconnect_replays_and_exit_reaches_online_sockets()
     let mut observer = server.connect().await;
     call(&mut observer, "prefs.ui_surface_get", json!({})).await;
     let event = PtyExitedNotification {
+        reason: None,
         origin_node_id: NodeId(server.node.clone()),
         pty_id: PtySessionId(ID.into()),
         exit_code: Some(7),
@@ -868,4 +873,25 @@ async fn pty_flood_keeps_pong_and_preferences_responsive() {
         call(&mut ws, "pty.detach", target(&server)).await["result"],
         Value::Null
     );
+}
+
+#[tokio::test]
+async fn pty_remove_does_not_need_a_second_exit_to_release_a_replayed_view() {
+    let (_source, _, mut ws) = Terminal::start(8).await;
+    let (host, terminal, _) = Terminal::start(8).await;
+    mesh::pair(&mut ws, &host).await;
+    terminal.emit(b"tail");
+    terminal.output.lock().unwrap().take();
+    let mut params = target(&host);
+    params["last_byte_offset"] = json!(0);
+    let reply = call(&mut ws, "pty.attach", params).await;
+    assert_eq!(reply["result"]["running"], false, "{reply}");
+    assert!(receive(&mut ws).await.into_data().ends_with(b"tail"));
+    timeout(Duration::from_secs(2), async {
+        while !terminal.clients.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("host kept a view after the final replay acknowledgement");
 }

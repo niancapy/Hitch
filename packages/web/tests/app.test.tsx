@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import type { DiffFile, NodeAgentSlotConfig, NodeSettingsSnapshot, PermissionRequest, ReviewBatchSubmission } from "@hitch/protocol";
+import type { OrchestrationTask, OrchestratorSnapshot, WorkerDelivery, WorkerGate, DiffFile, NodeAgentSlotConfig, NodeSettingsSnapshot, PermissionRequest, ReviewBatchSubmission } from "@hitch/protocol";
 import { App } from "../src/App";
 import { openNewChatDraft, openThreadInWorkspace } from "./testHelpers";
 
@@ -65,6 +65,7 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
     "bot.mind_history": ({ bot_id }: { bot_id: string }) => ({ bot_id, session_frozen: false, commits: [] }),
     "takeover.list": [],
     "turn.continuation_list": { continuations: [] },
+    "orchestrator.tasks_list": ({ parent_thread_id }: { parent_thread_id: string }) => ({ parent_thread_id, hold: false, tasks: [], runs: [] }),
     "thread.queue_list": ({ thread_id }: { thread_id: string }) => ({ thread_id, items: [] }),
     "quota.status_get": ({ target_node_id }: { target_node_id: string }) => quota(target_node_id),
     "hosts.list": { local_node_id: "local", local_display_name: "Local", servers: [], ssh_targets: [] },
@@ -94,7 +95,7 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
       const reply = replies[method];
       const result = typeof reply === "function" ? reply(params) : reply;
       function respond(value: unknown) {
-        const body = value instanceof Error ? { error: { code: 409, message: value.message } } : { result: value };
+        const body = value instanceof Error ? { error: { code: "code" in value ? value.code : 409, message: value.message } } : { result: value };
         socket.onmessage!({ data: JSON.stringify({ jsonrpc: "2.0", id, ...body }) });
       }
       if (result instanceof Promise) void result.then(respond);
@@ -1131,7 +1132,7 @@ it("routes remote Shell tabs, reload, detach, shell menu and enabled Worker choi
   expect(within(screen.getByLabelText("会话标签")).getByText("zsh")).toBeTruthy();
   cleanup();
   const { calls, replies } = await mount(false, undefined, [], { ...initial,
-    "pty.kill": null,
+    "pty.kill": { pty_id: "p", exit_code: null },
     "pty.list": ({ target_node_id }: { target_node_id: string }) => target_node_id === "remote" ? [shell] : [] });
   await waitFor(() => expect(calls).toContainEqual(attach));
   await click("关闭 zsh");
@@ -3030,30 +3031,7 @@ it("Orca surfaces approval errors in zen mode after hiding Diff", async () => {
   expect(screen.getByRole("alert").textContent).toContain("审批失败");
 });
 
-it.each([["MacIntel", "新建标签页"], ["Win32", "更多操作"]])(
-  "dismisses the open menu on %s before restoring xterm focus from %s", async (platform, trigger) => {
-    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
-    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
-    await Promise.all([mount(false, undefined, [], {
-      "pty.spawn": tui, "pty.attach": { ...tui, snapshot_base64: "" },
-    }), import("../src/TerminalSession")]);
-    await click("Pi TUI");
-    await waitFor(() => expect(document.querySelector(".session-pane .xterm-helper-textarea")).toBeTruthy());
-    const input = document.querySelector(".session-pane .xterm-helper-textarea")!;
-    await click("切换到对话视图");
-    await click("Split Right");
-    await click(trigger);
-    const menu = screen.getByRole("menu");
-    const keys = { code: "Backslash", key: "|", shiftKey: true, metaKey: platform === "MacIntel", ctrlKey: platform !== "MacIntel" };
-    fireEvent.keyDown(menu, { ...keys, altKey: true });
-    expect(screen.getByRole("menu")).toBe(menu);
-    fireEvent.keyDown(menu, keys);
-    expect(screen.queryByRole("menu")).toBeNull();
-    expect(document.activeElement).toBe(input);
-  },
-);
-
-it("switches back to the same xterm and draft through the segments and Composer in split view", async () => {
+it("opens the manual picker from Composer even with a live TUI and keeps its xterm attached", async () => {
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   const [{ calls }] = await Promise.all([mount(false, undefined, [], {
     "pty.spawn": tui, "pty.attach": { ...tui, snapshot_base64: "" },
@@ -3061,25 +3039,321 @@ it("switches back to the same xterm and draft through the segments and Composer 
   await click("Pi TUI");
   await waitFor(() => expect(calls).toContainEqual({ method: "pty.attach",
     params: { pty_id: "p", target_node_id: "local", last_byte_offset: 0 } }));
-  const input = document.querySelector(".session-pane .xterm-helper-textarea")!;
-  expect(input).toBeTruthy();
-  await click("切换到对话视图");
-  expect(input.closest(".session-pane")?.hasAttribute("hidden")).toBe(true);
-  expect(calls.some(c => c.method === "thread.create")).toBe(false);
-  typeIn("消息", "保留草稿");
-  await click("打开终端模式");
-  expect(document.activeElement).toBe(input);
-  expect(input.closest(".session-pane")?.hasAttribute("hidden")).toBe(false);
-  (input as HTMLElement).blur();
-  await click("切换到终端视图");
-  expect(document.activeElement).toBe(input);
+  await click("新建标签页");
+  fireEvent.click(screen.getByRole("menuitem", { name: "新建 Agent 对话" }));
   await click("Split Right");
-  await click("切换到对话视图");
-  expect(screen.getByDisplayValue("保留草稿")).toBe(document.activeElement);
-  await click("更多操作");
-  await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: /切换到终端模式/ })); });
+  typeIn("消息", "保留草稿");
+  await click("选择终端或 TUI Agent");
+  const dialog = screen.getByRole("dialog", { name: "选择终端或 TUI Agent" });
+  expect(within(dialog).getByRole("button", { name: "普通终端 (Shell)" })).toBeTruthy();
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  expect(screen.getByDisplayValue("保留草稿")).toBeTruthy();
   expect(screen.getByLabelText("Split Right").getAttribute("aria-pressed")).toBe("true");
-  expect(document.activeElement).toBe(input);
   expect(calls.filter(c => ["pty.spawn", "pty.attach", "pty.detach"].includes(c.method)).map(c => c.method))
     .toEqual(["pty.spawn", "pty.attach"]);
+});
+
+const parent = { parent_thread_id: "t", target_node_id: "local" };
+const update = { parent_thread_id: "t", origin_node_id: "local" };
+const gate: WorkerGate = {
+  node_id: "remote", adapter: { slot: "codex" }, request_id: "q1", content_id: "content-1",
+  dispatch_id: "d1", run_id: "r1", kind: "question", requires_human: true, request_version: 1,
+  action: "选择环境", impact: "测试环境", summary: "使用哪个分区？", options: [], expires_at_ms: 4_000_000_000_000,
+};
+const task: OrchestrationTask = {
+  parent_thread_id: "t", task_id: "build", dispatch_id: "d1", run_id: "r1", node_id: "remote",
+  adapter: { slot: "codex" }, target_mount_id: "mnt", deps: ["setup"], status: "dispatched",
+  reachability: "reachable", reason: null, attempt: 1, failure_streak: 0, circuit_broken: false,
+  summary: "已检查依赖", delivery_mode: "keep_worktree", delivery: null, previous_deliveries: [],
+  pending_gate: null, last_answer: null,
+};
+
+function panelData(...tasks: OrchestrationTask[]): OrchestratorSnapshot {
+  return { parent_thread_id: "t", hold: false, tasks, runs: tasks.map(t => ({
+    run_id: t.run_id, thread_id: t.dispatch_id, parent_thread_id: t.parent_thread_id, adapter: t.adapter,
+    node_id: t.node_id, depth: 1, profile_id: null, status: "running", report: null, workspace_path: null,
+    pending_question: null, created_at_ms: 1, updated_at_ms: 2,
+  })) };
+}
+
+async function mountParent(data: OrchestratorSnapshot) {
+  const result = await mount(false, undefined, [], {
+    ...remoteReplies, "inbox.list": [], "thread.subscribe": [], "orchestrator.tasks_list": data,
+    "thread.list": ["t", "other"].map(thread_id => ({
+      thread_id, origin_node_id: "local", thread_kind: "direct", adapter: { slot: "codex" }, workspace_path: "/example",
+    })),
+  });
+  await click("Codex · t");
+  return result;
+}
+
+const expandPanel = () => fireEvent.click(screen.getByRole("button", { name: /^子任务 / }));
+
+it("shows only tasks or Hold, projects delivery and liveness, and targets the parent for writes", async () => {
+  const { calls, push, replies } = await mountParent(panelData());
+  expect(screen.queryByRole("region", { name: "子任务" })).toBeNull();
+  expect(calls).toContainEqual({ method: "orchestrator.tasks_list", params: parent });
+  const delivery: WorkerDelivery = {
+    exec_node_id: "remote", run_id: "r1", mount_id: "mnt", branch: "work/one", retained: true,
+    worktree_path_ref: "tree-one", baseline_sha: null, commit_sha: null, verified: false, omitted: [], artifact: null,
+  };
+  const data = panelData({ ...task, delivery },
+    { ...task, task_id: "diff", run_id: "r2", dispatch_id: "d2", reachability: "unverifiable", delivery_mode: "patch",
+      delivery: { ...delivery, run_id: "r2", baseline_sha: "base-2", omitted: [{ path: "large.bin", reason: "size" }],
+        artifact: { artifact_id: "art-2", issue_id: null, thread_id: "t", origin_node_id: "remote", file_name: "diff.patch",
+          mime_type: "text/plain", byte_size: 14, sha256_hex: "a".repeat(64), created_at_ms: 9 } } },
+    { ...task, task_id: "save", run_id: "r3", dispatch_id: "d3", status: "failed", circuit_broken: true, delivery_mode: "commit",
+      delivery: { ...delivery, run_id: "r3", baseline_sha: "base-3", commit_sha: "sha-3", verified: true } },
+    { ...task, task_id: "lost", run_id: "r4", dispatch_id: "d4", reachability: "unreachable" });
+  replies["orchestrator.tasks_list"] = data;
+  await act(async () => push("event.orchestrator_updated", update));
+  expandPanel();
+  const panel = screen.getByRole("region", { name: "子任务" });
+  for (const s of ["DevBox", "Codex", "setup", "dispatched", "running", "circuit_broken", "无法核实", "unreachable",
+    "已检查依赖", "keep_worktree", "work/one", "mnt", "tree-one", "patch", "base-2", "art-2", "未通过校验",
+    "large.bin", "commit", "base-3", "sha-3"]) expect(panel.textContent).toContain(s);
+  for (const label of ["取消 diff", "取消 lost"]) expect(screen.getByRole<HTMLButtonElement>("button", { name: label }).disabled).toBe(true);
+  expect(screen.queryByRole("button", { name: "取消 save" })).toBeNull();
+  replies["orchestrator.hold_set"] = replies["orchestrator.tasks_list"] = { ...data, hold: true };
+  await click("急停");
+  expect(calls).toContainEqual({ method: "orchestrator.hold_set", params: { ...parent, hold: true } });
+  expandPanel();
+  expect(calls.filter(c => c.method === "orchestrator.hold_set")).toHaveLength(1);
+  expandPanel();
+  replies["orchestrator.task_cancel"] = { cancelled: true };
+  replies["orchestrator.tasks_list"] = { ...panelData(), hold: true };
+  await click("取消 build");
+  expect(calls).toContainEqual({ method: "orchestrator.task_cancel", params: { ...parent, dispatch_id: "d1", run_id: "r1" } });
+  replies["orchestrator.hold_set"] = replies["orchestrator.tasks_list"] = panelData();
+  await click("恢复");
+  expect(calls).toContainEqual({ method: "orchestrator.hold_set", params: { ...parent, hold: false } });
+  expect(screen.queryByRole("region", { name: "子任务" })).toBeNull();
+});
+
+it("isolates Ask drafts by content and submits an exact answer or a single permission decision", async () => {
+  const { calls, push, replies } = await mountParent(panelData({ ...task, pending_gate: gate }));
+  expect(screen.getByText("1 待决策")).toBeTruthy();
+  expandPanel();
+  expect(screen.getByText("业务提问")).toBeTruthy();
+  typeIn("答复", "旧答案");
+  await act(async () => push("event.orchestrator_updated", update));
+  expect(screen.getByLabelText<HTMLTextAreaElement>("答复").value).toBe("旧答案");
+  const replace = async (card: WorkerGate) => {
+    replies["orchestrator.tasks_list"] = panelData({ ...task, pending_gate: card });
+    await act(async () => push("event.orchestrator_updated", update));
+  };
+  await replace({ ...gate, content_id: "content-2", summary: "更新后使用哪个分区？" });
+  expect(screen.getByLabelText<HTMLTextAreaElement>("答复").value).toBe("");
+  typeIn("答复", "东区");
+  replies["orchestrator.gate_resolve"] = { resolved: true };
+  await click("提交答复");
+  const scope = { ...parent, run_id: "r1", dispatch_id: "d1", request_id: "q1" };
+  expect(calls.findLast(c => c.method === "orchestrator.gate_resolve")?.params).toEqual({
+    ...scope, content_id: "content-2", decision: "reply", reply: "东区",
+  });
+  await replace({ ...gate, content_id: "content-3", options: ["东", "西"] });
+  expect(screen.queryByLabelText("答复")).toBeNull();
+  fireEvent.click(screen.getByLabelText("西"));
+  await click("提交答复");
+  expect(calls.findLast(c => c.method === "orchestrator.gate_resolve")?.params).toEqual({
+    ...scope, content_id: "content-3", decision: "reply", reply: "西",
+  });
+  await replace({ ...gate, content_id: "permission-1", kind: "permission", request_id: "approve",
+    action: "写入配置", impact: "仅影响隔离分支", options: ["allow_once", "reject_once"] });
+  expect(screen.getByText("权限审批")).toBeTruthy();
+  expect(screen.getByText(/仅影响隔离分支/)).toBeTruthy();
+  let finish!: (v: unknown) => void;
+  replies["orchestrator.gate_resolve"] = new Promise(resolve => { finish = resolve; });
+  await click("拒绝本次");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "允许本次" }).disabled).toBe(true);
+  await click("拒绝本次");
+  expect(calls.filter(c => c.method === "orchestrator.gate_resolve").slice(2)).toEqual([
+    { method: "orchestrator.gate_resolve", params: {
+      ...scope, request_id: "approve", content_id: "permission-1", decision: "reject_once",
+    } },
+  ]);
+  replies["orchestrator.tasks_list"] = panelData({ ...task, last_answer: "reject_once" });
+  await act(async () => finish({ resolved: true }));
+  expect(screen.queryByText("权限审批")).toBeNull();
+  expect(screen.getByText(/上次答复/).textContent).toContain("reject_once");
+});
+
+it.each([[409, "过期"], [403, "权限"], [404, "离线"]] as const)("shows %i and reconciles a failed decision", async (code, message) => {
+  const { calls, replies } = await mountParent(panelData({ ...task, pending_gate: gate }));
+  expandPanel();
+  const panel = screen.getByRole("region", { name: "子任务" });
+  panel.scrollTop = 300;
+  typeIn("答复", "待核实");
+  replies["orchestrator.gate_resolve"] = Object.assign(new Error("rejected"), { code });
+  replies["orchestrator.tasks_list"] = panelData({ ...task, pending_gate: { ...gate, content_id: "new", summary: "新问题" } });
+  await click("提交答复");
+  expect(screen.getByRole("alert").textContent).toContain(message);
+  expect(panel.scrollTop).toBe(0);
+  expect(screen.getByText("新问题")).toBeTruthy();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("答复").value).toBe("");
+  expect(calls.at(-1)).toEqual({ method: "orchestrator.tasks_list", params: parent });
+});
+
+it("ignores other origins, late reads after switching parents, and reconciles after reconnect", async () => {
+  const { calls, replies, push, socket } = await mountParent(panelData(task));
+  let stale!: (v: unknown) => void;
+  replies["orchestrator.tasks_list"] = new Promise(resolve => { stale = resolve; });
+  push("event.orchestrator_updated", { ...update, origin_node_id: "other" });
+  push("event.orchestrator_updated", { ...update, parent_thread_id: "other" });
+  expect(calls.filter(c => c.method === "orchestrator.tasks_list")).toEqual([{ method: "orchestrator.tasks_list", params: parent }]);
+  push("event.orchestrator_updated", update);
+  replies["orchestrator.tasks_list"] = { ...panelData(), parent_thread_id: "other" };
+  await click("Codex · other");
+  await act(async () => stale(panelData({ ...task, pending_gate: gate })));
+  expect(screen.queryByRole("region", { name: "子任务" })).toBeNull();
+  replies["orchestrator.tasks_list"] = { ...panelData(), parent_thread_id: "other", hold: true };
+  vi.useFakeTimers();
+  act(() => socket.onclose!());
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
+  vi.useRealTimers();
+  expandPanel();
+  expect(screen.getByRole("button", { name: "恢复" })).toBeTruthy();
+  expect(calls.findLast(c => c.method === "orchestrator.tasks_list")?.params).toEqual({ ...parent, parent_thread_id: "other" });
+});
+
+it("routes a mounted parent to its owner and never replaces a newer gate with an older read", async () => {
+  const thread_id = "chat_local_remote_t";
+  const scope = { parent_thread_id: thread_id, target_node_id: "remote" };
+  const card = { ...gate, node_id: "local", kind: "permission" as const, options: ["reject_once"] };
+  const data = { ...panelData({ ...task, node_id: "local", parent_thread_id: thread_id, pending_gate: card }),
+    parent_thread_id: thread_id };
+  const { calls, replies, push } = await mount(false, undefined, [], {
+    ...remoteReplies, "thread.subscribe": [], "inbox.list": [], "orchestrator.tasks_list": data,
+    "thread.list": [{ thread_id, origin_node_id: "remote", thread_kind: "direct", adapter: { slot: "codex" }, workspace_path: "/example" }],
+  });
+  await click("Codex · chat_loc");
+  expect(calls).toContainEqual({ method: "orchestrator.tasks_list", params: scope });
+  expandPanel();
+  expect(screen.queryByRole("button", { name: "允许本次" })).toBeNull();
+  typeIn("理由草稿", "仅供核对");
+  const notify = () => push("event.orchestrator_updated", { parent_thread_id: thread_id, origin_node_id: "remote" });
+  let stale!: (data: unknown) => void;
+  replies["orchestrator.tasks_list"] = new Promise(resolve => { stale = resolve; });
+  notify();
+  replies["orchestrator.tasks_list"] = { ...data, tasks: data.tasks.map(t => ({
+    ...t, pending_gate: { ...card, summary: "再次确认", content_id: "replaced" },
+  })) };
+  await act(async () => notify());
+  await act(async () => stale(data));
+  expect(screen.getByText("再次确认")).toBeTruthy();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("理由草稿").value).toBe("");
+  typeIn("理由草稿", "保留在本机");
+  replies["orchestrator.gate_resolve"] = { resolved: false };
+  await click("拒绝本次");
+  expect(calls.findLast(c => c.method === "orchestrator.gate_resolve")?.params).toEqual({
+    ...scope, dispatch_id: "d1", run_id: "r1", request_id: "q1", content_id: "replaced", decision: "reject_once",
+  });
+  expect(screen.getByRole("alert").textContent).toContain("未能确认");
+  expect(screen.getByText("再次确认")).toBeTruthy();
+  replies["orchestrator.tasks_list"] = Object.assign(new Error("denied"), { code: 403 });
+  await act(async () => notify());
+  expect(screen.queryByText("再次确认")).toBeNull();
+  expect(screen.getByRole("alert").textContent).toContain("权限");
+});
+
+it("locks offline controls, restores the latest parent on reconnect and opens only the known execution device", async () => {
+  const { socket, replies, calls } = await mountParent(panelData({ ...task, pending_gate: gate }));
+  expandPanel();
+  typeIn("答复", "草稿");
+  vi.useFakeTimers();
+  act(() => socket.onclose!());
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "提交答复" }).disabled).toBe(true);
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "取消 build" }).disabled).toBe(true);
+  expect(screen.getByText(/宿主离线/)).toBeTruthy();
+  replies["orchestrator.tasks_list"] = panelData({ ...task, pending_gate: { ...gate, content_id: "fresh" } });
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
+  vi.useRealTimers();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("答复").value).toBe("");
+  expect(calls.some(c => c.method === "orchestrator.gate_resolve")).toBe(false);
+  fireEvent.click(screen.getByText(/运行详情/));
+  await click("查看设备 DevBox");
+  expect(calls).toContainEqual({ method: "node.settings_get", params: { target_node_id: "remote" } });
+  expect(screen.getByText("Worker Profiles")).toBeTruthy();
+});
+
+it("prevents cross-run answers and only offers cancellation for active tasks", async () => {
+  const { replies, push, calls } = await mountParent(panelData({ ...task, pending_gate: gate }));
+  expandPanel();
+  typeIn("答复", "原任务的草稿");
+  const next = { ...task, dispatch_id: "d2", run_id: "r2", task_id: "lint" };
+  replies["orchestrator.tasks_list"] = panelData({ ...next, pending_gate: gate });
+  await act(async () => push("event.orchestrator_updated", update));
+  expect(screen.getByLabelText<HTMLTextAreaElement>("答复").value).toBe("");
+  typeIn("答复", "与当前 Run 不匹配");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "提交答复" }).disabled).toBe(true);
+  const list = (["blocked", "ready", "cancelled", "succeeded"] as const).map((status, i) => ({
+    ...task, task_id: status, status, dispatch_id: "dispatch-" + i, run_id: "run-" + i,
+  }));
+  replies["orchestrator.tasks_list"] = panelData(...list);
+  await act(async () => push("event.orchestrator_updated", update));
+  for (const status of ["blocked", "ready"]) {
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "取消 " + status }).disabled).toBe(false);
+  }
+  for (const status of ["cancelled", "succeeded"]) {
+    expect(screen.queryByRole("button", { name: "取消 " + status })).toBeNull();
+  }
+  expect(calls.filter(c => c.method === "orchestrator.gate_resolve")).toEqual([]);
+});
+
+it("keeps a focused draft while reconciling a notification and enforces the UTF-8 reply limit", async () => {
+  const { replies, push } = await mountParent(panelData({ ...task, pending_gate: gate }));
+  expandPanel();
+  const answer = screen.getByLabelText<HTMLTextAreaElement>("答复");
+  answer.focus();
+  typeIn("答复", "答".repeat(2731));
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "提交答复" }).disabled).toBe(true);
+  let finish!: (value: unknown) => void;
+  replies["orchestrator.tasks_list"] = new Promise(resolve => { finish = resolve; });
+  push("event.orchestrator_updated", update);
+  expect(answer.disabled).toBe(false);
+  await act(async () => finish(panelData({ ...task, pending_gate: gate })));
+  expect(document.activeElement).toBe(answer);
+  typeIn("答复", "答".repeat(2730));
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "提交答复" }).disabled).toBe(false);
+});
+
+it("cancels unstarted work on Hold at the parent and trusts its latest execution link evidence", async () => {
+  const { calls, replies, push } = await mount(false, undefined, [], {
+    ...remoteReplies, "hosts.list": { ...hosts, servers: [{ ...server, online: false }] },
+    "thread.subscribe": [], "inbox.list": [],
+    "thread.list": [{ thread_id: "t", origin_node_id: "local", thread_kind: "direct", adapter: { slot: "codex" } }],
+    "orchestrator.tasks_list": { ...panelData({ ...task, status: "ready" }), hold: true },
+    "orchestrator.task_cancel": { cancelled: true },
+  });
+  await click("Codex · t");
+  expandPanel();
+  replies["orchestrator.tasks_list"] = panelData({ ...task, reachability: "unreachable", pending_gate: gate });
+  await click("取消 build");
+  expect(calls).toContainEqual({ method: "orchestrator.task_cancel", params: { ...parent, dispatch_id: "d1", run_id: "r1" } });
+  typeIn("答复", "确认");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "提交答复" }).disabled).toBe(true);
+  replies["orchestrator.tasks_list"] = panelData({ ...task, pending_gate: gate });
+  await act(async () => push("event.orchestrator_updated", update));
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "提交答复" }).disabled).toBe(false);
+});
+
+it("recovers missed Mesh updates for an empty remote panel without a WebSocket reconnect", async () => {
+  const thread_id = "chat_local_remote_mesh";
+  const empty = { ...panelData(), parent_thread_id: thread_id };
+  const { replies } = await mount(false, undefined, [], {
+    ...remoteReplies, "thread.subscribe": [], "inbox.list": [], "orchestrator.tasks_list": empty,
+    "thread.list": [{ thread_id, origin_node_id: "remote", thread_kind: "direct", adapter: { slot: "codex" } }],
+  });
+  vi.useFakeTimers();
+  await click("Codex · chat_loc");
+  expect(screen.queryByRole("region", { name: "子任务" })).toBeNull();
+  replies["orchestrator.tasks_list"] = { ...empty, hold: true };
+  await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+  expect(screen.getByRole("button", { name: "恢复" })).toBeTruthy();
+  replies["orchestrator.tasks_list"] = Object.assign(new Error("offline"), { code: 404 });
+  await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "恢复" }).disabled).toBe(true);
+  replies["orchestrator.tasks_list"] = empty;
+  await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+  expect(screen.queryByRole("region", { name: "子任务" })).toBeNull();
 });

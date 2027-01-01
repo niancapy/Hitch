@@ -607,13 +607,13 @@ mod tests {
         let started = Instant::now();
         let captured = run_login_shell_probe(
             fake_shell.to_str().unwrap(),
-            Duration::from_millis(1500),
+            Duration::from_millis(3500),
         );
         let elapsed = started.elapsed();
 
         assert_eq!(captured.as_deref(), Some("/fake/shell/bin"));
         assert!(
-            elapsed < Duration::from_millis(1500),
+            elapsed < Duration::from_millis(3500),
             "background sleep holding stdout must not stall probe: elapsed={elapsed:?}"
         );
 

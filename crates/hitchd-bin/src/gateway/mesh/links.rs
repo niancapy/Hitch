@@ -2,6 +2,7 @@
 //! both ends of every local forwarding task, including paths through that peer.
 //! Oplog pages use internal mesh events and never enter the browser RPC surface.
 use super::*;
+use crate::gateway::orchestration::direct::PanelChange;
 use hitchd_mesh::{
     oplog::{MeshOpRecord, VersionVector},
     relay::LinkEpoch,
@@ -23,6 +24,8 @@ struct Link {
     path: LinkEpoch,
     epoch: u64,
     lifetime: watch::Sender<()>,
+    pending_removals: HashMap<PtySessionId, u8>,
+    pty_previews: HashMap<uuid::Uuid, (PtySessionId, tokio::time::Instant)>,
 }
 
 impl Links {
@@ -32,6 +35,8 @@ impl Links {
             path,
             epoch: self.next_epoch,
             lifetime: watch::channel(()).0,
+            pending_removals: HashMap::new(),
+            pty_previews: HashMap::new(),
         };
         self.active.entry(peer).insert_entry(link).into_mut()
     }
@@ -75,6 +80,78 @@ impl Mesh {
         }
     }
 
+    // A retained terminal can finish replay before the preview request arrives.
+    pub(in crate::gateway) fn grant_pty_preview(
+        &self,
+        peer: &NodeId,
+        epoch: u64,
+        key: uuid::Uuid,
+        id: &PtySessionId,
+        until: tokio::time::Instant,
+    ) {
+        let mut links = self.links.lock().unwrap();
+        if let Some(link) = links.active.get_mut(peer).filter(|l| l.epoch == epoch) {
+            let grants = &mut link.pty_previews;
+            grants.insert(key, (id.clone(), until));
+            if grants.len() > pty::MAX_VIEWS
+                && let Some(oldest) = grants
+                    .iter()
+                    .min_by_key(|(_, (_, end))| *end)
+                    .map(|(k, _)| *k)
+            {
+                grants.remove(&oldest);
+            }
+        }
+    }
+
+    pub(in crate::gateway) fn take_pty_preview(
+        &self,
+        peer: &NodeId,
+        epoch: u64,
+        key: uuid::Uuid,
+        id: &PtySessionId,
+    ) -> bool {
+        let mut links = self.links.lock().unwrap();
+        let Some(link) = links.active.get_mut(peer).filter(|l| l.epoch == epoch) else {
+            return false;
+        };
+        let grants = &mut link.pty_previews;
+        grants.get(&key).is_some_and(|(pty, _)| pty == id)
+            && grants
+                .remove(&key)
+                .is_some_and(|(_, end)| tokio::time::Instant::now() < end)
+    }
+
+    pub(in crate::gateway) fn publish_pty_removal(
+        &self,
+        id: &PtySessionId,
+        caller: Option<&NodeId>,
+    ) {
+        for link in self.links.lock().unwrap().active.values_mut() {
+            link.pty_previews.retain(|_, (pty, _)| pty != id);
+        }
+        // The requesting gateway publishes from the validated RPC reply.
+        let Ok(peers) = self.peers.list_peers() else {
+            return;
+        };
+        for peer in peers {
+            let node = &peer.peer_node_id;
+            if Some(node) == caller || self.link(node).is_err() {
+                continue;
+            }
+            if let Some(link) = self.links.lock().unwrap().active.get_mut(node) {
+                // Older peers cannot acknowledge. Bound retries to four sync intervals.
+                link.pending_removals.insert(id.clone(), 4);
+                self.send_pty_removal(node, id);
+            }
+        }
+    }
+
+    fn send_pty_removal(&self, node: &NodeId, id: &PtySessionId) {
+        let hint = MeshFrame::Event(serde_json::json!({"pty_removed": id}));
+        let _ = self.router.route_binary_stream(node, hint);
+    }
+
     pub(in crate::gateway) fn link(&self, peer: &NodeId) -> RpcResult<(u64, watch::Receiver<()>)> {
         let mut links = self.links.lock().unwrap();
         let path = self.router.link_epoch(peer).map_err(mesh_error)?;
@@ -105,6 +182,7 @@ impl Mesh {
         let mut chats = state.hub.remote_changes.subscribe();
         let mut approvals = state.inbox.updates.subscribe();
         let mut previous = std::collections::HashSet::new();
+        let mut panel_epochs = HashMap::new();
         let peers = self.peers.list_peers().map_err(std::io::Error::other)?;
         let targets = SshConfigScanner::open(&state.data_dir(), &state.hub.storage)
             .and_then(|scanner| scanner.list_ssh_targets())
@@ -142,6 +220,7 @@ impl Mesh {
         let mut shutdown = self.shutdown.subscribe();
         tokio::spawn(async move {
             let mut sync = interval(Duration::from_secs(15));
+            let mut recent_removals = std::collections::VecDeque::new();
             loop {
                 tokio::select! {
                     _ = shutdown.changed() => break,
@@ -161,6 +240,9 @@ impl Mesh {
                                     continue;
                                 };
                                 for peer in peers {
+                                    if state.resync_worker_panels(&peer.peer_node_id).is_err() {
+                                        eprintln!("Worker panel resync failed");
+                                    }
                                     let hint = MeshFrame::Event(serde_json::json!({"chat_resync":true}));
                                     let _ = state.mesh.router.route_binary_stream(&peer.peer_node_id, hint);
                                 }
@@ -185,6 +267,19 @@ impl Mesh {
                         mesh.links.lock().unwrap().active.retain(|id, link| {
                             mesh.router.link_epoch(id).is_ok_and(|path| path == link.path)
                         });
+                        if let Ok(peers) = mesh.peers.list_peers() {
+                            let mut current = HashMap::new();
+                            for peer in peers {
+                                let node = peer.peer_node_id;
+                                let Ok(epoch) = mesh.router.link_epoch(&node) else { continue };
+                                if panel_epochs.get(&node) != Some(&epoch)
+                                    && state.resync_worker_panels(&node).is_err() {
+                                    eprintln!("Worker panel resync failed");
+                                }
+                                current.insert(node, epoch);
+                            }
+                            panel_epochs = current;
+                        }
                         if state.bots_enabled { state.sync_groups(); }
                     }
                     _ = sync.tick() => {
@@ -193,7 +288,13 @@ impl Mesh {
                         if !previous.is_empty() {
                             state.mesh.publish_approvals(&approvals.borrow_and_update(), &mut previous);
                         }
-                        for (peer, link) in &state.mesh.links.lock().unwrap().active {
+                        for (peer, link) in &mut state.mesh.links.lock().unwrap().active {
+                            link.pty_previews.retain(|_, (_, end)| tokio::time::Instant::now() < *end);
+                            link.pending_removals.retain(|id, remaining| {
+                                state.mesh.send_pty_removal(peer, id);
+                                *remaining -= 1;
+                                *remaining > 0
+                            });
                             if link.path.via.is_none() && state.oplog_sync(peer, None).is_err() {
                                 eprintln!("Mesh oplog exchange failed");
                             }
@@ -211,6 +312,7 @@ impl Mesh {
                                     continue;
                                 };
                                 for peer in peers {
+                                    let _ = state.dispatch.updates.send(PanelChange::Resync(peer.peer_node_id.clone()));
                                     let _ = state.mesh.chat_changes.send(ChatChange::Resync(peer.peer_node_id));
                                 }
                                 continue;
@@ -221,6 +323,54 @@ impl Mesh {
                             let Some(state) = owner.upgrade() else { break };
                             if let Err(err) = state.receive_group_message(route, msg.clone()) {
                                 eprintln!("Group message rejected or awaiting metadata ({})",err.code);
+                            }
+                            continue;
+                        }
+                        if let Some(id) = value.get("pty_removed").or_else(|| value.get("pty_removed_ack")).and_then(Value::as_str) {
+                            let Some(state) = owner.upgrade() else { break };
+                            let mesh = &state.mesh;
+                            let peer = &route.origin_node_id;
+                            if !(1..=pty::MAX_ID).contains(&id.len())
+                                || !(route.is_direct() || route.is_origin_verified())
+                                || !mesh.peers.get_peer(peer).is_ok_and(|peer| peer.is_some()) {
+                                continue;
+                            }
+                            let id = PtySessionId(id.to_owned());
+                            if value.get("pty_removed").is_none() {
+                                if let Some(link) = mesh.links.lock().unwrap().active.get_mut(peer) {
+                                    link.pending_removals.remove(&id);
+                                }
+                                continue;
+                            }
+                            let ack = MeshFrame::Event(serde_json::json!({"pty_removed_ack":id}));
+                            let _ = mesh.router.reply_stream(&route, ack);
+                            let event = PtyRemovedNotification { origin_node_id:peer.clone(), pty_id:id };
+                            if !recent_removals.contains(&event) {
+                                if recent_removals.len() == 256 {
+                                    recent_removals.pop_front();
+                                }
+                                recent_removals.push_back(event.clone());
+                                let _ = state.removals.send(RpcEvent::PtyRemoved(event));
+                            }
+                            continue;
+                        }
+                        if let Some(id) = value.get("chat_deleted").and_then(Value::as_str) {
+                            let Some(state) = owner.upgrade() else { break };
+                            let thread = ThreadId(id.to_owned());
+                            if (route.is_direct() || route.is_origin_verified())
+                                && state.chat_owner(&thread).as_ref() == Some(&route.origin_node_id) {
+                                state.thread_deleted(&route.origin_node_id,&thread);
+                            }
+                            continue;
+                        }
+                        if let Some(id) = value.get("orchestrator_updated").and_then(Value::as_str) {
+                            let Some(state) = owner.upgrade() else { break };
+                            let parent_thread_id = ThreadId(id.to_owned());
+                            if (route.is_direct() || route.is_origin_verified())
+                                && state.chat_owner(&parent_thread_id).as_ref() == Some(&route.origin_node_id)
+                                && state.mesh.peers.get_peer(&route.origin_node_id).ok().flatten().is_some() {
+                                let event = OrchestratorUpdatedNotification {parent_thread_id,origin_node_id:route.origin_node_id};
+                                let _ = state.dispatch.updates.send(PanelChange::Updated(event));
                             }
                             continue;
                         }
@@ -236,7 +386,11 @@ impl Mesh {
                         }
                         if value.get("chat_resync").and_then(Value::as_bool) == Some(true) {
                             let Some(state) = owner.upgrade() else { break };
-                            if route.is_direct() || route.is_origin_verified() {
+                            if (route.is_direct() || route.is_origin_verified())
+                                && state.mesh.peers.get_peer(&route.origin_node_id).is_ok_and(|p| p.is_some()) {
+                                if state.resync_worker_panels(&route.origin_node_id).is_err() {
+                                    eprintln!("Worker panel resync failed");
+                                }
                                 let _ = state.mesh.chat_changes.send(ChatChange::Resync(route.origin_node_id));
                             }
                             continue;

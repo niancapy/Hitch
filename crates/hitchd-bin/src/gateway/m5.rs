@@ -420,6 +420,12 @@ impl GatewayState {
                 }
                 let call: RpcCall =
                     serde_json::from_value(req["call"].clone()).map_err(|_| invalid())?;
+                if matches!(call, RpcCall::OrchestratorTasksList(_) | RpcCall::OrchestratorHoldSet(_) | RpcCall::OrchestratorGateResolve(_) | RpcCall::OrchestratorTaskCancel(_) | RpcCall::MeshHandoff(_) | RpcCall::WorkspaceHandoff(_) | RpcCall::PtyExportExcerpt(_)) {
+                    return Err(error(403, "Manual interaction required"));
+                }
+                if matches!(call, RpcCall::PtyRemove(_) | RpcCall::ThreadDelete(_)) {
+                    return Err(error(403, "Session deletion requires a human controller"));
+                }
                 if let RpcCall::ThreadPrompt(p) = call {
                     return state.incoming_bot_prompt(&route, p).await;
                 }
