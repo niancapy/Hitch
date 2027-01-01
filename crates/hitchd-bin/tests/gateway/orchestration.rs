@@ -63,10 +63,16 @@ struct Turn {
     tools: Value,
     prompt: String,
     finish: oneshot::Sender<()>,
+    shutdown_gate: Option<Arc<tokio::sync::Notify>>,
     root: std::path::PathBuf,
 }
 struct Capture(mpsc::UnboundedSender<Turn>);
-struct Agent(mpsc::UnboundedSender<Turn>, Value, std::path::PathBuf);
+struct Agent(
+    mpsc::UnboundedSender<Turn>,
+    Value,
+    std::path::PathBuf,
+    Option<Arc<tokio::sync::Notify>>,
+);
 
 #[async_trait]
 impl EndpointSpawner for Capture {
@@ -93,6 +99,8 @@ impl EndpointSpawner for Capture {
             self.0.clone(),
             config.mcp_servers.into_iter().next().unwrap_or_default(),
             config.workspace_root,
+            (config.model.as_deref() == Some("gated-shutdown"))
+                .then(|| Arc::new(tokio::sync::Notify::new())),
         )))
     }
 }
@@ -116,6 +124,7 @@ impl AcpEndpoint for Agent {
                 .send(Turn {
                     tools: self.1.clone(),
                     root: self.2.clone(),
+                    shutdown_gate: self.3.clone(),
                     prompt: text.to_owned(),
                     finish
                 })
@@ -123,10 +132,12 @@ impl AcpEndpoint for Agent {
         );
         let _ = rx.await;
         Ok(AcpTurnResult {
-            stop_reason: if text == "abort" {
-                AcpStopReason::Cancelled
-            } else {
-                AcpStopReason::EndTurn
+            stop_reason: match text {
+                "abort" => AcpStopReason::Cancelled,
+                "error" => AcpStopReason::Error {
+                    message: "terminal error".into(),
+                },
+                _ => AcpStopReason::EndTurn,
             },
             final_text: "fallback".into(),
         })
@@ -141,6 +152,9 @@ impl AcpEndpoint for Agent {
         Ok(())
     }
     async fn shutdown(self: Box<Self>) -> Result<(), AcpError> {
+        if let Some(gate) = self.3 {
+            gate.notified().await;
+        }
         Ok(())
     }
 }
@@ -375,15 +389,10 @@ async fn worker_hold_busy_and_merged_system_turn() {
     );
 }
 
-#[tokio::test]
-async fn worker_remote_reconnect_replays_only_receipts() {
-    let (server, mut rx) = node(m4::fixture(false)).await;
-    let (peer, mut remote) = node(m4::fixture(false)).await;
-    let mut ws = server.connect().await;
-    mesh::pair(&mut ws, &peer).await;
+fn remote_mounts(server: &Server, peer: &Server) {
     let mount = peer.dir.path().join("target");
     std::fs::create_dir(&mount).unwrap();
-    for state in [&server, &peer] {
+    for state in [server, peer] {
         let storage = &state.hub.storage;
         storage
             .upsert_project(
@@ -392,9 +401,18 @@ async fn worker_remote_reconnect_replays_only_receipts() {
             .unwrap();
         storage.upsert_mount(&serde_json::from_value(json!({"mount_id":"remote","project_id":"project","node_id":peer.node,"role":"primary-dev","local_path":mount,"strategy_kind":"git_worktree"})).unwrap()).unwrap();
     }
-    for state in [&server, &peer] {
+    for state in [server, peer] {
         state.hub.storage.upsert_mount(&serde_json::from_value(json!({"mount_id":"exclusive","project_id":"project","node_id":peer.node,"role":"primary-dev","local_path":mount,"strategy_kind":"in_place_exclusive"})).unwrap()).unwrap();
     }
+}
+
+#[tokio::test]
+async fn worker_remote_reconnect_replays_only_receipts() {
+    let (server, mut rx) = node(m4::fixture(false)).await;
+    let (peer, mut remote) = node(m4::fixture(false)).await;
+    let mut ws = server.connect().await;
+    mesh::pair(&mut ws, &peer).await;
+    remote_mounts(&server, &peer);
     let (id, root) = root(&server, &mut rx, &mut ws).await;
     let (proxy, mut tools) = Mcp::connect(&root.tools);
     let mut request = task("remote-task");
@@ -536,17 +554,36 @@ async fn worker_explicit_success_needs_completed_turn() {
     let mut ws = server.connect().await;
     let (id, root) = root(&server, &mut rx, &mut ws).await;
     let (_proxy, mut tools) = Mcp::connect(&root.tools);
-    for name in ["abort", "timeout"] {
-        tools.tool("worker_spawn", task(name)).await;
+    for (name, expected) in [
+        ("abort", "cancelled"),
+        ("error", "failed"),
+        ("slow", "succeeded"),
+        ("timeout", "cancelled"),
+    ] {
+        let run = tools.tool("worker_spawn", task(name)).await;
         let child = turn(&mut rx).await;
         let (_proxy, mut report) = Mcp::connect(&child.tools);
         report
             .tool("worker_done", json!({"summary":"not yet verified"}))
             .await;
-        if name == "abort" {
-            child.finish.send(()).unwrap();
+        if matches!(name, "slow" | "timeout") {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(if name == "slow" { 3 } else { 61 })).await;
+            tokio::time::resume();
+            tokio::task::yield_now().await;
         }
-        status(&mut ws, &id, name, "cancelled").await;
+        if name != "timeout" {
+            child.finish.send(()).expect("Turn closed before EndTurn");
+        }
+        status(&mut ws, &id, name, expected).await;
+        let final_report = tools
+            .tool("worker_inspect", json!({"run_id":run["run_id"]}))
+            .await;
+        assert_eq!(
+            final_report["report"]["summary"] == "not yet verified",
+            name == "slow",
+            "{name}"
+        );
     }
 }
 
@@ -584,4 +621,148 @@ async fn worker_local_worktree_preserved_through_question_and_terminal() {
     resumed.finish.send(()).unwrap();
     status(&mut ws, &id, "edit", "succeeded").await;
     assert_eq!(std::fs::read_to_string(file).unwrap(), "keep");
+}
+
+#[tokio::test]
+async fn worker_done_does_not_delay_cancel() {
+    let (server, mut rx) = node(m4::fixture(false)).await;
+    let mut ws = server.connect().await;
+    let (id, root) = root(&server, &mut rx, &mut ws).await;
+    let (_p, mut tools) = Mcp::connect(&root.tools);
+    let run = tools.tool("worker_spawn", task("late")).await;
+    let child = turn(&mut rx).await;
+    let (_c, mut report) = Mcp::connect(&child.tools);
+    report
+        .tool("worker_done", json!({"summary":"premature"}))
+        .await;
+    let cancel = tools.tool("worker_cancel", json!({"run_id":run["run_id"]}));
+    assert_eq!(
+        timeout(Duration::from_secs(1), cancel)
+            .await
+            .expect("cancel blocked by worker_done")["cancelled"],
+        true
+    );
+    assert!(child.finish.is_closed());
+    status(&mut ws, &id, "late", "cancelled").await;
+}
+
+#[tokio::test]
+async fn worker_remote_shutdown_timeout_freezes_parent_without_link_change() {
+    let (server, mut rx) = node(m4::fixture(false)).await;
+    let (peer, mut remote) = node(m4::fixture(false)).await;
+    let mut ws = server.connect().await;
+    mesh::pair(&mut ws, &peer).await;
+    remote_mounts(&server, &peer);
+    let (id, root) = root(&server, &mut rx, &mut ws).await;
+    let (_p, mut tools) = Mcp::connect(&root.tools);
+    let mut request = task("stuck");
+    request["target_mount_id"] = json!("exclusive");
+    request["model"] = json!("gated-shutdown");
+    let run = tools.tool("worker_spawn", request).await;
+    let child = turn(&mut remote).await;
+    child.finish.send(()).unwrap();
+    let dispatch = run["dispatch_id"].as_str().unwrap();
+    timeout(Duration::from_secs(7), async {
+        loop {
+            let state = peer
+                .hub
+                .storage
+                .transaction(|tx| {
+                    Ok(tx.query_row(
+                        "SELECT state FROM worker_dispatches WHERE dispatch_id=?1",
+                        [dispatch],
+                        |r| r.get::<_, String>(0),
+                    )?)
+                })
+                .unwrap();
+            if state == "unverifiable" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("executor did not fence shutdown");
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let task = status(&mut ws, &id, "stuck", "dispatched").await;
+            assert_eq!(task["attempt"], 1);
+            assert_eq!(task["dispatch_id"], dispatch);
+            if task["reachability"] == "unverifiable" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("controller still reachable after executor fenced shutdown");
+    assert!(rx.try_recv().is_err() && remote.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn worker_cancel_after_target_mount_removed_uses_original_parent() {
+    let (server, mut rx) = node(m4::fixture(false)).await;
+    let (peer, mut remote) = node(m4::fixture(false)).await;
+    let mut ws = server.connect().await;
+    mesh::pair(&mut ws, &peer).await;
+    remote_mounts(&server, &peer);
+    let (id, root) = root(&server, &mut rx, &mut ws).await;
+    let (_p, mut tools) = Mcp::connect(&root.tools);
+    let mut request = task("removed");
+    request["target_mount_id"] = json!("exclusive");
+    let run = tools.tool("worker_spawn", request.clone()).await;
+    let child = turn(&mut remote).await;
+    for name in ["remote", "exclusive"] {
+        assert!(
+            server
+                .hub
+                .storage
+                .delete_mount(&MountId(name.into()))
+                .unwrap()
+        );
+    }
+    request["task_id"] = json!("denied");
+    tools
+        .reject("worker_spawn", request, "invalid_request")
+        .await;
+    assert_eq!(
+        tools
+            .tool("worker_cancel", json!({"run_id":run["run_id"]}))
+            .await["cancelled"],
+        true
+    );
+    assert!(child.finish.is_closed());
+    status(&mut ws, &id, "removed", "cancelled").await;
+}
+
+#[tokio::test]
+async fn worker_concurrent_direct_cancellations_wait_for_one_shutdown() {
+    let (server, mut rx) = node(m4::fixture(false)).await;
+    let mut ws = server.connect().await;
+    let (id, root) = root(&server, &mut rx, &mut ws).await;
+    let (_p, mut a) = Mcp::connect(&root.tools);
+    let (_q, mut b) = Mcp::connect(&root.tools);
+    let mut request = task("cancel");
+    request["model"] = json!("gated-shutdown");
+    let task = a.tool("worker_spawn", request).await;
+    let mut child = turn(&mut rx).await;
+    let run = json!({"run_id":task["run_id"]});
+    let first = a.tool("worker_cancel", run.clone());
+    tokio::pin!(first);
+    tokio::select! {
+        _ = child.finish.closed() => {},
+        _ = &mut first => panic!("cancel returned before shutdown"),
+    }
+    let second = b.tool("worker_release", run);
+    tokio::pin!(second);
+    assert!(
+        timeout(Duration::from_millis(200), &mut second)
+            .await
+            .is_err()
+    );
+    child.shutdown_gate.unwrap().notify_one();
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(first["cancelled"], true);
+    assert_eq!(second["cancelled"], true);
+    status(&mut ws, &id, "cancel", "cancelled").await;
 }

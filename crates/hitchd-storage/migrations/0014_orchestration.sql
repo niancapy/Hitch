@@ -1,4 +1,3 @@
--- Gateway extension. Installed under Storage::transaction, like the Mesh side tables.
 CREATE TABLE IF NOT EXISTS parent_wakeup_batches (
     parent_thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
     batch_id TEXT NOT NULL,
@@ -73,6 +72,24 @@ CREATE TABLE IF NOT EXISTS worker_feedback_inbox (
     PRIMARY KEY(exec_node_id,dispatch_id,seq)
 );
 CREATE INDEX IF NOT EXISTS worker_pending ON worker_feedback_inbox(parent_thread_id,received_at) WHERE owed=1;
+
+-- The same fence must reach the parent after a live shutdown failure or crash recovery.
+CREATE TRIGGER IF NOT EXISTS report_unverified_exit AFTER UPDATE OF state ON worker_dispatches
+WHEN NEW.state='unverifiable' AND OLD.state<>'unverifiable'
+BEGIN
+    INSERT INTO worker_feedback_outbox(exec_node_id,dispatch_id,seq,run_id,turn,kind,payload)
+    VALUES((SELECT node_id FROM worker_runs WHERE run_id=NEW.run_id), NEW.dispatch_id,
+           (SELECT coalesce(max(seq),0)+1 FROM worker_feedback_outbox WHERE dispatch_id=NEW.dispatch_id),
+           NEW.run_id,NEW.turn,'unverifiable',json_object('unverifiable',NEW.run_id));
+END;
+
+CREATE VIEW IF NOT EXISTS idle_worker_parents AS
+    SELECT i.parent_thread_id, min(i.received_at) AS first_pending
+    FROM worker_feedback_inbox i
+    JOIN parent_wakeup_batches b ON b.parent_thread_id=i.parent_thread_id AND b.batch_id=''
+    JOIN threads t ON t.thread_id=i.parent_thread_id
+    WHERE i.owed=1 AND b.hold=0 AND t.status NOT IN ('running','awaiting_permission')
+    GROUP BY i.parent_thread_id;
 
 -- The existing event writer owns redaction, sequence allocation and post-commit broadcast.
 CREATE TRIGGER IF NOT EXISTS accept_worker_feedback AFTER INSERT ON thread_events

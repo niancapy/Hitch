@@ -186,10 +186,6 @@ impl GatewayState {
                     }
                     (parse(args["run_id"].clone())?, None)
                 };
-                let current = service
-                    .worker_inspect(&scope, &run)
-                    .await
-                    .map_err(orchestration_error)?;
                 let task = self
                     .orchestration_snapshot(parent, None)?
                     .tasks
@@ -197,6 +193,10 @@ impl GatewayState {
                     .find(|t| t.run_id == run)
                     .ok_or_else(invalid)?;
                 let cmd = if let Some((question_id, reply)) = reply {
+                    let current = service
+                        .worker_inspect(&scope, &run)
+                        .await
+                        .map_err(orchestration_error)?;
                     if current
                         .pending_question
                         .is_none_or(|q| q.question_id != question_id)
@@ -209,6 +209,7 @@ impl GatewayState {
                         reply,
                     }
                 } else {
+                    // Cancellation follows the persisted parent and dispatch, even after unmount.
                     if self.cancel_unstarted(&task)? {
                         return Ok(json!({"released":true,"cancelled":true}));
                     }

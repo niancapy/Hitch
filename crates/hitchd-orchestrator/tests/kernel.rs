@@ -888,3 +888,60 @@ async fn queued_turn_rechecks_budget_before_execution() {
     assert_eq!(report.status, WorkerRunStatus::Failed);
     assert!(report.error_summary.unwrap().contains("DailyBudgetReached"));
 }
+
+#[tokio::test]
+async fn concurrent_worker_release_waits_for_tracked_exit() {
+    let (_dir, store, svc) = setup(1);
+    let scope = CallerScope::default();
+    let id = WorkerRunId("tracked".into());
+    store
+        .upsert_worker_run(&WorkerRunSummary {
+            run_id: id.clone(),
+            parent_thread_id: None,
+            thread_id: ThreadId("tracked".into()),
+            profile_id: None,
+            node_id: node("local"),
+            adapter: AdapterKind::Codex,
+            depth: 1,
+            status: WorkerRunStatus::Running,
+            workspace_path: None,
+            pending_question: None,
+            report: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })
+        .unwrap();
+    let (stopping, stopped) = tokio::sync::oneshot::channel();
+    let (allow_exit, exit) = tokio::sync::oneshot::channel();
+    assert!(
+        svc.track_dispatch(id.clone(), move |cancel| async move {
+            cancel.await.unwrap();
+            stopping.send(()).unwrap();
+            exit.await.unwrap();
+        })
+        .await
+    );
+    let first = svc.worker_release(&scope, &id);
+    tokio::pin!(first);
+    tokio::select! {
+        _=stopped=>{},
+        _=&mut first=>panic!("released before exit"),
+    }
+    let second = svc.worker_release(&scope, &id);
+    tokio::pin!(second);
+    tokio::select! {
+        biased;
+        _=&mut second=>panic!("concurrent release bypassed shutdown"),
+        _=tokio::task::yield_now()=>{},
+    }
+    assert_eq!(
+        store.get_worker_run(&id).unwrap().unwrap().status,
+        WorkerRunStatus::Running
+    );
+    allow_exit.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::try_join!(first, second).unwrap();
+    })
+    .await
+    .unwrap();
+}

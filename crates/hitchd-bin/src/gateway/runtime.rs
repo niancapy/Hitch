@@ -1197,6 +1197,7 @@ impl GatewayState {
             if completed {
                 state.schedule_queue_dispatch(thread_id);
             }
+            state.dispatch.notify.notify_one();
         });
         Ok(id)
     }

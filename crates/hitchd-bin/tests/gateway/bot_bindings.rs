@@ -1133,6 +1133,49 @@ async fn cross_node_worker_dispatch_git_worktree_in_place_exclusive_and_read_onl
         "{elevate_report:?}"
     );
     assert_eq!(spawner.count.load(Ordering::SeqCst), count_before_elevate);
+
+    for mount in ["mnt-b-nongit", "mnt-b-ro"] {
+        let id = MountId(mount.into());
+        assert!(a.hub.storage.delete_mount(&id).unwrap());
+        assert!(a.hub.storage.get_mount(&id).unwrap().is_none());
+        let uncached = orchestrator
+            .worker_spawn(
+                &scope,
+                WorkerSpawnRequest {
+                    prompt: "read only audit".into(),
+                    adapter: Some(AdapterKind::Codex),
+                    node_id: Some(NodeId(b.node.clone())),
+                    target_mount_id: Some(id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let result = orchestrator
+            .worker_wait(&scope, &[uncached.run_id], 10_000)
+            .await
+            .unwrap()
+            .remove(0);
+        if mount == "mnt-b-nongit" {
+            assert_eq!(result.status, WorkerRunStatus::Failed);
+            assert!(
+                result
+                    .error_summary
+                    .unwrap()
+                    .contains("3B delivery protection")
+            );
+            assert_eq!(spawner.count.load(Ordering::SeqCst), count_before_elevate);
+        } else {
+            assert_eq!(result.status, WorkerRunStatus::Completed, "{result:?}");
+            assert_eq!(result.summary, "audited initial");
+            let spawn = spawner.spawns.lock().unwrap().remove(0);
+            assert_eq!(spawn.permission_mode, PermissionMode::Ask);
+            assert_eq!(
+                spawn.workspace_root.canonicalize().unwrap(),
+                ro_repo_b.canonicalize().unwrap()
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

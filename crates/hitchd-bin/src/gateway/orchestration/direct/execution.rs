@@ -226,6 +226,11 @@ impl GatewayState {
                 .worker_release(&scope, &o.run())
                 .await
                 .map_err(orchestration_error)?;
+        } else if status == "stopping" {
+            self.orchestrator()
+                .wait_for_dispatch_exit(&o.run())
+                .await
+                .map_err(orchestration_error)?;
         }
         let (_, _, state) = self.bound_dispatch(peer, id)?;
         if !matches!(state.as_str(), "completed" | "failed" | "cancelled") {
@@ -307,8 +312,10 @@ impl GatewayState {
             })
         {
             self.db(|tx| {
-                tx.execute("UPDATE worker_dispatches SET state='unverifiable' WHERE dispatch_id=?1", [&id])?;
-                tx.execute("UPDATE orchestration_tasks SET reachability='unverifiable' WHERE dispatch_id=?1", [&id])?;
+                tx.execute(
+                    "UPDATE worker_dispatches SET state='unverifiable' WHERE dispatch_id=?1",
+                    [&id],
+                )?;
                 Ok(())
             })?;
             return Ok(());

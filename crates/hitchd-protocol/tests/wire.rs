@@ -64,6 +64,10 @@ fn gateway_extensions_round_trip_with_optional_fields_and_safe_sequences() {
     for wire in [
         json!({"method":"thread.prompt","params":{"thread_id":"t","text":"hi"}}),
         json!({"method":"thread.prompt","params":{"thread_id":"t","text":"hi","permission_mode":"ask"}}),
+        json!({"method":"orchestrator.tasks_list","params":{"parent_thread_id":"t"}}),
+        json!({"method":"orchestrator.tasks_list","params":{"parent_thread_id":"t","target_node_id":"peer"}}),
+        json!({"method":"orchestrator.hold_set","params":{"parent_thread_id":"t","hold":true}}),
+        json!({"method":"orchestrator.hold_set","params":{"parent_thread_id":"t","target_node_id":"peer","hold":false}}),
         json!({"method":"thread.list","params":{}}),
         json!({"method":"thread.list","params":{"project_id":"p"}}),
         json!({"method":"inbox.resolve_permission","params":{

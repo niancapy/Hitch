@@ -119,8 +119,13 @@ pub trait WorkerExecutor: Send {
     ) -> Result<WorkerRawOutcome>;
 }
 
+enum Shutdown {
+    Legacy,
+    Tracked(Option<oneshot::Sender<()>>),
+}
+
 struct ActiveRun {
-    stop: Option<oneshot::Sender<()>>,
+    shutdown: Shutdown,
     task: JoinHandle<()>,
     reply: Option<oneshot::Sender<String>>,
     persistence_error: Option<String>,
@@ -238,7 +243,7 @@ impl WorkerOrchestrator {
             run,
             ActiveRun {
                 task,
-                stop: Some(stop),
+                shutdown: Shutdown::Tracked(Some(stop)),
                 reply: None,
                 persistence_error: None,
             },
@@ -459,7 +464,7 @@ impl WorkerOrchestrator {
         active.insert(
             run_id,
             ActiveRun {
-                stop: None,
+                shutdown: Shutdown::Legacy,
                 task,
                 reply: None,
                 persistence_error: None,
@@ -779,8 +784,14 @@ impl WorkerOrchestrator {
     pub async fn worker_release(&self, scope: &CallerScope, id: &WorkerRunId) -> Result<()> {
         let mut active = self.active.lock().await;
         let mut run = self.authorized(scope, id)?;
-        if let Some(stop) = active.get_mut(id).and_then(|entry| entry.stop.take()) {
-            let _ = stop.send(());
+        if let Some(ActiveRun {
+            shutdown: Shutdown::Tracked(stop),
+            ..
+        }) = active.get_mut(id)
+        {
+            if let Some(stop) = stop.take() {
+                let _ = stop.send(());
+            }
             drop(active);
             return self.wait_for_dispatch_exit(id).await;
         }

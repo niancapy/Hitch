@@ -85,7 +85,7 @@ fn migration_and_thread_roundtrip() {
     assert_eq!(reopened.list_threads().unwrap(), [first, other]);
     let conn = reopened.connection.lock().unwrap();
     for (pragma, expected) in [
-        ("user_version", 13),
+        ("user_version", 14),
         ("synchronous", 1),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
@@ -108,13 +108,83 @@ fn migration_and_thread_roundtrip() {
             |row| row.get::<_, i64>(0)
         )
         .unwrap(),
-        28
+        33
     );
     assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_oplog_hlc', 'idx_ssh_canonical_dedup')", [], |row| row.get::<_,i64>(0)).unwrap(), 2);
-    conn.execute_batch("PRAGMA user_version=14").unwrap();
+    conn.execute_batch("PRAGMA user_version=15").unwrap();
     drop(conn);
     drop(reopened);
-    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(14))));
+    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(15))));
+}
+
+#[test]
+fn v14_orchestration_migration_is_atomic_and_reopens_without_gateway() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("state.sqlite");
+    let db = Connection::open(&file).unwrap();
+    for sql in &migrations::MIGRATIONS[..13] {
+        db.execute_batch(sql).unwrap();
+    }
+    db.execute_batch("PRAGMA user_version=13; CREATE TABLE worker_feedback_inbox(bad INTEGER);")
+        .unwrap();
+    drop(db);
+    let open = || Storage::open(dir.path(), SecretRedactor::default());
+    assert!(matches!(open(), Err(StorageError::Sql(_))));
+    let db = Connection::open(&file).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        13
+    );
+    assert!(
+        !db.prepare("SELECT 1 FROM sqlite_master WHERE name='orchestration_tasks'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    db.execute_batch("DROP TABLE worker_feedback_inbox")
+        .unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let storage = open().unwrap();
+        let db = storage.db().unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            14
+        );
+        for (kind, names) in [
+            (
+                "table",
+                &[
+                    "orchestration_tasks",
+                    "worker_dispatches",
+                    "worker_feedback_inbox",
+                    "worker_feedback_outbox",
+                    "parent_wakeup_batches",
+                ][..],
+            ),
+            (
+                "trigger",
+                &[
+                    "accept_worker_feedback",
+                    "protect_worker_fence",
+                    "report_unverified_exit",
+                ],
+            ),
+            ("view", &["idle_worker_parents"]),
+        ] {
+            for name in names {
+                assert!(
+                    db.prepare("SELECT 1 FROM sqlite_master WHERE type=?1 AND name=?2")
+                        .unwrap()
+                        .exists([kind, *name])
+                        .unwrap(),
+                    "missing {kind} {name}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -176,7 +246,7 @@ fn v12_workspace_upgrade_preserves_legacy_rows_and_mount_filter_across_reopen() 
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        13
+        14
     );
     assert!(
         db.prepare("SELECT 1 FROM pragma_index_list('threads') WHERE name='idx_threads_mount_id'")
@@ -216,7 +286,7 @@ fn v1_migration_preserves_tables_and_data_across_reopen() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            13
+            14
         );
         let mode: String = db
             .query_row(

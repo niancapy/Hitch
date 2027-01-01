@@ -795,7 +795,14 @@ impl GatewayState {
                 },
             );
             if let Some(c) = control {
-                tokio::pin!(drive);
+                let settle = async {
+                    match c.settled.await {
+                        Ok(true) => (),
+                        // A done report can precede the adapter's final model round trip.
+                        Ok(false) => tokio::time::sleep(std::time::Duration::from_secs(60)).await,
+                        Err(_) => std::future::pending().await,
+                    }
+                };
                 let stopped = || {
                     Ok(AcpTurnResult {
                         stop_reason: AcpStopReason::Cancelled,
@@ -804,12 +811,9 @@ impl GatewayState {
                 };
                 tokio::select! {
                     biased;
-                    _=c.cancel => stopped(),
-                    result=&mut drive=>result,
-                    signal=c.settled, if c.tools.is_some()=>{
-                        if signal==Ok(true) {stopped()}
-                        else {tokio::time::timeout(std::time::Duration::from_secs(2),&mut drive).await.unwrap_or_else(|_|stopped())}
-                    }
+                    _ = c.cancel => stopped(),
+                    result = drive => result,
+                    _ = settle, if c.tools.is_some() => stopped(),
                 }
             } else {
                 drive.await

@@ -4,7 +4,7 @@ use tokio::sync::{Notify, Semaphore};
 
 pub(super) const QUEUE_LIMIT: i64 = 32;
 pub(in crate::gateway) struct Scheduler {
-    pub(super) notify: Notify,
+    pub(in crate::gateway) notify: Notify,
     pub(in crate::gateway::orchestration) permits: Arc<Semaphore>,
 }
 
@@ -39,6 +39,11 @@ pub(super) enum Command {
         dispatch_id: String,
         question_id: String,
         reply: String,
+    },
+    Unverifiable {
+        dispatch_id: String,
+        seq: u32,
+        run_id: WorkerRunId,
     },
     Feedback {
         dispatch_id: String,
@@ -198,6 +203,14 @@ impl GatewayState {
                     .await
             }
             Command::Cancel { dispatch_id } => self.cancel_dispatch(peer, &dispatch_id).await,
+            Command::Unverifiable {
+                dispatch_id,
+                seq,
+                run_id,
+            } => {
+                let ack = self.receive_unverified(peer, &dispatch_id, seq, run_id)?;
+                Ok(json!({"dispatch_id":dispatch_id,"ack":ack}))
+            }
             Command::Feedback {
                 dispatch_id,
                 seq,
@@ -341,17 +354,35 @@ impl GatewayState {
         };
         self.db(|tx| {
             tx.execute("UPDATE orchestration_tasks SET status=?2,reachability=?3,reason=?4,accepted=?5,retry_at=?6
-                WHERE dispatch_id=?1 AND status='dispatched'", params![id, status, reach, reason, ack, retry])?;
+                WHERE dispatch_id=?1 AND status='dispatched'
+                AND NOT (reachability='unverifiable' AND retry_at=?7)", params![id, status, reach, reason, ack, retry, i64::MAX])?;
             Ok(())
         })
     }
 
-    fn reconcile_orders(&self, now: i64, changed: bool) -> RpcResult<Vec<(Order, bool)>> {
+    pub(in crate::gateway) fn reset_worker_links(
+        tx: &Transaction,
+        local: Option<&NodeId>,
+    ) -> DbResult<()> {
+        // Only a failed probe has a finite retry time. A confirmed exit fence survives reconnects.
+        tx.execute(
+            "UPDATE orchestration_tasks SET retry_at=0,reachability='unreachable'
+            WHERE status='dispatched' AND (?1 IS NULL OR node_id<>?1)
+              AND NOT (reachability='unverifiable' AND retry_at=?2)",
+            params![local.map(|id| &id.0), i64::MAX],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn reconcile_orders(
+        &self,
+        now: i64,
+        changed: bool,
+    ) -> RpcResult<Vec<(Order, bool)>> {
         self.db(|tx| {
             if changed {
                 tx.execute("UPDATE worker_feedback_outbox SET retry_at=0 WHERE owed=1", [])?;
-                tx.execute("UPDATE orchestration_tasks SET retry_at=0,reachability='unreachable'
-                    WHERE status='dispatched' AND node_id<>?1", [&self.mesh.identity.node_id().0])?;
+                Self::reset_worker_links(tx, Some(self.mesh.identity.node_id()))?;
             }
             tx.prepare("UPDATE orchestration_tasks SET retry_at=?1+6000
                 WHERE rowid IN (SELECT rowid FROM orchestration_tasks WHERE status='dispatched' AND retry_at<=?1 ORDER BY retry_at LIMIT 16)
@@ -370,15 +401,20 @@ impl GatewayState {
     }
 
     // Sleeping questions and accepted remote runs have no timer. A reply or a link change wakes them.
-    fn worker_deadline(&self) -> RpcResult<Option<i64>> {
-        self.db(|tx| Ok(tx.query_row("SELECT min(due) FROM (
+    pub(super) fn worker_deadline(&self) -> RpcResult<Option<i64>> {
+        self.db(|tx| {
+            Ok(tx.query_row(
+                "SELECT min(due) FROM (
                 SELECT min(retry_at) due FROM orchestration_tasks WHERE (status='ready' AND hold=0)
                     OR (status='dispatched' AND retry_at<9223372036854775807)
                 UNION ALL SELECT min(retry_at) FROM worker_dispatches WHERE state='queued'
                 UNION ALL SELECT min(retry_at) FROM worker_feedback_outbox WHERE owed=1
-                UNION ALL SELECT min(i.received_at)+5000 FROM worker_feedback_inbox i JOIN parent_wakeup_batches b
-                    ON b.parent_thread_id=i.parent_thread_id AND b.batch_id='' WHERE i.owed=1 AND b.hold=0
-            )", [], |r| r.get(0))?))
+                UNION ALL SELECT min(first_pending)+5000 FROM idle_worker_parents
+            )",
+                [],
+                |r| r.get(0),
+            )?)
+        })
     }
 
     pub(in crate::gateway) async fn schedule_workers(self: &Arc<Self>) {

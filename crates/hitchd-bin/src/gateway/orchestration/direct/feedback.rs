@@ -8,11 +8,18 @@ struct Receipt {
     startup: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Delivery {
+    Report(Box<Receipt>),
+    Unverified { unverifiable: WorkerRunId },
+}
+
 pub(super) struct Pending {
     peer: NodeId,
     dispatch_id: String,
     seq: u32,
-    payload: Receipt,
+    payload: Delivery,
 }
 
 impl Order {
@@ -141,15 +148,56 @@ impl GatewayState {
         report: WorkerTaskReport,
         startup: bool,
     ) -> RpcResult<u32> {
-        if seq == 0 || &report.executed_node_id != peer {
+        if &report.executed_node_id != peer {
             return Err(invalid());
         }
         let report = sanitize_task_report(report, &self.redactor);
+        self.receive_delivery(
+            peer,
+            id,
+            seq,
+            Delivery::Report(Box::new(Receipt { report, startup })),
+        )
+    }
+
+    pub(super) fn receive_unverified(
+        self: &Arc<Self>,
+        peer: &NodeId,
+        id: &str,
+        seq: u32,
+        run_id: WorkerRunId,
+    ) -> RpcResult<u32> {
+        self.receive_delivery(
+            peer,
+            id,
+            seq,
+            Delivery::Unverified {
+                unverifiable: run_id,
+            },
+        )
+    }
+
+    fn receive_delivery(
+        self: &Arc<Self>,
+        peer: &NodeId,
+        id: &str,
+        seq: u32,
+        delivery: Delivery,
+    ) -> RpcResult<u32> {
+        if seq == 0 {
+            return Err(invalid());
+        }
         let ack = self.db(|tx| {
-            let mut high = tx.query_row("SELECT coalesce(max(seq),0) FROM worker_feedback_inbox WHERE exec_node_id=?1 AND dispatch_id=?2 AND applied=1", params![peer.0, id], |r| r.get::<_, u32>(0))?;
+            let (mut high, fenced) = tx.query_row(
+                "SELECT seq,json_type(payload,'$.unverifiable') IS NOT NULL FROM worker_feedback_inbox
+                 WHERE exec_node_id=?1 AND dispatch_id=?2 AND applied=1 ORDER BY seq DESC LIMIT 1",
+                params![peer.0, id], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, bool>(1)?))
+            ).optional()?.unwrap_or_default();
             if seq <= high {
                 return Ok(high);
             }
+            // Neither a late result nor a startup error proves the old process exited.
+            validate(!fenced)?;
             let (spec, attempt) = tx
                 .query_row("SELECT spec,attempt FROM orchestration_tasks WHERE node_id=?1 AND dispatch_id=?2 AND status='dispatched' ", params![peer.0, id], |r| {
                     Ok((r.get::<_, String>(0)?, r.get(1)?))
@@ -160,15 +208,19 @@ impl GatewayState {
                 spec: serde_json::from_str(&spec)?,
                 attempt,
             };
-            validate(
-                report.run_id == order.run()
-                    && report.executed_adapter == order.spec.adapter
-                    && (report.status == WorkerRunStatus::WaitingReply)
-                        == report.pending_question.is_some()
-                    && (!startup || report.status == WorkerRunStatus::Failed)
-                    && seq - high <= 256,
-            )?;
-            let payload = serde_json::to_string(&Receipt { report, startup })?;
+            validate(seq - high <= 256)?;
+            match &delivery {
+                Delivery::Unverified { unverifiable } => validate(*unverifiable == order.run())?,
+                Delivery::Report(receipt) => {
+                    let report = &receipt.report;
+                    validate(report.run_id == order.run()
+                        && report.executed_adapter == order.spec.adapter
+                        && (report.status == WorkerRunStatus::WaitingReply)
+                            == report.pending_question.is_some()
+                        && (!receipt.startup || report.status == WorkerRunStatus::Failed))?;
+                }
+            }
+            let payload = serde_json::to_string(&delivery)?;
             tx.execute(
                 "INSERT OR IGNORE INTO worker_feedback_inbox(parent_thread_id,exec_node_id,dispatch_id,seq,payload,received_at)
                 VALUES(?1,?2,?3,?4,?5,?6)",
@@ -181,16 +233,21 @@ impl GatewayState {
                     })
                     .optional()?
             {
-                let receipt: Receipt = serde_json::from_str(&payload)?;
-                let wake = advance(tx, &order, &receipt)?;
+                let (wake, stop) = match serde_json::from_str::<Delivery>(&payload)? {
+                    Delivery::Report(receipt) => {
+                        let terminal = matches!(receipt.report.status, WorkerRunStatus::Failed
+                            | WorkerRunStatus::Completed | WorkerRunStatus::Cancelled);
+                        (advance(tx, &order, &receipt)?, terminal)
+                    }
+                    Delivery::Unverified { .. } => {
+                        tx.execute("UPDATE orchestration_tasks SET reachability='unverifiable',accepted=1,retry_at=?2,
+                            reason='Worker exit unverified' WHERE dispatch_id=?1 AND status='dispatched'", params![id, i64::MAX])?;
+                        (false, true)
+                    }
+                };
                 high += 1;
                 tx.execute("UPDATE worker_feedback_inbox SET applied=1,owed=?4 WHERE exec_node_id=?1 AND dispatch_id=?2 AND seq=?3", params![peer.0, id, high, wake])?;
-                if matches!(
-                    receipt.report.status,
-                    WorkerRunStatus::Failed
-                        | WorkerRunStatus::Completed
-                        | WorkerRunStatus::Cancelled
-                ) {
+                if stop {
                     break;
                 }
             }
@@ -222,11 +279,18 @@ impl GatewayState {
     pub(super) async fn push_feedback(self: &Arc<Self>, batch: Vec<Pending>) {
         stream::iter(batch)
             .for_each_concurrent(8, |p| async move {
-                let cmd = Command::Feedback {
-                    dispatch_id: p.dispatch_id.clone(),
-                    seq: p.seq,
-                    report: Box::new(p.payload.report),
-                    startup: p.payload.startup,
+                let cmd = match p.payload {
+                    Delivery::Unverified { unverifiable } => Command::Unverifiable {
+                        dispatch_id: p.dispatch_id.clone(),
+                        seq: p.seq,
+                        run_id: unverifiable,
+                    },
+                    Delivery::Report(receipt) => Command::Feedback {
+                        dispatch_id: p.dispatch_id.clone(),
+                        seq: p.seq,
+                        report: Box::new(receipt.report),
+                        startup: receipt.startup,
+                    },
                 };
                 let Ok(reply) = self.worker_request(&p.peer, cmd).await else {
                     return;
@@ -245,9 +309,9 @@ impl GatewayState {
     pub(super) fn due_parents(&self, now: i64, window: i64) -> RpcResult<Vec<ThreadId>> {
         self.db(|tx| {
             Ok(tx
-                .prepare("SELECT i.parent_thread_id FROM worker_feedback_inbox i JOIN parent_wakeup_batches b
-            ON b.parent_thread_id=i.parent_thread_id AND b.batch_id='' WHERE b.hold=0 AND i.owed=1
-            GROUP BY i.parent_thread_id HAVING min(i.received_at)<=?1")?
+                .prepare(
+                    "SELECT parent_thread_id FROM idle_worker_parents WHERE first_pending<=?1",
+                )?
                 .query_map([now - window], |r| Ok(ThreadId(r.get(0)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?)
         })

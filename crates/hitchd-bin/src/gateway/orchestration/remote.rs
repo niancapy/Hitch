@@ -507,11 +507,20 @@ impl GatewayState {
         bot_auth: Option<RemoteBotAuth>,
         mut interactive: Option<(&mut runtime::TurnEvents, &mut oneshot::Receiver<()>)>,
     ) -> RpcResult<(AcpTurnResult, AttemptReport)> {
-        if workspace_target
-            .as_ref()
-            .is_some_and(|m| matches!(m.workspace_strategy, None | Some(WorkspaceStrategyKind::GitWorktree)))
-        {
-            return Err(delivery_required());
+        if let Some(target) = &workspace_target {
+            let strategy = match target.workspace_strategy {
+                Some(strategy) => Some(strategy),
+                None => self
+                    .hub
+                    .storage
+                    .get_mount(&target.target_mount_id)
+                    .map_err(internal)?
+                    .filter(|mount| &mount.node_id == peer)
+                    .map(|mount| mount.strategy_kind),
+            };
+            if strategy == Some(WorkspaceStrategyKind::GitWorktree) {
+                return Err(delivery_required());
+            }
         }
         let router = &self.mesh.router;
         let (_, mut link) = self.mesh.link(peer)?;
@@ -537,9 +546,14 @@ impl GatewayState {
                 payload["requested_profile"] = json!(profile);
             }
         }
-        router
-            .route_binary_stream(peer, MeshFrame::Event(payload))
-            .map_err(mesh_error)?;
+        if wire_launch.target_mount_id.is_some() && wire_launch.workspace_strategy.is_none() {
+            // Phase 2 accepts an unguarded default over the legacy event channel.
+            self.send_default_mount_worker(peer, payload).await?;
+        } else {
+            router
+                .route_binary_stream(peer, MeshFrame::Event(payload))
+                .map_err(mesh_error)?;
+        }
         let mut body = String::new();
         let mut seq = 0u64;
         let mut cancelling = false;

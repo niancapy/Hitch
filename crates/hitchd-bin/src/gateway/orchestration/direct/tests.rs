@@ -115,7 +115,61 @@ fn worker_gap_duplicate_ack_and_concurrent_unlock() {
 }
 
 #[test]
-fn worker_restart_freezes_unverified_dispatch_and_lease() {
+fn worker_unverified_exit_respects_peer_run_and_receipt_order() {
+    let (tmp, s, order) = fixture();
+    let peer = &order.spec.node;
+    let id = order.id();
+    s.submit(order.clone(), vec![]).unwrap();
+    s.claim_orders(0).unwrap();
+    assert!(
+        s.receive_unverified(&NodeId("other".into()), &id, 1, order.run())
+            .is_err()
+    );
+    assert!(
+        s.receive_unverified(peer, &id, 1, WorkerRunId("foreign".into()))
+            .is_err()
+    );
+    assert!(
+        s.receive_unverified(peer, "foreign", 1, order.run())
+            .is_err()
+    );
+    assert_eq!(s.receive_unverified(peer, &id, 2, order.run()).unwrap(), 0);
+    let snapshot = || s.orchestration_snapshot(&order.spec.parent, None).unwrap();
+    assert_eq!(
+        snapshot().tasks[0].reachability,
+        WorkerReachability::Reachable
+    );
+    assert_eq!(
+        s.receive_feedback(peer, &id, 1, order.report(WorkerRunStatus::Running), false)
+            .unwrap(),
+        2
+    );
+    assert_eq!(s.receive_unverified(peer, &id, 2, order.run()).unwrap(), 2);
+    assert!(
+        s.receive_feedback(peer, &id, 3, order.report(WorkerRunStatus::Failed), true)
+            .is_err()
+    );
+    let page = snapshot();
+    assert_eq!(page.runs[0].status, WorkerRunStatus::Running);
+    assert_eq!(page.tasks[0].reachability, WorkerReachability::Unverifiable);
+    assert_eq!(page.tasks[0].status, OrchestrationTaskStatus::Dispatched);
+    assert_eq!(page.tasks[0].failure_streak, 0);
+    assert_eq!(page.tasks[0].attempt, 1);
+    assert!(s.due_parents(now_ms() + 8000, 5000).unwrap().is_empty());
+    assert!(s.claim_orders(now_ms()).unwrap().is_empty());
+    drop(s);
+    let reopened = GatewayState::open(HitchHomePaths::new(tmp.path())).unwrap();
+    let task = reopened
+        .orchestration_snapshot(&order.spec.parent, None)
+        .unwrap()
+        .tasks
+        .remove(0);
+    assert_eq!(task.reachability, WorkerReachability::Unverifiable);
+    assert_eq!(reopened.worker_deadline().unwrap(), None);
+}
+
+#[tokio::test]
+async fn worker_restart_freezes_unverified_dispatch_and_lease() {
     for prior in ["running", "suspending", "stopping"] {
         let (tmp, s, o) = fixture();
         s.submit(o.clone(), vec![]).unwrap();
@@ -139,6 +193,18 @@ fn worker_restart_freezes_unverified_dispatch_and_lease() {
         let again = state.admit_order(&o).unwrap();
         assert_eq!(again["state"], "unverifiable");
         assert_eq!(again["run_id"], o.run().0);
+        let batch = state.unsent(now_ms()).unwrap();
+        assert_eq!(batch.len(), 1);
+        state.push_feedback(batch).await;
+        assert!(state.unsent(now_ms() + 6000).unwrap().is_empty());
+        assert_eq!(
+            state
+                .orchestration_snapshot(&o.spec.parent, None)
+                .unwrap()
+                .tasks[0]
+                .reachability,
+            WorkerReachability::Unverifiable
+        );
         let transfer = state.hub.storage.transaction(|tx| {
             Ok(tx.execute(
                 "UPDATE mount_exclusive_leases SET lease_epoch=3,holder_run_id='other'",
@@ -225,6 +291,19 @@ fn worker_hold_window_queue_and_utf8_boundaries() {
             )
         })
         .unwrap();
+    for status in [ThreadStatus::Running, ThreadStatus::AwaitingPermission] {
+        s.hub
+            .storage
+            .update_thread_status(p, status, arrived)
+            .unwrap();
+        assert!(s.due_parents(arrived + 8000, 5000).unwrap().is_empty());
+        assert_eq!(s.worker_deadline().unwrap(), None);
+    }
+    s.hub
+        .storage
+        .update_thread_status(p, ThreadStatus::Completed, arrived)
+        .unwrap();
+    assert_eq!(s.worker_deadline().unwrap(), Some(arrived + 5000));
     assert!(s.due_parents(arrived + 4999, 5000).unwrap().is_empty());
     assert_eq!(
         s.due_parents(arrived + 5000, 5000).unwrap(),
@@ -534,4 +613,31 @@ async fn worker_concurrent_replays_cross_the_spawn_boundary_once() {
     assert_eq!(replay["state"], "failed");
     assert_eq!(replay["run_id"], order.run().0);
     assert_eq!(replay["run"]["report"]["status"], "failed");
+}
+
+#[test]
+fn worker_link_change_preserves_confirmed_remote_fence() {
+    let (_tmp, s, mut o) = fixture();
+    let node = NodeId("remote".into());
+    s.hub
+        .storage
+        .upsert_project(&serde_json::from_value(json!({"project_id":"p","name":"App"})).unwrap())
+        .unwrap();
+    s.hub.storage.upsert_mount(&serde_json::from_value(json!({"mount_id":"m","project_id":"p","node_id":node,"role":"primary-dev","local_path":"remote","strategy_kind":"read_only"})).unwrap()).unwrap();
+    o.spec.node = node.clone();
+    o.spec.project = Some(ProjectId("p".into()));
+    o.spec.mount = Some(MountId("m".into()));
+    o.spec.strategy = Some(WorkspaceStrategyKind::ReadOnly);
+    s.submit(o.clone(), vec![]).unwrap();
+    s.claim_orders(0).unwrap();
+    assert_eq!(s.receive_unverified(&node, &o.id(), 1, o.run()).unwrap(), 1);
+    assert!(s.reconcile_orders(now_ms(), true).unwrap().is_empty());
+    let task = s
+        .orchestration_snapshot(&o.spec.parent, None)
+        .unwrap()
+        .tasks
+        .remove(0);
+    assert_eq!(task.reachability, WorkerReachability::Unverifiable);
+    assert_eq!(task.status, OrchestrationTaskStatus::Dispatched);
+    assert_eq!(s.worker_deadline().unwrap(), None);
 }

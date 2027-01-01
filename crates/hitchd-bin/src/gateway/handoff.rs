@@ -61,6 +61,7 @@ pub(super) fn worker_step(value: Value) -> RpcResult<RpcCall> {
 #[derive(Serialize, Deserialize)]
 enum Step {
     WorkerV1(Value),
+    GuardedMountWorker(Value),
     ParentV1(Value),
     Prepare(WorkspaceHandoffParams),
     Check {
@@ -695,6 +696,15 @@ impl GatewayState {
                 self.incoming_chat(route, call).await
             }
             Step::WorkerV1(command) => self.receive_direct_worker(peer, command).await,
+            Step::GuardedMountWorker(payload) => {
+                if !payload["worker"]["target_mount_id"].is_string()
+                    || !payload["worker"]["workspace_strategy"].is_null()
+                {
+                    return Err(invalid());
+                }
+                self.receive_worker(route, payload);
+                Ok(Value::Null)
+            }
             Step::Link { id, receipt } => {
                 self.local(&receipt.from)?;
                 if matches!(
@@ -746,6 +756,15 @@ impl GatewayState {
                     .await?,
             ),
         }
+    }
+
+    pub(super) async fn send_default_mount_worker(
+        &self,
+        node: &NodeId,
+        payload: Value,
+    ) -> RpcResult<()> {
+        self.handoff_step(node, Step::GuardedMountWorker(payload))
+            .await
     }
 
     async fn handoff_step<T: serde::de::DeserializeOwned>(

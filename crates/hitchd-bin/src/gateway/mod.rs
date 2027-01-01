@@ -151,11 +151,9 @@ impl GatewayState {
         let redactor = SecretRedactor::default();
         let storage = Storage::open(home.state_sqlite().parent().unwrap(), redactor.clone())?;
         storage.transaction(|tx| {
-            tx.execute_batch(include_str!("../../../hitchd-storage/migrations/0014_orchestration.sql"))?;
             // A process handle cannot survive the gateway. Never reclaim a possibly live writer.
-            tx.execute_batch("UPDATE worker_dispatches SET state='unverifiable' WHERE state IN ('running','stopping','suspending');
-                              UPDATE orchestration_tasks SET reachability='unreachable',retry_at=0 WHERE status='dispatched';")?;
-            Ok(())
+            tx.execute("UPDATE worker_dispatches SET state='unverifiable' WHERE state IN ('running','stopping','suspending')", [])?;
+            Self::reset_worker_links(tx, None)
         })?;
         let hub = Arc::new(ThreadEventHub::new(storage));
         let registry = Arc::new(NodeAgentRegistry::load(home.clone())?);

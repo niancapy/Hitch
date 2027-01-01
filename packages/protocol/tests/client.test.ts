@@ -1093,15 +1093,17 @@ it("exports only on request and hands off the edited brief independently", async
   await expect(moved).resolves.toEqual(result);
 });
 
-it("routes orchestration controls to the parent host", async () => {
+it.each([
+  { parent_thread_id: "local" },
+  { parent_thread_id: "chat_a_b_t", target_node_id: "b" },
+])("routes orchestration controls for $parent_thread_id", async (scope) => {
   const { client, first } = setup();
-  const scope = { parent_thread_id: "chat_a_b_t", target_node_id: "b" };
   const hold = { ...scope, hold: true };
   const pending = [client.orchestratorHoldSet(hold), client.orchestratorTasksList(scope)];
   expect(first.sent.map(({ method, params }) => [method, params])).toEqual([
     ["orchestrator.hold_set", hold], ["orchestrator.tasks_list", scope],
   ]);
-  const result = { parent_thread_id: "chat_a_b_t", hold: true, tasks: [], runs: [] };
+  const result = { parent_thread_id: scope.parent_thread_id, hold: true, tasks: [], runs: [] };
   for (const { id } of first.sent) first.receive({ id, result });
   await expect(Promise.all(pending)).resolves.toEqual([result, result]);
 });
