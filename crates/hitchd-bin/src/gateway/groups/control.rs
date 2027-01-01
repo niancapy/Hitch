@@ -190,6 +190,14 @@ impl GatewayState {
 
     pub(super) async fn confirm_stopped(&self, g: &RoomRecord) -> RpcResult<()> {
         self.await_stop(&g.group_id).await?;
+        let confirmed = self.hub.storage.transaction(|tx| {
+            Ok(tx.prepare("SELECT 1 FROM bot_groups
+                WHERE group_id=? AND hold_id=? AND confirmed_hold_id=hold_id AND (paused=1 OR deleted=1)")?
+                .exists(params![g.group_id.0, g.hold_id])?)
+        }).map_err(internal)?;
+        if confirmed {
+            return Ok(());
+        }
         let mut hosts = self.stop_hosts(&g.group_id)?;
         hosts.extend(
             g.members
@@ -202,10 +210,12 @@ impl GatewayState {
             .transaction(|tx| {
                 let mut q = tx.prepare(
                     "SELECT DISTINCT coalesce(root_node_id,origin_node_id) FROM bot_group_messages
-                WHERE group_id=? AND held=0 AND message_kind<>'status'",
+                WHERE group_id=? AND hold_id=? AND held=0 AND message_kind<>'status'",
                 )?;
-                Ok(q.query_map([&g.group_id.0], |r| Ok(NodeId(r.get(0)?)))?
-                    .collect::<rusqlite::Result<_>>()?)
+                Ok(
+                    q.query_map([&g.group_id.0, &g.hold_id], |r| Ok(NodeId(r.get(0)?)))?
+                        .collect::<rusqlite::Result<_>>()?,
+                )
             })
             .map_err(internal)?;
         hosts.extend(origins);
@@ -236,6 +246,20 @@ impl GatewayState {
             }))
             .await?;
             hosts.extend(responses.into_iter().flatten());
+        }
+        let saved = self
+            .hub
+            .storage
+            .transaction(|tx| {
+                Ok(tx.execute(
+                    "UPDATE bot_groups SET confirmed_hold_id=hold_id
+                WHERE group_id=? AND hold_id=? AND (paused=1 OR deleted=1)",
+                    params![g.group_id.0, g.hold_id],
+                )?)
+            })
+            .map_err(internal)?;
+        if saved == 0 {
+            return Err(error(409, "Room changed during stop"));
         }
         Ok(())
     }

@@ -304,7 +304,7 @@ impl GatewayState {
                     g.max_root_turns = n
                 }
                 if let Some(paused) = p.paused {
-                    if paused && !g.paused {
+                    if !paused && g.paused {
                         g.hold_id = Uuid::now_v7().to_string()
                     }
                     g.paused = paused;

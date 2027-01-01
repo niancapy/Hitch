@@ -5,6 +5,7 @@ ALTER TABLE bot_groups ADD COLUMN default_bot_id TEXT;
 ALTER TABLE bot_groups ADD COLUMN max_root_turns INTEGER NOT NULL DEFAULT 12 CHECK (max_root_turns BETWEEN 1 AND 4294967295);
 ALTER TABLE bot_groups ADD COLUMN paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0,1));
 ALTER TABLE bot_groups ADD COLUMN hold_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE bot_groups ADD COLUMN confirmed_hold_id TEXT;
 ALTER TABLE bot_group_members ADD COLUMN slug TEXT;
 ALTER TABLE bot_group_messages ADD COLUMN message_kind TEXT NOT NULL DEFAULT 'message'
     CHECK (message_kind IN ('message','question','handoff','status'));
@@ -45,6 +46,17 @@ CREATE TABLE bot_group_reservations (
 
 CREATE INDEX idx_room_active_reservations ON bot_group_reservations(group_id) WHERE active=1;
 CREATE INDEX idx_room_mutes ON mesh_oplog(entity_id) WHERE entity_kind='bot_group_mute';
+
+-- A confirmed stop or replicated resume retires lost release acknowledgements, never the count.
+CREATE TRIGGER bot_group_retire_reservations AFTER UPDATE OF hold_id, confirmed_hold_id ON bot_groups
+WHEN OLD.hold_id <> NEW.hold_id OR NEW.confirmed_hold_id = NEW.hold_id BEGIN
+    UPDATE bot_group_reservations SET active=0
+    WHERE active=1 AND (
+        group_id=NEW.group_id OR EXISTS (
+            SELECT 1 FROM json_each(via) WHERE value->>0=NEW.group_id AND value->>1=OLD.hold_id
+        )
+    );
+END;
 
 -- Local ingestion order also includes delayed deliveries with older source timestamps.
 ALTER TABLE bot_group_messages ADD COLUMN seq INTEGER;

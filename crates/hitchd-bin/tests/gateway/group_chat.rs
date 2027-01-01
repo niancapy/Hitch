@@ -1051,9 +1051,17 @@ async fn rooms_v16_upgrade_keeps_history_and_cursor_on_reopen() {
             .unwrap(),
         17
     );
-    let row=db.query_row("SELECT description,reply_mode,max_root_turns,paused,message_kind,seq,body_md,c.message_id
-        FROM bot_groups JOIN bot_group_messages m USING(group_id) JOIN bot_group_sync_cursors c USING(group_id)",[],|r|
-        Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u32>(2)?,r.get::<_,bool>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?,r.get::<_,String>(6)?,r.get::<_,String>(7)?))).unwrap();
+    let row = db.query_row(
+        "SELECT description,reply_mode,max_root_turns,paused,message_kind,seq,body_md,c.message_id
+         FROM bot_groups JOIN bot_group_messages m USING(group_id)
+         JOIN bot_group_sync_cursors c USING(group_id)",
+        [],
+        |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, u32>(2)?,
+            r.get::<_, bool>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?,
+            r.get::<_, String>(6)?, r.get::<_, String>(7)?,
+        )),
+    ).unwrap();
     assert_eq!(
         row,
         (
@@ -1067,4 +1075,87 @@ async fn rooms_v16_upgrade_keeps_history_and_cursor_on_reopen() {
             "m".into()
         )
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rooms_confirmed_hold_survives_reopen_and_retires_offline_origins() {
+    let a = handoff::node_with_tui().await;
+    let b = handoff::node_with_tui().await;
+    let mut owner = a.connect().await;
+    let mut remote = b.connect().await;
+    mesh::pair(&mut remote, &a).await;
+    let room = rpc(&mut owner, "group.create", json!({"name":"Empty"})).await;
+    let id: GroupId = serde_json::from_value(room["group_id"].clone()).unwrap();
+    until(|| !b.hub.storage.list_groups(Some(&id)).unwrap().is_empty()).await;
+    rpc(
+        &mut remote,
+        "group.post_message",
+        json!({"group_id":id,"body_md":"old batch"}),
+    )
+    .await;
+    until(|| messages(&a, &id).len() == 1).await;
+    rpc(
+        &mut owner,
+        "group.update",
+        json!({"group_id":id,"paused":true}),
+    )
+    .await;
+    drop(owner);
+    drop(remote);
+    let _offline = b.shutdown().await;
+    let dir = a.shutdown().await;
+    let state = GatewayState::open(HitchHomePaths::new(dir.path()))
+        .unwrap()
+        .with_bots_enabled_for_test();
+    let a = Server::bind(dir, state).await;
+    let mut owner = a.connect().await;
+    for paused in [false, true, false] {
+        let g = rpc(
+            &mut owner,
+            "group.update",
+            json!({"group_id":id,"paused":paused}),
+        )
+        .await;
+        assert_eq!(g["paused"], paused);
+    }
+}
+
+#[tokio::test]
+async fn rooms_confirmed_hold_reclaims_lost_release() {
+    let a = handoff::node_with_tui().await;
+    let mut owner = a.connect().await;
+    let room = rpc(&mut owner, "group.create", json!({"name":"Idle"})).await;
+    let id = room["group_id"].as_str().unwrap();
+    let root = rpc(
+        &mut owner,
+        "group.post_message",
+        json!({"group_id":id,"body_md":"old"}),
+    )
+    .await;
+    let key = root["message_id"].as_str().unwrap();
+    a.hub.storage.transaction(|tx| {
+        tx.execute("INSERT INTO bot_group_root_turns(group_id,root_id,turns) VALUES(?,?,1)", [id, key])?;
+        tx.execute("INSERT INTO bot_group_reservations(group_id,root_id,trigger_id,bot_id,host_node_id,via)
+            VALUES(?,?,?,'removed',?,'[]')",[id, key, key, &a.node])?;
+        Ok(())
+    }).unwrap();
+    rpc(
+        &mut owner,
+        "group.update",
+        json!({"group_id":id,"paused":true}),
+    )
+    .await;
+    let row = a
+        .hub
+        .storage
+        .transaction(|tx| {
+            Ok(tx.query_row(
+                "SELECT turns,active FROM bot_group_reservations
+             JOIN bot_group_root_turns USING(group_id,root_id)",
+                [],
+                |r| Ok((r.get::<_, u32>(0)?, r.get::<_, bool>(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(row, (1, false));
 }
