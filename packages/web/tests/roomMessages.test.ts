@@ -27,3 +27,17 @@ it("uses the 48-bit millisecond timestamp in a canonical v7 room message ID", ()
     now.mockRestore();
   }
 });
+
+it.each([
+  "```py\n@", "~~~\n@", "`@sc", "文字 ``a ` @sc", "文字 ````a ```\n@sc",
+  "  ````py\n```\n@sc", "~~~\n```\n@sc", "```\n``` not a close\n@sc",
+])("ignores mention candidates inside code at the caret in %j", prefix => {
+  expect(mentionAt(prefix + " 后文", prefix.length)).toBeNull();
+});
+
+it.each([
+  "```code``` ", "``a ` b`` ", "文字 ````a ```\nb```` ",
+  "  ```py\n@inside\n````  \n", "~~~~text\n@inside\n~~~~\n",
+])("resumes mention completion after closed code in %j", prefix => {
+  expect(mentionAt(prefix + "@Sc", prefix.length + 3)).toEqual({ start: prefix.length, query: "sc" });
+});

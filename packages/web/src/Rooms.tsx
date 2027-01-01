@@ -43,6 +43,7 @@ function useRooms({ client, botsEnabled, botsReady, roomEvents, reconnectEpoch, 
       const next = new Map(rows.map(row => [row.group_id, row]));
       for (const [key, old] of latest.current) {
         const row = next.get(key);
+        if (!old.deleted && row && row.last_hlc_key > old.last_hlc_key) continue;
         if (old.deleted || old !== snapshot.get(key) || (row && old.last_hlc_key > row.last_hlc_key)) next.set(key, old);
         else if (!row) next.set(key, { ...old, deleted: true });
       }
@@ -148,7 +149,7 @@ export function useRoomViews(gateway: Gateway, active: boolean, navigate: (open:
         <button type="button" className="bot-link" aria-label={"打开群聊 " + room.name} data-close-sidebar
           aria-current={active && selected === id} onClick={() => open(id)}>
           <strong>{room.name}</strong>
-          <small>{room.members.length} 位成员 {room.paused && <span>已暂停</span>}</small>
+          <small>{room.members.filter(m => !m.deleted).length} 位成员 {room.paused && <span>已暂停</span>}</small>
         </button>
         <Button aria-label={room.name + " 菜单"} aria-haspopup="menu" onClick={menu}><IconMoreHorizontal size={15} /></Button>
       </div>;

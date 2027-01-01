@@ -3,8 +3,31 @@ import type { RoomMessage } from "@hitch/protocol";
 import type { Gateway } from "./Bots";
 
 export function mentionAt(text: string, caret: number) {
-  const match = /(?<![a-z0-9_@])@([a-z0-9_-]*)$/i.exec(text.slice(0, caret));
-  return match ? { start: match.index, query: match[1]!.toLowerCase() } : null;
+  const prefix = text.slice(0, caret);
+  const match = /(?<![a-z0-9_@])@([a-z0-9_-]*)$/i.exec(prefix);
+  if (!match) return null;
+
+  let fence = "";
+  let inline = 0;
+  for (const line of prefix.split("\n")) {
+    const trimmed = line.trimStart();
+    const marker = /^(?:`{3,}|~{3,})/.exec(trimmed)?.[0];
+    if (fence) {
+      if (marker?.startsWith(fence) && !trimmed.slice(marker.length).trim()) fence = "";
+      continue;
+    }
+    // A backtick in the info string rules out a fence, even at the start of a line.
+    if (marker && (marker[0] === "~" || !trimmed.slice(marker.length).includes("`"))) {
+      fence = marker;
+      inline = 0;
+      continue;
+    }
+    for (const run of line.match(/`+/g) ?? []) {
+      if (!inline) inline = run.length;
+      else if (inline === run.length) inline = 0;
+    }
+  }
+  return fence || inline ? null : { start: match.index, query: match[1]!.toLowerCase() };
 }
 
 export function mergeMessages(id: string, previous: RoomMessage[], batch: RoomMessage[]) {
@@ -31,7 +54,9 @@ export function useRoomHistory({ client, botsReady, roomEvents, reconnectEpoch }
     let low = 0;
     let high = before;
     let since = before === Infinity ? 0 : Math.max(0, before - limit - 1);
-    while (ticket === version.current) {
+    // Doubling and bisecting a stable 53-bit sequence takes at most 106 probes.
+    for (let step = 0; ticket === version.current; step++) {
+      if (step >= 128) throw new Error("群历史分页未收敛，请重试。");
       const rows = (await page(since)).filter(row => row.group_id === group_id && row.seq < before);
       if (ticket !== version.current) return;
       if (!since) oldest.current = rows[0]?.seq ?? 0;
@@ -39,9 +64,13 @@ export function useRoomHistory({ client, botsReady, roomEvents, reconnectEpoch }
       if (rows.length > limit) {
         low = rows[0]!.seq;
         if (low <= since) throw new Error("群历史游标无效");
+        if (high !== Infinity && low >= high) {
+          if (before !== Infinity) throw new Error("群历史分页范围已变化，请重新加载。");
+          high = Infinity;
+        }
       } else high = since;
       since = high === Infinity
-        ? Math.max(since * 2, rows[limit]!.seq - 1)
+        ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(since * 2, rows[limit]!.seq - 1))
         : low + Math.floor((high - low) / 2);
     }
   }

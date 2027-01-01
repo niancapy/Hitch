@@ -150,6 +150,10 @@ export function RoomChat({ room, gateway, sync, refresh, toggle, show, draft, up
         }}
         onKeyDown={e => {
           if (e.nativeEvent.isComposing || sending) return;
+          if (expanded && (e.key === "Enter" || e.key === "Tab") && (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey)) {
+            if (e.key === "Enter" && e.shiftKey) setCaret(null);
+            return;
+          }
           if (expanded && (e.key === "Escape" || (!options.length && e.key === "Enter"))) {
             e.preventDefault();
             e.stopPropagation();

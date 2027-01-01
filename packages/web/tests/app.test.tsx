@@ -4249,3 +4249,130 @@ it("Rooms lets the owner deselect a newly offline candidate without losing the f
   expect(create.disabled).toBe(false);
   expect(screen.getByLabelText<HTMLInputElement>("群名").value).toBe("保留群名");
 });
+
+it("Rooms reopens the history search when new messages overtake its upper bound", async () => {
+  const history = Array.from({ length: 90 }, (_, i) => roomMessage(i + 1, "消息 " + (i + 1)));
+  const probes: number[] = [];
+  let release!: () => void;
+  await mountRooms({ "group.list_messages": ({ since, limit }: { since: number; limit: number }) => {
+    probes.push(since);
+    if (probes.length > 24) return new Error("历史请求超出测试上限");
+    const rows = history.filter(m => m.seq > since).slice(0, limit);
+    if (probes.length === 2) return new Promise(resolve => { release = () => resolve(rows); });
+    return rows;
+  } });
+  await click("打开群聊 校对组");
+  for (let seq = 91; seq <= 120; seq++) history.push(roomMessage(seq, "消息 " + seq));
+  await act(async () => release());
+  expect(probes.length, probes.join(", ")).toBeLessThanOrEqual(24);
+  const log = within(screen.getByRole("log"));
+  expect(log.getAllByRole("article").map(el => el.querySelector("p")?.textContent))
+    .toEqual(Array.from({ length: 50 }, (_, i) => "消息 " + (71 + i)));
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "加载更早消息" }).disabled).toBe(false);
+});
+
+it("Rooms bounds continuous history growth and permits a retry", async () => {
+  let tail = 90;
+  let requests = 0;
+  const { replies } = await mountRooms({ "group.list_messages": ({ since, limit }: { since: number; limit: number }) => {
+    if (++requests > 150) return new Error("历史请求超出测试上限");
+    const count = Math.min(limit, Math.max(0, tail - since));
+    if (count < 50) tail = since + 51;
+    return Array.from({ length: count }, (_, i) => roomMessage(since + i + 1, "持续写入"));
+  } });
+  await click("打开群聊 校对组");
+  expect(screen.getByRole("alert").textContent).toContain("群历史分页未收敛");
+  expect(requests).toBeLessThanOrEqual(128);
+  replies["group.list_messages"] = [roomMessage(1, "已恢复")];
+  await click("重试加载");
+  expect(screen.getByRole("log").textContent).toContain("已恢复");
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("Rooms suppresses code mentions and resumes completion after a leading inline code span", async () => {
+  await mountRooms();
+  await click("打开群聊 校对组");
+  for (const text of ["```py\n@", "~~~\n@", "`@sc"]) {
+    typeIn("群消息", text);
+    expect(screen.queryByRole("listbox"), text).toBeNull();
+  }
+  typeIn("群消息", "```code``` @sc");
+  expect(screen.getByRole("option", { name: /@scribe/ })).toBeTruthy();
+});
+
+it.each(["@sc", "@everyone"])("Rooms leaves Shift+Enter to the textarea with candidates for %s", async text => {
+  const group = { ...room, members: [scribe, { ...author, slug: "everyone" }] };
+  const { calls } = await mountRooms({ "group.list": [group], "group.get": group });
+  await click("打开群聊 校对组");
+  const input = screen.getByLabelText<HTMLTextAreaElement>("群消息");
+  typeIn("群消息", text);
+  expect(screen.getByRole("option").getAttribute("aria-disabled")).toBe(text === "@everyone" ? "true" : null);
+  expect(fireEvent.keyDown(input, { key: "Enter", shiftKey: true })).toBe(true);
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(input.value).toBe(text);
+  typeIn("群消息", text + "\n");
+  expect(input.value).toBe(text + "\n");
+  expect(calls.filter(c => c.method === "group.post_message")).toEqual([]);
+});
+
+it("Rooms does not complete or send on modified keys or during IME composition", async () => {
+  const { calls } = await mountRooms();
+  await click("打开群聊 校对组");
+  const input = screen.getByLabelText<HTMLTextAreaElement>("群消息");
+  typeIn("群消息", "@sc");
+  for (const key of ["Enter", "Tab"]) {
+    for (const modifier of ["ctrlKey", "metaKey", "altKey", "isComposing"]) {
+      expect(fireEvent.keyDown(input, { key, [modifier]: true }), key + " " + modifier).toBe(true);
+      expect(input.value).toBe("@sc");
+    }
+  }
+  expect(fireEvent.keyDown(input, { key: "Tab", shiftKey: true })).toBe(true);
+  expect(input.value).toBe("@sc");
+  typeIn("群消息", "输入法选词");
+  expect(fireEvent.keyDown(input, { key: "Enter", isComposing: true })).toBe(true);
+  expect(calls.filter(c => c.method === "group.post_message")).toEqual([]);
+});
+
+it("Rooms accepts a newer list revision after a concurrent group.get completes first", async () => {
+  const { replies, push } = await mountRooms();
+  await click("打开群聊 校对组");
+  let resolveList!: (rows: object[]) => void;
+  replies["group.list"] = new Promise(resolve => { resolveList = resolve; });
+  replies["group.get"] = { ...room, name: "较早详情", last_hlc_key: "002" };
+  await act(async () => push("event.group_resync", {}));
+  const chat = within(screen.getByRole("region", { name: "群聊" }));
+  expect(chat.getByRole("heading").textContent).toBe("较早详情");
+  await act(async () => resolveList([{ ...room, name: "最新群名", last_hlc_key: "003", paused: true }]));
+  expect(chat.getByRole("heading").textContent).toBe("最新群名");
+  expect(screen.getByRole("button", { name: "打开群聊 最新群名" }).textContent).toContain("已暂停");
+});
+
+it("Rooms excludes removed members from the sidebar and header counts", async () => {
+  const group = { ...room, members: [scribe, { ...author, deleted: true }] };
+  await mountRooms({ "group.list": [group], "group.get": group });
+  expect(screen.getByRole("button", { name: "打开群聊 校对组" }).textContent).toContain("1 位成员");
+  await click("打开群聊 校对组");
+  expect(screen.getByRole("region", { name: "群聊" }).textContent).toContain("1 位成员 · 1 在线");
+});
+
+it("Rooms reports a changed older page without dropping the loaded window", async () => {
+  const history = Array.from({ length: 200 }, (_, i) => roomMessage(i + 1, "消息 " + (i + 1)));
+  const { replies } = await mountRooms({
+    "group.list_messages": ({ since, limit }: { since: number; limit: number }) =>
+      history.filter(m => m.seq > since && (m.seq <= 60 || m.seq > 150)).slice(0, limit),
+  });
+  await click("打开群聊 校对组");
+  let reads = 0;
+  replies["group.list_messages"] = ({ since, limit }: { since: number; limit: number }) => {
+    if (++reads > 24) return new Error("历史请求超出测试上限");
+    return history.filter(m => m.seq > since && (reads > 1 || m.seq > 150)).slice(0, limit);
+  };
+  await click("加载更早消息");
+  expect(screen.getByRole("alert").textContent).toContain("群历史分页范围已变化");
+  const log = within(screen.getByRole("log"));
+  expect(log.getByText("消息 151")).toBeTruthy();
+  expect(log.queryByText("消息 150")).toBeNull();
+  await click("加载更早消息");
+  expect(log.getByText("消息 150")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
