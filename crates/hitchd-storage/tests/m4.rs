@@ -121,12 +121,35 @@ fn upgrade_v2_preserves_costs_and_replays_migration_safely() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        15
+        18
     );
     db.execute_batch(include_str!("../migrations/0003_m4_orchestrator_arena.sql"))
         .unwrap();
     db.execute_batch(
-        "DROP VIEW idle_worker_parents;
+        "DROP TRIGGER routine_start;
+         DROP INDEX routine_terminal;
+         DROP TRIGGER room_task_feedback;
+         DROP INDEX room_creator;
+         DROP TABLE room_goal_tasks;
+         DROP TABLE room_goals;
+         DROP TABLE bot_routine_runs;
+         DROP TABLE bot_routines;
+         DROP TRIGGER bot_group_retire_reservations;
+         DROP TABLE bot_group_reservations;
+         DROP TABLE bot_group_root_turns;
+         DROP TABLE bot_group_sync_cursors;
+         DROP INDEX idx_room_mutes;
+         DROP TABLE bot_group_messages;
+         DROP TABLE bot_group_members;
+         DROP TABLE bot_groups;
+         DROP TABLE bot_send_requests;
+         DROP INDEX idx_active_bot_slug;
+         ALTER TABLE bots DROP COLUMN slug;
+         ALTER TABLE bots DROP COLUMN description;
+         ALTER TABLE bots DROP COLUMN default_adapter;
+         ALTER TABLE bots DROP COLUMN default_model;
+         ALTER TABLE bots DROP COLUMN default_effort;
+         DROP VIEW idle_worker_parents;
          DROP TRIGGER accept_worker_feedback;
          DROP TRIGGER protect_worker_fence;
          DROP TABLE worker_feedback_outbox;
@@ -151,7 +174,7 @@ fn upgrade_v2_preserves_costs_and_replays_migration_safely() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        15
+        18
     );
 }
 

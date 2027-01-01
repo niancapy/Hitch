@@ -146,6 +146,7 @@ impl GatewayState {
             .storage
             .list_threads_by_mount(p.mount_id.as_ref())
             .map_err(internal)?;
+        rows.retain(|t| !crate::gateway::events::is_room_seat(&t.thread_id));
         if let Some(project) = &p.project_id {
             rows.retain(|t| t.project_id.as_ref() == Some(project));
         }
@@ -239,13 +240,17 @@ impl GatewayState {
                     return Err(denied());
                 }
                 let subscribing = matches!(call, RpcCall::ThreadSubscribe(_));
-                self.authorize_chat(id, &scope, !subscribing)
-                    .map_err(|mut err| {
-                        if subscribing && err.code == 404 {
-                            err.data = Some(serde_json::json!({"kind":"thread_missing"}));
-                        }
-                        err
-                    })?;
+                let authorization = if subscribing && !id.0.starts_with("chat_") {
+                    self.authorize_bot_subscription(id, peer)
+                } else {
+                    self.authorize_chat(id, &scope, !subscribing)
+                };
+                authorization.map_err(|mut err| {
+                    if subscribing && err.code == 404 {
+                        err.data = Some(serde_json::json!({"kind":"thread_missing"}));
+                    }
+                    err
+                })?;
                 if let RpcCall::ThreadSubscribe(p) = call {
                     let events = socket::history(self, &p.thread_id, p.after_seq).await?;
                     let mut page = Vec::new();

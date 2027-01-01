@@ -23,6 +23,9 @@ pub enum ProposalResolutionAction {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct BotDraftBindingSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mount_id: Option<MountId>,
     pub node_id: NodeId,
     pub local_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,6 +55,21 @@ pub struct BotCreationDraft {
     pub soul_md: String,
     #[serde(default)]
     pub memory_seed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub visible_nodes: Option<Vec<NodeId>>,
 }
 
 pub type BotProposeDraftParams = BotCreationDraft;

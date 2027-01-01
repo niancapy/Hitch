@@ -57,6 +57,47 @@ applies_to:
 - 卡片标记 `done` 后自动检查下游 `blocked` 卡片，排除已熔断项，前置全部完成者自动解锁为 `todo` 并广播 `event.board_updated`。
 - `is_steer: true` 的评论通过 `BoardSteerSink` 向绑定该 `issue_id` 的本机活跃线程注入纠偏指令并记录 `UserMessage` 事件；删除卡片同样广播带 `deleted: true` 的 `event.board_updated`。
 
+## 主人创建、寻址与私聊
+
+[主人 RPC](../../../crates/hitchd-bin/src/gateway/bot_owner.rs) 从本机控制面进入，跨机只允许经认证的配对节点直达宿主。接收方复核来源、目标与记录归属，不继续转发。关闭 `bots_enabled` 时返回 `-32004`。主人方法均不进入 `bot_dispatch`。
+
+- `bot.create` 默认在本机执行，也可用 `target_node_id` 选定宿主。宿主选择显式指定或首个已启用引擎，校验配额、可见节点、挂载与初始心智。迁移 0016 保留旧 Bot 的空句柄，每台宿主的有效记录独占小写 slug，由字母或数字起始，允许数字、字母、短横线和下划线，最多 64 字节。自动派生时截断并去掉末尾短横线，显式超长输入仍拒绝。
+- [创建事务](../../../crates/hitchd-bin/src/gateway/bot_factory.rs) 复用 Bot 工厂。缺省新建独立项目和主挂载，也可指定无在任 owner 的项目或宿主已有挂载。BotHome、主绑定、受监督的 owner 接管及 Mesh 操作共同提交，事务失败撤回新建心智。指定挂载在审批和提交时复核身份。删除先阻止新轮次、取消在途轮次并释放端点，再软删 Bot、停用接管并保留心智与历史。
+- 宿主分别保存 `model` 与 `effort`，更改对新会话生效。`bot.update` 省略字段或传 `null` 保留原值，空串或纯空白清除覆盖并写入 SQL `NULL`，非空值去掉首尾空白。`bot.create` 同样清理这两个字段。私聊和只读咨询忽略历史空白值，不批量改写旧记录。私聊保留线程对同一引擎的显式模型设置。没有线程设置时沿用槽位配置，未配置时由引擎决定。
+- `offer: true` 只在目标宿主写入待审批提案，主人在该宿主的收件箱批准后才创建。Bot 工具只可提案。主人直接发起的提案没有来源线程，重复决议复用原回执。
+- `bot.list` 可限定节点，缺省汇总在线宿主，单台宿主拒绝访问不影响其余节点。解析时优先使用记录 ID，显式 `@slug` 按句柄查找。跨机同名返回 409 和候选 ID，已知宿主不可用时拒绝按句柄猜测目标。远端失败不在本机创建替代记录。
+- `bot.send` 的 `send` 和 `ask` 共用持久化 BotHome。`request_id` 按来源节点和归一化的小写 UUID 去重，宿主只保存请求摘要与回执，冲突或未决时返回 409。控制端使用回执中的线程和轮次，通过 `thread.subscribe` 按序号回放并跟踪终态。跨机仅允许读取宿主确认绑定的 BotHome 或本请求端发起的咨询。宿主确认 Bot 已删除时，404 附带 `thread_missing`。控制端收到此标记、撤权 403 或咨询过期 404 后停止轮询并向等待方发送 `event.thread_deleted`。撤权仅终止订阅，普通离线 404 保留 BotHome 游标供重连。
+- [只读咨询](../../../crates/hitchd-bin/src/gateway/consult.rs) 在临时目录启动独立 ACP 会话，仅注入冷启动上下文与只读约束，不连接 Bot 工具代理，权限申请统一返回 `reject_once`。咨询正文及事件不写入 BotHome，回复上限 1 MiB，运行上限 10 分钟，终态后保留 5 分钟内存回放。先给 ACP 端点最多 5 秒关闭，再释放临时目录。
+- `msg_send` 在群聊与私聊间沿用同一 `delegation_chain`，网关逐跳追加发送者。两端复核长度等于深度、链尾等于认证发送者。私聊要求全链无重复且不含目标 Bot，累计最多三跳。群聊跳过已在链上的 Bot，深度 4 只投递、不唤醒。
+- 群聊实时投递和断线同步共用 Mesh 内部消息，主人 RPC 和 UI 事件只返回原群消息。多跳路由随提及列表原子保存在 `mentions_json` 对象中，兼容读取旧数组。首跳可从认证发送者还原，更早版本缺少完整链的多跳历史只回放、不触发自动委派。
+
+## 跨设备 Room
+
+- [群元数据](../../../crates/hitchd-bin/src/gateway/groups/metadata.rs) 沿用 `group.*`。迁移 0017 保留旧简介和墓碑。创建、更新、删除与增删成员、静音通过同一 SQLite 事务写入 HLC 日志和投影。按 ID 或句柄选择成员，群内保留绑定的宿主和句柄。重名时用候选 ID 消歧。成员墓碑先到时，普通更新和暂停会清除已失效的默认成员，将依赖它的 `default_bot` 降为 `mentions`。显式指定默认成员或选择 `default_bot` 仍须通过成员校验。`group.update/delete` 可带 `expected_last_hlc_key`，版本不符返回 409。删除保留历史并从列表移除，墓碑优先于离线改名。静音操作独立按入群版本排序，乱序重放不能恢复已移除成员，也不影响再次入群。旧 Bot 经宿主确认没有句柄时沿用符合句柄规范的名称。关停 Bot 时群 RPC 返回 -32004。
+- 主人正文的 `@slug`、`@all`、`@everyone` 与显式提及合并，句柄和广播词忽略 ASCII 大小写。跳过围栏和行内代码，行首成对的三反引号后继续解析。旧客户端的裸 ID 仍可存档，只有活跃未静音成员才能被唤醒。无提及时 `all` 延续原有广播行为，`mentions` 静默，`default_bot` 仅触发指定成员。Bot 发言只看显式提及。`message_kind` 缺省 `message`，可选 `question`、`handoff`、`status`。状态只归档与广播。群工具仅对调用者当前所在群开放，历史最多 50 条。
+- [投递与恢复](../../../crates/hitchd-bin/src/gateway/groups/history.rs) 按来源节点及群保存时间与消息 ID。实时消息不推进补拉游标。补拉新消息和游标同事务，单条拒收可越过，错源、错群、乱序和存储失败停页。发帖 `request_id` 与摘要随消息保存，重试复用原回执，异参返回 409。`seq` 按本机入库顺序递增，跨机按消息 ID 去重。
+- [轮次控制](../../../crates/hitchd-bin/src/gateway/groups/control.rs) 沿用已认证 Mesh 内部请求，未获得根节点预留时禁止执行。每根默认 12 轮，按触发消息、宿主和 Bot 去重计数，熔断标记和一次性系统提示同事务落盘。跨群和私聊接力保留来源群、沿途群暂停批次及同一预算。暂停和删除按轮次 ID 取消，等待本机、成员宿主与根节点登记的在途宿主确认，失联时报错，已提交的暂停和墓碑保留。本机按当前批次持久化停止确认，恢复时补齐缺少的确认并切换批次。已确认或已切换批次释放残留预留，不返还轮次。暂停期间仍收发，旧批次补拉不触发新轮。
+- 群轮次复用 BotHome 的宿主绑定与互斥锁，获得锁后先复核暂停批次再唤醒。每个 Bot 在每个群使用独立的[内部席位线程](../../../crates/hitchd-bin/src/gateway/events.rs)，携带群根的私聊另按来源群分隔。事件、检查点与重放归属席位，席位不进入 `thread.list`，用席位 ID 订阅、查询工作区差异或绑定 Home 均返回 404。群内提案仍用 Home 校验权限，服务端生成的提案 ID 保存席位归属，延迟审批回执也写回原席位。显式发送给主人的 `user_dm` 以独立消息写入 Home。ACP 端点和工具代理在群轮次边界退役，重启时中断的群轮次不走 Home 的自动续跑。
+- [CLI](../../../crates/hitchd-bin/src/cli/rooms.rs) 的 `room` 和 `group` 共用命令目录，详见 `hitch skills get rooms`。例如 `hitch room post Team --kind status --file -` 和 `hitch group messages Team --watch --since 0 --timeout 30s`。监听按行输出 JSON，15 秒保活写 stderr，超时退出 124。收到 `event.group_resync` 或重连时从已输出序号补拉，断线退避重试并重新校验同一节点的运行信息。自动发现的连接在重启期间等待缺失的 `runtime.json`，不探测配置中的备用地址。旧 PID 与启动时间未变时，原端口返回 `WRONG_SERVICE` 也继续退避，受原超时限制。显式指定 `--listen` 或发现新实例时，`WRONG_SERVICE` 立即返回。TS 客户端通过 `onGroupResync` 通知调用者刷新列表和消息。
+
+## 群目标与任务
+
+[迁移 0018](../../../crates/hitchd-storage/migrations/0018_goals_and_routines.sql) 随存储升级事务提交。群创建节点独占目标和任务。网关从群创建操作的 actor 定位宿主，找不到创建记录时拒绝写入。已认证的配对主人可以经 Mesh 操作，接收节点重新核对来源、群墓碑与归属，拒绝再次转发。目标、任务和例程均不进入 Bot 能力白名单。关闭 Bot 后 RPC 返回 `-32004`，历史保留。
+
+- [目标](../../../crates/hitchd-bin/src/gateway/planning/goals.rs) 由 `group.goal_get/set/clear` 读写。初始版本为 0。清除保留空正文和递增版本。修改必须提交当前 `expected_revision`，冲突返回 409。用 `hitch room goal show Team` 读取，首次写入可用 `hitch group goal set Team --expected-revision 0 --file -`。
+- `group.task_list/add/assign/update/cancel` 按群隔离。新增按版本 0 创建，后续版本按任务独立递增。分配时验证活跃成员、Bot 和宿主。成员退出后仍可取消未派发任务。依赖只接受同群现有任务，拒绝重复和环。前置全部成功才解除阻塞。用 `hitch room task add Team --title Test --deps ID` 新建，更新时用 `--deps -` 清空依赖。
+- 执行仍走 [Direct 授权入口](m4-orchestrator.md)。创建或更新任务时用 `--linked-task-id` 或 `--linked-run-id` 关联群创建节点已有的调度任务。任务 ID 重名时提供 Run 消歧。远端须为原 Direct 控制者。父线程与任务 ID 唯一绑定，启动重试随原任务切换 Run。原请求重试按持久绑定复核控制者，返回首次回执。状态和 Run 都未变化时，重复反馈不推进版本。群内只展示状态、产物 ID 和有无待答门禁。已关联任务的取消须经原 Worker 入口，避免将取消意图误报成已停止。
+
+## 主人例程
+
+`hitch bot routine` 与 `hitch bot routines` 共用 `list/show/create/update/pause/resume/run/delete`，对应 `bot.routine_*`，其中 show 调用 get。由 Bot 宿主保存计划，修改时可用 `--expected-revision` 检查配置版本。CLI 更新必须提供至少一个配置字段或提示正文。删除为软删除。暂停阻止手动和自动启动，恢复按当前时间重算。
+
+- [时刻计算](../../../crates/hitchd-bin/src/gateway/planning/schedule.rs) 接受未来 UTC 毫秒时间戳 `at`、正整数秒 `every` 和五字段 `cron`。省略时区使用 UTC，也接受 Z 和 ±HH:MM 固定偏移，最大 ±14:00。其他名称或非法偏移返回 `-32602`。例如 `hitch bot routine create @scout --name Check --kind cron --expr '0 9 * * MON-FRI' --timezone +08:00 --file -`。
+- [调度循环](../../../crates/hitchd-bin/src/gateway/planning/routines.rs) 只在启用时启动。每半秒最多处理 32 项，取得写锁后计算延迟。同一时隙内，`at` 和 `cron` 允许延迟不足 60 秒，`every` 允许延迟不足一个周期且小于 60 秒。1 秒周期仍须在 1 秒内认领。重启前的时隙、跨槽或超出宽限时，默认 `skip` 直接前移，`coalesce_latest` 至多认领最近一次。下一时刻与唯一时隙认领同事务落盘。一次性任务到期后下一时刻为空。
+- 例程的暂停由 `bot.routine_pause` 控制，`bot.sleep` 阻止该 Bot 的全部例程。Direct Hold 属于父线程，Room Hold 属于群席位，两者均不跨作用域暂停 BotHome。触发前复核控制者配对、BotHome、睡眠、暂停、引擎、配额和节点日预算。派发前预留轮次 ID，复用主人发送和 ACP。回执表示接受，终态以持久化轮次事件为准。重启时中断的例程只记失败，结果不明的认领保留 unknown，不通过 Home 续跑。
+- 已保存的例程文案如命中新登记的密钥，禁止运行，允许暂停、停用和删除。读取及重放回执按当前密钥脱敏。
+- [请求去重](../../../crates/hitchd-bin/src/gateway/planning.rs) 复用宿主 `bot_send_requests`，写方法在 params 内携带 UUID `request_id`。按来源节点和 ID 查重，摘要绑定方法与规范参数。相同请求复用已提交结果，异参或结果未定返回 409。手动运行独立于定时时隙，先提交执行意图再派发。客户端收到 `event.group_goal_updated` 或 `event.bot_routine_updated` 后按标识重读，断线或 `event.group_resync` 后刷新快照。通知不携带正文和 prompt。
+
 ## 常驻 Bot、L0/L1/L2 与 SHA-256 防重注入
 
 [BotHostManager](../../../crates/hitchd-orchestrator/src/bot_host.rs) 与 [BotMindStore](../../../crates/hitchd-orchestrator/src/bot_mind.rs) 管理跨会话常驻智能体：
@@ -72,6 +113,7 @@ applies_to:
 
 - **第一道围栏（宿主侧）**：调度及 `GatewayWorker` 跨机执行前由 `assert_node_visible` 与 `ProjectTakeoverManager::assert_bot_can_dispatch` 联合校验目标节点在 `visible_nodes` 内、Bot 持有该工程有效接管且请求工种满足 `allowed_profiles` 白名单，并签发/透传 `BotCapabilityToken`、`bot_id` 与 `requested_profile`（覆盖 `dispatch_bot_remote_request`、`board_verify` 与 `remote_turn`）。
 - **第二道围栏（目标侧）**：宿主经 [bot_token](../../../crates/hitchd-mesh/src/bot_token.rs) 使用本机 Ed25519 私钥签发带 `hitch-bot-cap-v1\0` 域分离前缀的 `BotCapabilityToken`。目标节点在 `receive_bot_dispatch`、`receive_board_verify` 与 `receive_worker` 中统一经 `verify_incoming_bot_token_from` 校验全字段：签发者 `issuer_node_id` 与认证来源一致、`bot_id` 匹配、互信公钥与 Ed25519 签名、有效期与时钟漂移、本机位于 `visible_nodes`，且当 `allowed_profiles` 非空时必须显式提供并命中 `requested_profile`；伪造、篡改、缺失工种、过期或越权请求均硬拒绝（403）。
+- 验签后的 `bot_dispatch` 只接收专用私聊 `bot_dm`、可见 BotHome 的 `thread.prompt` 和 `node.agents_probe`。同帧混用 `bot_dm` 与 `call` 或读取 `bot.mind_history` 返回 403。其他请求统一返回 403，包括新增方法。禁止进入通用 Mesh 分发。见[有效签名的越权回归](../../../crates/hitchd-bin/tests/gateway/m5.rs)。
 - **规范 HLC 键与原子换帅**：[ProjectTakeoverManager](../../../crates/hitchd-orchestrator/src/takeover.rs) 与 [Storage](../../../crates/hitchd-storage/src/bots.rs) 通过 `bind_takeover_atomic` 与 `delete_bot_and_deactivate_takeovers` 在单条 SQLite `TransactionBehavior::Immediate` 事务内原子校验工程/Bot 存活、按 `(project_id, role)` 失活原活跃接管并写入新状态；编排层不再写入非规范伪 HLC 键，统一由网关 `record_and_broadcast_op` 赋予规范 HLC 键并广播 `event.takeover_updated` 与 oplog。
 
 ## board-mcp 与四大薄工作台不变量

@@ -20,7 +20,7 @@ applies_to:
 
 ## 本机网关
 
-- [hitchd-bin](../../../crates/hitchd-bin/src/gateway/mod.rs) 仅监听 `127.0.0.1` 或 `::1`。升级 `/ws` 时要求唯一的 `Host`，主机限 `127.0.0.1`、`localhost` 或 `[::1]`，端口须与实际监听端口一致。允许省略 `Origin`。若提供，须为唯一的 `http://<Host>`、`https://<Host>` 或桌面来源 `http://tauri.localhost`、`https://tauri.localhost`、`tauri://localhost`，否则返回 HTTP 403。
+- [hitchd-bin](../../../crates/hitchd-bin/src/gateway/mod.rs) 仅监听 `127.0.0.1` 或 `::1`。升级 `/ws` 时要求唯一的 `Host`，主机限 `127.0.0.1`、`localhost` 或 `[::1]`，端口须与实际监听端口一致。没有 `Origin` 时必须提交主人 Bearer 凭证。提供 `Origin` 时须为唯一的 `http://<Host>`、`https://<Host>` 或桌面来源 `http://tauri.localhost`、`https://tauri.localhost`、`tauri://localhost`，否则返回 HTTP 403。
 - [WebSocket](../../../crates/hitchd-bin/src/gateway/socket.rs) 每条连接使用两条有界发送队列，控制响应和心跳优先，大响应与线程事件走批量队列。发送或刷新超时为 5 秒。订阅先注册广播接收器，再从 SQLite 按每页 100 条查询 `seq > after_seq`。首批随 RPC 返回，余量与实时事件经 `event.thread_event` 推送。重叠部分按游标去重，广播落后时从已发送的游标重新查库。
 - WebSocket 传输上限为 8 MiB。超过 4 MiB 的 JSON-RPC 请求在分发前返回 `-32602`。历史回放和实时推送按完整通知的 UTF-8 字节数判定是否超限。超过 8 MiB 时保留线程和序号，载荷替换为 `{"truncated":true,"original_bytes":原通知字节数}`，超过 128 KiB 的轮次或条目标识也会清空。摘要进入发送队列后继续推进游标。
 - 每条连接最多同时订阅 128 个线程。M2 网关扩展 `thread.unsubscribe` 接收 `{"thread_id":"…"}`，停止当前连接上该线程的推送并释放名额。重复退订同样返回 `{"unsubscribed":true}`。
@@ -31,8 +31,17 @@ applies_to:
 - [构建脚本](../../../crates/hitchd-bin/build.rs) 以 `packages/web/dist/index.html` 为入口，存在时用 `rust-embed` 嵌入 Web 构建产物，缺失时嵌入占位页。静态路由拒绝路径穿越，前端路由回退到首页。
 
 - [线程权限](../../../crates/hitchd-bin/src/gateway/runtime.rs) 默认为 `ask`，旧值 `read_only` 按 `ask` 处理。`thread.prompt` 指定的权限写入 SQLite，后续轮次沿用。队列中冻结的权限仅覆盖当轮，`turn_started.frozen_config.permission_mode` 记录实际档位。切换档位时重建 ACP 会话，预热池也按档位隔离。`auto` 沿用节点沙箱设置，`full_access` 信任工作区并关闭操作系统沙箱。只读挂载的写入限制仍由挂载层执行。
-- 默认网关停用 Bot。Bot、群聊、接管及相关提案 RPC 返回 `-32004`（`Bot subsystem is disabled`）。保留 Bot 数据和底层模块，移除空闲扫描，不补拉群消息、不自动唤醒或续跑 Bot 主线程，也不注入 Bot 工具和心智。普通线程的权限审批和中断恢复继续运行。
+- `node.local.toml` 的 `bots_enabled` 缺省为 true。设为 false 或以 `HITCH_DISABLE_BOTS=1` 启动时关闭 Bot，环境覆盖不回写配置。关闭时 Bot、群聊、接管及相关提案 RPC 返回 `-32004`（`Bot subsystem is disabled`）。保留 Bot 数据和底层模块，不补拉群消息、不自动唤醒或续跑 Bot 主线程，也不注入 Bot 工具和心智。普通线程的权限审批和中断恢复继续运行。
 - 已移除看板 RPC、事件、工具和 `board-mcp`。项目、挂载、独占租约和 Mesh 同步继续运行。[追踪瀑布图](../../../crates/hitchd-bin/src/observability.rs) 仍可按 `trace_id` 或 `issue_id` 聚合线程、Worker 运行和产物，无本地线程时可由产物关联远端追踪。资源仪表盘的 `open_issues` 固定为 0，配额与费用统计保持原口径。
+
+## 本机运行文件与主人连接
+
+- 绑定成功后，[发现模块](../../../crates/hitchd-bin/src/gateway/discovery.rs) 以同目录临时文件写入、同步并替换 `HITCH_HOME/runtime.json`。Unix 权限为 `0600`。读取时拒绝组或其他用户可写的父目录，禁止跟随文件符号链接。对已打开的描述符核对普通文件、当前有效 UID、私有权限和 8192 字节上限。文件记录实际回环地址、PID、节点 ID、版本、启动毫秒数和每次监听重新生成的 `cli_token`。正常停机只清理本次发布的文件。崩溃遗留文件由下一实例覆盖。
+- 连接地址按 `--listen`、运行文件、节点配置、`127.0.0.1:9400` 顺序选取。`GET /health` 仅返回公开身份、PID、启动时间和生效的 `bots_enabled` 等状态。CLI 核对服务名、协议、节点、PID 和启动毫秒数后才向同一地址提交凭证。热升级能改变活动槽位版本，版本号不参与实例比对。`/ws` 接受 `Authorization: Bearer <token>` 或 `?token=<token>`，在固定长度上恒定时间比对。重复、混用或无效凭证一律返回 401，即使提供合法 Origin。CLI 使用请求头，桌面端注入时禁止记录带令牌的 URL。
+- 浏览器和 Tauri 在未带凭证时沿用同源或桌面来源白名单。阶段 4 桌面端接入令牌注入后再收紧静态 Origin 兜底。默认防护依靠 `0600` 凭证、子进程环境剥离及独立 Tool Broker 作用域。同 UID 的任意代码仍可能读取主人文件、删除环境标记或自行构造 Origin。高敏场景应启用 `enable_os_sandbox` 并配置系统级文件和网络访问限制。
+- 本机 WebSocket 对写请求支持可选顶层 `request_id`（UUID）。[重试记录](../../../crates/hitchd-bin/src/gateway/requests.rs) 在 RPC 解析成功后按方法和 UUID 保存最近 256 个步骤，同参数复用结果，冲突、执行中或结果未知返回 409。超过 128 KiB 的结果不回放。重启或淘汰后不保证去重。交接同时透传 `handoff_id`，沿用目标侧持久化校验。门禁自身的 `params.request_id` 独立绑定待答请求。
+
+远端 `thread.set_model` 回复必须匹配原请求的控制端、宿主、Direct 线程 ID 和适配器，防止将后续正文送往其他会话。CLI 交接结果保留 `requires_manual_copy` 和 `brief_path`，便于向不支持自动填入的 TUI 传递摘要。
 
 ## 删除普通会话
 
@@ -67,6 +76,14 @@ Windows 在用户交互会话内复用通过探测的服务。仅在连接失败
 [自动更新](../../../packages/desktop/src-tauri/src/updater.rs) 在注册插件、检查与安装时共用配置判断。仅当 Tauri 更新插件能解析配置、签名公钥非空且至少有一个更新地址时才注册。未配置时检查返回当前版本及 `configured: false`、`available: false`。正式构建由 [发布脚本](../../../scripts/package-release.mjs) 注入更新配置。[本地打包脚本](../../../scripts/package-desktop-local.mjs) 收集 macOS DMG 后删除构建目录中的中间产物 `macos/Hitch.app`，避免 Spotlight 重复索引。
 
 [发布工作流](../../../.github/workflows/release.yml) 仅在同时配置更新公钥和签名私钥时启用自动更新。演练和正式发布都核验 5 个守护进程归档和 5 个桌面安装包。启用更新时还须提供 Windows NSIS、Linux AppImage 和两个 macOS 架构的签名，缺件时停止汇总。macOS 的 DMG 用于手动安装，`latest.json` 指向对应架构的 `.app.tar.gz`。
+
+## hitch 命令行分发
+
+[发布脚本](../../../scripts/package-release.mjs) 在每个 daemon 包只放一份 `hitchd`。macOS 和 Linux 解压后可直接运行 `./hitch --help`，其中 `hitch` 是指向同目录 `hitchd` 的相对软链。也可以用 `sh install-hitch [目录]` 将入口链接到 PATH 目录，缺省为 `$HOME/.local/bin`。桌面包附带同一个辅助脚本，macOS 位于应用包的 `Contents/Resources`，Linux 在应用资源目录。请使用持久安装目录，AppImage 临时挂载点在退出后会失效。原位升级保留链接。迁移目录或卸载前，核对 `readlink` 结果后移除自己创建的链接。
+
+Windows 的 daemon 归档和桌面安装包都提供 `hitch.exe` 与 `hitchd.exe`。将包含这两个文件的目录加入 PATH 后即可运行 `hitch --help`。卸载后清理自行添加的 PATH 项。[原生转发器](../../../crates/hitchd-bin/src/hitch_shim.rs) 从自身所在目录或上一级定位守护程序，检查规范路径以拒绝递归，直接启动进程并传递原始参数、标准流和退出码。仅向子进程设置 `HITCH_CLI_AS_HITCH=1`。转发器收到该标记时拒绝再次转发，避免两个入口互相调用。
+
+打包默认取守护程序同目录的 `hitch.exe`，可用 `--shim <路径>` 指定。转发器须为单独的非空文件，小于守护程序且不超过 2 MiB。Windows 桌面包将两者作为独立的 Tauri sidecar 暂存。
 
 ## 验证入口
 

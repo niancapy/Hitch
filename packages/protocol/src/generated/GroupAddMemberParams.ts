@@ -3,4 +3,4 @@ import type { GroupId } from "./GroupId";
 import type { GroupMemberKind } from "./GroupMemberKind";
 import type { NodeId } from "./NodeId";
 
-export type GroupAddMemberParams = { group_id: GroupId, member_kind: GroupMemberKind, member_id: string, bot_host_node_id?: NodeId, muted?: boolean, };
+export type GroupAddMemberParams = { group_id: GroupId, bot_id?: string, slug?: string, member_kind?: GroupMemberKind, member_id?: string, bot_host_node_id?: NodeId, muted?: boolean, };

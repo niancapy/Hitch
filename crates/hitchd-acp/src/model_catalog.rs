@@ -529,6 +529,7 @@ async fn live(
 async fn codex_models(program: &Path, path: &str) -> io::Result<Vec<ModelInfo>> {
     let dir = tempfile::tempdir()?;
     let spec = ManagedCommandSpec::new(program)
+        .agent()
         .arg("app-server")
         .env("CODEX_HOME", dir.path())
         .env("PATH", path)
@@ -660,7 +661,7 @@ impl NodeAgentRegistry {
                     }
                 }
                 spec.env_remove.extend_from_slice(&self.env_remove);
-                if let Ok(output) = spawn_and_capture(spec, fallback_budget()).await
+                if let Ok(output) = spawn_and_capture(spec.agent(), fallback_budget()).await
                     && output.status.success()
                 {
                     for line in String::from_utf8_lossy(&output.stdout).lines() {

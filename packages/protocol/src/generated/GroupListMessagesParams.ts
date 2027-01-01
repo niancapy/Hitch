@@ -2,4 +2,4 @@
 import type { GroupId } from "./GroupId";
 import type { GroupMessageId } from "./GroupMessageId";
 
-export type GroupListMessagesParams = { group_id: GroupId, after_message_id?: GroupMessageId, limit?: number, };
+export type GroupListMessagesParams = { since?: number, group_id: GroupId, after_message_id?: GroupMessageId, limit?: number, };

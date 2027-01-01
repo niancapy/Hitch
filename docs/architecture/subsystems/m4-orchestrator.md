@@ -16,7 +16,7 @@ applies_to:
 
 [网关后端](../../../crates/hitchd-bin/src/gateway/orchestration.rs) 把共享的 Storage、SecretRedactor、节点注册表和 MeshRouter 接到 [WorkerOrchestrator](../../../crates/hitchd-orchestrator/src/worker.rs)。目录按 visible_nodes 过滤本机和可路由的互信节点。槽位须启用，探针须发现二进制且鉴权就绪，配额健康时才可选。profile.list、profile.upsert、profile.delete 读写本机配置，按主选及 fallback_chain 决定节点、引擎、模型和推理强度。
 
-`hitchd worker-mcp [--depth <u8>] [--parent-thread <id>] [--visible-nodes <id1,id2>]` 独占 HITCH_HOME 对应的 SQLite 实例锁，通过标准输入输出逐行处理 JSON-RPC。worker_wait 独立并发等待，控制请求按输入顺序执行，worker_reply、worker_inspect 和 worker_release 可立即处理。有界队列交给单一写端逐帧输出，以请求 ID 关联响应。EOF 后排空已派发请求。独立 CLI 使用本地目录，提供 worker_catalog、worker_spawn、worker_inspect、worker_wait、worker_reply、worker_release。调用者范围由进程参数确定，depth ≥ 1 时内核拒绝派生并返回 MaxDepthExceeded。
+`hitchd worker-mcp [--depth 1] [--parent-thread <id>] [--visible-nodes <id1,id2>]` 独占 HITCH_HOME 对应的 SQLite 实例锁，通过标准输入输出逐行处理 JSON-RPC。worker_wait 独立并发等待，控制请求按输入顺序执行，worker_reply、worker_inspect 和 worker_release 可立即处理。有界队列交给单一写端逐帧输出，以请求 ID 关联响应。EOF 后排空已派发请求。独立 CLI 使用本地目录，提供 worker_catalog、worker_spawn、worker_inspect、worker_wait、worker_reply、worker_release。无参数的独立主人进程须提供 `HITCH_WORKER_MCP_TICKET` 并原子消费本机主人预置的 `HITCH_HOME/worker-mcp-<uuid>` 一次性文件。旧版 `--depth 1` 须通过相同环境变量提供独立的 `HITCH_HOME/worker-mcp-catalog-<uuid>` 一次性票据，仅可查询本机受限目录，忽略自报父线程，派生返回 MaxDepthExceeded。拒绝自报 Bot、项目和深度 0。
 
 目标节点在拉起子进程前重新校验 ensure_enabled。子 Worker 的独立注册表剔除编排参数、槽位环境和父进程继承的编排变量。会话仅使用 AcpEndpoint，Pi 使用 RPC。未绑定 Direct 派发的旧版 mailbox 文本只可结束等待，不能授予工具权限。执行节点在根锁内对比 Worker 运行前后的工作区。Git 目录比较两棵临时树，报告相对路径、增删行数。普通目录复用文件清单，报告写入和删除数量。报告经 sanitize_task_report 脱敏和截断。执行 future 持有 endpoint，取消会释放 ManagedChild 的作业或进程组。
 
@@ -40,7 +40,7 @@ quota.status_get 与 quota.cooldown_clear 省略 target_node_id 时查询本机�
 
 ## 3A · Direct 父线程调度与反馈
 
-[网关](../../../crates/hitchd-bin/src/gateway/orchestration.rs) 通过 OnceLock 惰性创建每个网关唯一的 `Arc<WorkerOrchestrator>`。后端弱引用网关。交接、Bot、Direct 工具、取消、在途任务和等待者共享实例。独立 worker-mcp 仍保留原有 CLI 行为。Direct 和 BotHome 的会话代理只转发请求，不打开数据库。Direct 预热进程在 initialize 阶段不接收代理凭据，领用时才将当次代理绑定到 session/new。Bot 默认关闭，原有可见范围、宿主与能力令牌门禁保持生效。
+[网关](../../../crates/hitchd-bin/src/gateway/orchestration.rs) 通过 OnceLock 惰性创建每个网关唯一的 `Arc<WorkerOrchestrator>`。后端弱引用网关。交接、Bot、Direct 工具、取消、在途任务和等待者共享实例。Direct 和 BotHome 的会话代理只转发请求，不打开数据库。Direct 预热进程在 initialize 阶段不接收代理凭据，领用时才将当次代理绑定到 session/new。Bot 默认开启，原有可见范围、宿主与能力令牌门禁保持生效。
 
 [Direct 工具](../../../crates/hitchd-bin/src/gateway/orchestration/direct/tools.rs) 仅绑定本机持有的无 Bot 的 Direct 根线程。每次调用重新校验父线程、远端控制者的配对、父挂载和同工程目标挂载。worker_spawn 接受 prompt、可选 task_id 和 deps、node_id、target_mount_id、workspace_strategy 及 profile_id 或 adapter。工种冻结主引擎和预算，派单固定在一个执行节点，不自动跨机降级。本机未选挂载时使用独立目录。本机 Direct 临时 Git 工作树按 `worker-<run_id>` 保留，续答复核源目录、工作树和 Git 指针，交付前不自动删除。远端要求同工程挂载。ReadOnly 禁止提权，InPlaceExclusive 在目标端检查租约。Bot 有挂载且省略策略或指定 GitWorktree 时走 GuardedMountWorker，目标按本机挂载和原能力令牌复核，旧端无法识别步骤时拒绝。worker_list、worker_inspect、worker_reply、worker_cancel 和兼容的 worker_wait、worker_release 受父线程限制。
 

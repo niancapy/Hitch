@@ -63,21 +63,151 @@ pub struct BotGroupMessage {
     pub created_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupReplyMode {
+    Mentions,
+    #[default]
+    All,
+    DefaultBot,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupMessageKind {
+    #[default]
+    Message,
+    Question,
+    Handoff,
+    Status,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RoomMember {
+    #[serde(flatten)]
+    pub member: BotGroupMember,
+    pub slug: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RoomRecord {
+    pub group_id: GroupId,
+    pub name: String,
+    pub description: String,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub created_at_ms: i64,
+    pub last_hlc_key: String,
+    pub deleted: bool,
+    pub members: Vec<RoomMember>,
+    #[serde(default)]
+    pub reply_mode: GroupReplyMode,
+    pub default_bot_id: Option<String>,
+    #[serde(default = "default_turns")]
+    pub max_root_turns: u32,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub hold_id: String,
+}
+
+fn default_turns() -> u32 {
+    12
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RoomMessage {
+    #[serde(flatten)]
+    pub message: BotGroupMessage,
+    #[serde(default)]
+    pub message_kind: GroupMessageKind,
+    #[serde(default, with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub seq: u64,
+    pub root_id: Option<GroupMessageId>,
+    pub root_node_id: Option<NodeId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RoomPage {
+    pub messages: Vec<RoomMessage>,
+    pub has_more: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct GroupCreateParams {
     pub name: String,
     #[ts(optional)]
     pub description: Option<String>,
+    #[ts(optional)]
+    pub members: Option<Vec<String>>,
+    #[ts(optional)]
+    pub bot_id: Option<String>,
+    #[ts(optional)]
+    pub slug: Option<String>,
+    #[ts(optional)]
+    pub reply_mode: Option<GroupReplyMode>,
+    #[ts(optional)]
+    pub default_bot_id: Option<String>,
+    #[ts(optional)]
+    pub max_root_turns: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct GroupListParams {}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct GroupGetParams {
+    pub group_id: GroupId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct GroupUpdateParams {
+    pub group_id: GroupId,
+    #[ts(optional)]
+    pub name: Option<String>,
+    #[ts(optional)]
+    pub description: Option<String>,
+    #[ts(optional)]
+    pub reply_mode: Option<GroupReplyMode>,
+    #[ts(optional)]
+    pub default_bot_id: Option<String>,
+    #[ts(optional)]
+    pub max_root_turns: Option<u32>,
+    #[ts(optional)]
+    pub paused: Option<bool>,
+    #[ts(optional)]
+    pub expected_last_hlc_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct GroupDeleteParams {
+    pub group_id: GroupId,
+    #[ts(optional)]
+    pub expected_last_hlc_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct GroupSetMemberMutedParams {
+    pub group_id: GroupId,
+    #[ts(optional)]
+    pub bot_id: Option<String>,
+    #[ts(optional)]
+    pub slug: Option<String>,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct GroupAddMemberParams {
     pub group_id: GroupId,
-    pub member_kind: GroupMemberKind,
-    pub member_id: String,
+    #[ts(optional)]
+    pub bot_id: Option<String>,
+    #[ts(optional)]
+    pub slug: Option<String>,
+    #[ts(optional)]
+    pub member_kind: Option<GroupMemberKind>,
+    #[ts(optional)]
+    pub member_id: Option<String>,
     #[ts(optional)]
     pub bot_host_node_id: Option<NodeId>,
     #[ts(optional)]
@@ -87,8 +217,14 @@ pub struct GroupAddMemberParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct GroupRemoveMemberParams {
     pub group_id: GroupId,
-    pub member_kind: GroupMemberKind,
-    pub member_id: String,
+    #[ts(optional)]
+    pub bot_id: Option<String>,
+    #[ts(optional)]
+    pub slug: Option<String>,
+    #[ts(optional)]
+    pub member_kind: Option<GroupMemberKind>,
+    #[ts(optional)]
+    pub member_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -99,6 +235,10 @@ pub struct GroupPostMessageParams {
     pub message_id: Option<GroupMessageId>,
     pub body_md: String,
     #[ts(optional)]
+    pub message_kind: Option<GroupMessageKind>,
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    #[ts(optional)]
     pub mentions: Option<Vec<String>>,
     #[ts(optional)]
     pub reply_to_id: Option<GroupMessageId>,
@@ -106,6 +246,9 @@ pub struct GroupPostMessageParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct GroupListMessagesParams {
+    #[serde(default, with = "crate::safe_int")]
+    #[ts(optional, type = "number")]
+    pub since: Option<u64>,
     pub group_id: GroupId,
     #[ts(optional)]
     pub after_message_id: Option<GroupMessageId>,

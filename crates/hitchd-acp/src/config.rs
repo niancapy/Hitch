@@ -79,6 +79,8 @@ pub enum ConfigError {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeLocalConfig {
+    #[serde(default = "default_true")]
+    pub bots_enabled: bool,
     pub config_revision: u64,
     pub node_id: String,
     pub display_name: String,
@@ -196,7 +198,15 @@ fn hostname() -> String {
         .into()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 impl NodeLocalConfig {
+    pub fn bots_enabled(&self) -> bool {
+        self.bots_enabled && env::var_os("HITCH_DISABLE_BOTS").as_deref() != Some("1".as_ref())
+    }
+
     /// Only first startup may run discovery. A competing creator owns its settings.
     pub async fn initialize(
         home: &HitchHomePaths,
@@ -244,6 +254,7 @@ impl NodeLocalConfig {
 
     fn defaults(home: &HitchHomePaths) -> Self {
         Self {
+            bots_enabled: true,
             config_revision: 1,
             node_id: uuid::Uuid::new_v4().to_string(),
             display_name: hostname(),

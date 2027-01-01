@@ -254,7 +254,7 @@ impl GatewayState {
 
 pub(super) enum Command {
     Removed(PtyRemovedNotification),
-    Rpc(Option<JsonRpcId>, Box<RpcCall>),
+    Rpc(Option<JsonRpcId>, Box<RpcCall>, Option<super::requests::Receipt>),
     Input(
         PtySessionId,
         Bytes,
@@ -360,7 +360,7 @@ impl Client {
                 },
                 command = rx.recv() => command.ok_or(())?,
             };
-            let (id, call) = match command {
+            let (id, call, receipt) = match command {
                 Command::Input(id, bytes, deadline, request, target) => {
                     let result = match self.remote.get(&id) {
                         Some(slot) if target.as_ref().is_none_or(|node| node == &slot.node) => {
@@ -389,7 +389,7 @@ impl Client {
                     }
                     continue;
                 }
-                Command::Rpc(id, call) => (id, *call),
+                Command::Rpc(id, call, receipt) => (id, *call, receipt),
             };
             if id.is_none() && matches!(call, RpcCall::PtyAttach(_)) {
                 continue;
@@ -402,14 +402,16 @@ impl Client {
                     .route_pty(state, node.clone(), call, &mut peers, out)
                     .await;
                 if let Some(id) = id {
+                    super::requests::finish(receipt, &result);
                     out.reply(id, result).await?;
                 }
                 continue;
             }
             let Some(service) = &state.pty else {
                 if let Some(id) = id {
-                    out.reply(id, Err(error(-32001, "Terminal service not mounted")))
-                        .await?;
+                    let result = Err(error(-32001, "Terminal service not mounted"));
+                    super::requests::finish(receipt, &result);
+                    out.reply(id, result).await?;
                 }
                 continue;
             };
@@ -452,6 +454,7 @@ impl Client {
             } else {
                 let result = self.dispatch(state, service.as_ref(), call, None).await;
                 if let Some(id) = id {
+                    super::requests::finish(receipt, &result);
                     out.reply(id, result).await?;
                 }
             }

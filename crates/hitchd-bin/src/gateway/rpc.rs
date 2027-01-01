@@ -50,10 +50,6 @@ pub(super) fn target(call: &RpcCall) -> RpcResult<Option<&NodeId>> {
         RpcCall::PtyKill(p) => Some(&p.target_node_id),
         RpcCall::PtyWriteInput(p) => p.target_node_id.as_ref(),
         RpcCall::AgentCapabilitiesRefresh(p) => p.node_id.as_ref(),
-        RpcCall::BotMindGet(_)
-        | RpcCall::BotMindHistory(_)
-        | RpcCall::BotMindPut(_)
-        | RpcCall::BotMindRollback(_) => None,
         _ => return Err(unknown()),
     })
 }
@@ -118,6 +114,12 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
     }
     let method =
         serde_json::from_value::<RpcMethod>(value["method"].clone()).map_err(|_| unknown())?;
+    if value["method"]
+        .as_str()
+        .is_some_and(|m| m.starts_with("group.") || m.starts_with("bot.routine_"))
+    {
+        state.require_bots()?;
+    }
     if method == RpcMethod::ThreadCreate {
         let path = serde_json::from_value(value["params"]["workspace_path"].clone())
             .map_err(|_| invalid())?;
@@ -199,20 +201,16 @@ impl GatewayState {
             RpcCall::InboxListProposals(_)
             | RpcCall::InboxResolveProposal(_)
             | RpcCall::GroupCreate(_)
+            | RpcCall::GroupGet(_)
+            | RpcCall::GroupUpdate(_)
+            | RpcCall::GroupDelete(_)
+            | RpcCall::GroupSetMemberMuted(_)
             | RpcCall::GroupList(_)
             | RpcCall::GroupAddMember(_)
             | RpcCall::GroupRemoveMember(_)
             | RpcCall::GroupPostMessage(_)
             | RpcCall::GroupListMessages(_)
             | RpcCall::GroupSyncSince(_)
-            | RpcCall::BotList(_)
-            | RpcCall::BotGet(_)
-            | RpcCall::BotUpsert(_)
-            | RpcCall::BotDelete(_)
-            | RpcCall::BotMindGet(_)
-            | RpcCall::BotMindPut(_)
-            | RpcCall::BotWake(_)
-            | RpcCall::BotSleep(_)
             | RpcCall::BotBindingList(_)
             | RpcCall::BotBindingUpsert(_)
             | RpcCall::BotBindingDelete(_)
@@ -221,9 +219,10 @@ impl GatewayState {
             | RpcCall::BotProfileUpsert(_)
             | RpcCall::TakeoverList(_)
             | RpcCall::TakeoverBind(_)
-            | RpcCall::TakeoverUnbind(_)
-            | RpcCall::BotMindHistory(_)
-            | RpcCall::BotMindRollback(_) => self.require_bots(),
+            | RpcCall::TakeoverUnbind(_) => self.require_bots(),
+            call if super::bot_owner::handles(call) || super::planning::room_id(call).is_some() => {
+                self.require_bots()
+            }
             _ => Ok(()),
         }
     }
@@ -249,12 +248,14 @@ impl GatewayState {
         self: &std::sync::Arc<Self>,
         p: ThreadPromptParams,
         mind_access_mode: BotMindAccessMode,
+        turn_id: Option<TurnId>,
     ) -> RpcResult<Value> {
         let _admission = self.admit_thread(&p.thread_id)?;
         let _ = self.cancel_pending_continuations(&p.thread_id, "user_message");
         let overrides = super::runtime::PromptOverrides {
             permission_mode: p.permission_mode,
             mind_access_mode,
+            turn_id,
             ..Default::default()
         };
         encode(
@@ -265,15 +266,25 @@ impl GatewayState {
 
     pub(super) async fn dispatch(self: &std::sync::Arc<Self>, call: RpcCall) -> RpcResult<Value> {
         self.check_bot_call(&call)?;
+        if let Some(id) = super::planning::room_id(&call) {
+            return self.dispatch_goal(id.clone(), call, None).await;
+        }
+        if super::bot_owner::handles(&call) {
+            return self.dispatch_owner_bot(call, None).await;
+        }
         let profiles = WorkerProfileRegistry::new(self.hub.storage.clone());
         match call {
             RpcCall::GroupCreate(_)
+            | RpcCall::GroupGet(_)
+            | RpcCall::GroupUpdate(_)
+            | RpcCall::GroupDelete(_)
+            | RpcCall::GroupSetMemberMuted(_)
             | RpcCall::GroupList(_)
             | RpcCall::GroupAddMember(_)
             | RpcCall::GroupRemoveMember(_)
             | RpcCall::GroupPostMessage(_)
             | RpcCall::GroupListMessages(_)
-            | RpcCall::GroupSyncSince(_) => self.dispatch_group(call),
+            | RpcCall::GroupSyncSince(_) => self.dispatch_group(call).await,
             RpcCall::ProfileList(_) => encode(profiles.list().map_err(orchestration_error)?),
             RpcCall::ProfileUpsert(p) => {
                 let id = p.profile_id.clone();
@@ -395,7 +406,7 @@ impl GatewayState {
             RpcCall::NodeSelfUpgrade(p) => encode(self.self_upgrade(p).await?),
             RpcCall::ObservabilityTraceWaterfall(p) => encode(self.trace_waterfall(p).await?),
             RpcCall::ObservabilityMeshDashboard(p) => encode(self.mesh_dashboard(p, true).await?),
-            RpcCall::ThreadPrompt(p) => self.dispatch_prompt(p, BotMindAccessMode::ReadWrite).await,
+            RpcCall::ThreadPrompt(p) => self.dispatch_prompt(p, BotMindAccessMode::ReadWrite, None).await,
             RpcCall::ThreadSteer(p) => {
                 self.steer(p).await?;
                 Ok(Value::Null)
@@ -437,9 +448,7 @@ impl GatewayState {
             | RpcCall::ThreadQueueRemove(_)
             | RpcCall::TurnContinuationList(_)
             | RpcCall::TurnContinuationCancel(_)
-            | RpcCall::AgentCapabilitiesRefresh(_)
-            | RpcCall::BotMindHistory(_)
-            | RpcCall::BotMindRollback(_) => self.dispatch_lody(call).await,
+            | RpcCall::AgentCapabilitiesRefresh(_) => self.dispatch_lody(call).await,
             RpcCall::ProjectList(_)
             | RpcCall::ProjectGet(_)
             | RpcCall::ProjectUpsert(_)
@@ -451,14 +460,6 @@ impl GatewayState {
             | RpcCall::MountLeaseRenew(_)
             | RpcCall::MountLeaseRelease(_)
             | RpcCall::MountLeaseVerify(_)
-            | RpcCall::BotList(_)
-            | RpcCall::BotGet(_)
-            | RpcCall::BotUpsert(_)
-            | RpcCall::BotDelete(_)
-            | RpcCall::BotMindGet(_)
-            | RpcCall::BotMindPut(_)
-            | RpcCall::BotWake(_)
-            | RpcCall::BotSleep(_)
             | RpcCall::BotBindingList(_)
             | RpcCall::BotBindingUpsert(_)
             | RpcCall::BotBindingDelete(_)

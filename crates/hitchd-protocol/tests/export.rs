@@ -39,6 +39,8 @@ fn export_bindings() -> Result<(), Box<dyn Error>> {
     let cfg = Config::new().with_out_dir(temp.path());
     RpcContract::export_all(&cfg)?;
     // Keep standalone protocol models exported independently of RPC signatures.
+    hitchd_protocol::BotGroupRecord::export_all(&cfg)?;
+    hitchd_protocol::GroupSyncSinceResult::export_all(&cfg)?;
     RunId::export_all(&cfg)?;
     hitchd_protocol::ProjectParams::export_all(&cfg)?;
     TurnStartedPayload::export_all(&cfg)?;

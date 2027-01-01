@@ -321,3 +321,19 @@ fn missing_sandbox_never_runs_command_directly() {
         Err(ProcessCageError::SandboxUnavailable)
     ));
 }
+
+#[tokio::test]
+async fn cli_owner_secret_never_reaches_managed_children() {
+    let result = spawn_and_capture(
+        ManagedCommandSpec::new("node")
+            .env("HITCH_CLI_TOKEN", "fixture")
+            .args([
+                "-e",
+                "process.exit('HITCH_CLI_TOKEN' in process.env ? 1 : 0)",
+            ]),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(result.status.success());
+}

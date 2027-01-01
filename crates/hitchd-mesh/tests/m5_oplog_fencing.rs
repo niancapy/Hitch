@@ -1286,3 +1286,99 @@ fn bot_binding_oplog_replication_redaction_lww_and_unknown_op_forward_compat() {
     assert!(to_c.iter().any(|op| op.entity_kind == "future_bot_group"));
     node_c.apply_remote_ops(&to_c).unwrap();
 }
+
+#[test]
+fn room_tombstone_wins_even_before_create_and_after_newer_rename() {
+    use hitchd_mesh::{hlc::HlcTimestamp, oplog::MeshOpRecord};
+    let op = |n, action: &str| MeshOpRecord {
+        op_id: uuid::Uuid::now_v7().to_string(),
+        hlc: HlcTimestamp {
+            physical_ms: n,
+            logical: 0,
+            actor_node_id: NodeId(format!("peer-{n}")),
+        },
+        previous_hlc: (0, 0),
+        entity_kind: "bot_group".into(),
+        entity_id: "g".into(),
+        op_action: action.into(),
+        payload_json: json!({"name":format!("room-{n}"),"created_at_ms":1}),
+        created_at_ms: n,
+    };
+    let ops = [op(1, "upsert"), op(2, "delete"), op(3, "upsert")];
+    for order in [[0, 2, 1], [1, 0, 2], [0, 1, 2]] {
+        let home = tempdir().unwrap();
+        let storage = Storage::open(home.path(), SecretRedactor::default()).unwrap();
+        let mut store = MeshOplogStore::open(
+            home.path(),
+            &storage,
+            NodeId("reader".into()),
+            SecretRedactor::default(),
+        )
+        .unwrap();
+        for i in order {
+            store
+                .apply_remote_ops(std::slice::from_ref(&ops[i]))
+                .unwrap();
+        }
+        assert!(storage.list_groups(None).unwrap().is_empty(), "{order:?}");
+    }
+}
+
+#[test]
+fn room_mute_only_affects_the_original_membership_in_any_delivery_order() {
+    use hitchd_mesh::{hlc::HlcTimestamp, oplog::MeshOpRecord};
+    let id = r#"["g","bot","b"]"#;
+    let op = |n, action: &str| MeshOpRecord {
+        op_id: uuid::Uuid::now_v7().to_string(),
+        hlc: HlcTimestamp {
+            physical_ms: n,
+            logical: 0,
+            actor_node_id: NodeId(format!("peer-{n}")),
+        },
+        previous_hlc: (0, 0),
+        entity_kind: "bot_group_member".into(),
+        entity_id: id.into(),
+        op_action: action.into(),
+        payload_json: json!({"group_id":"g","member_id":"b","member_kind":"bot","bot_host_node_id":"host","joined_at_ms":n}),
+        created_at_ms: n,
+    };
+    let join = op(2, "upsert");
+    let mut mute = op(5, "upsert");
+    mute.entity_kind = "bot_group_mute".into();
+    mute.entity_id = json!(["g", "bot", "b", join.hlc.canonical_key()]).to_string();
+    mute.payload_json["last_hlc_key"] = json!(join.hlc.canonical_key());
+    mute.payload_json["muted"] = json!(true);
+    let ops = [join, mute, op(3, "delete"), op(4, "upsert")];
+    for order in [[0, 1, 2, 3], [1, 0, 2, 3], [0, 2, 1, 3], [0, 2, 3, 1]] {
+        let home = tempdir().unwrap();
+        let storage = Storage::open(home.path(), SecretRedactor::default()).unwrap();
+        let mut store = MeshOplogStore::open(
+            home.path(),
+            &storage,
+            NodeId("reader".into()),
+            SecretRedactor::default(),
+        )
+        .unwrap();
+        store
+            .record_local_op(
+                "bot_group",
+                "g",
+                "upsert",
+                json!({"name":"g","created_at_ms":1}),
+            )
+            .unwrap();
+        for (idx, i) in order.into_iter().enumerate() {
+            store
+                .apply_remote_ops(std::slice::from_ref(&ops[i]))
+                .unwrap();
+            let members = &storage.list_groups(None).unwrap()[0].members;
+            if idx == 1 && order[..2].contains(&1) {
+                assert!(members[0].muted);
+            }
+            if i == 2 || (i == 1 && order[1] == 2 && idx == 2) {
+                assert!(members.is_empty());
+            }
+        }
+        assert!(!storage.list_groups(None).unwrap()[0].members[0].muted);
+    }
+}

@@ -630,7 +630,7 @@ async fn dedicated_mesh_listener_isolated_from_loopback_controls() {
         .unwrap()
         .unwrap();
     let addr = line.strip_prefix("hitchd listening on ").unwrap();
-    let mut client = connect_async(format!("ws://{addr}/ws")).await.unwrap().0;
+    let mut client = connect_async(super::web_request(addr)).await.unwrap().0;
     let scan = call(&mut client, "hosts.ssh_scan_config", json!({})).await;
     assert_eq!(scan["result"], json!([]));
     let invite = call(

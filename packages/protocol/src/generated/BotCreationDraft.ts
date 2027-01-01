@@ -6,4 +6,4 @@ import type { NodeId } from "./NodeId";
 import type { ProfileId } from "./ProfileId";
 import type { ProjectId } from "./ProjectId";
 
-export type BotCreationDraft = { name: string, suggested_bot_id?: BotId, host_node_id: NodeId, default_profile: ProfileId, default_adapter?: AdapterKind, project_id?: ProjectId, project_name?: string, bindings: Array<BotDraftBindingSpec>, soul_md: string, memory_seed: Array<string>, };
+export type BotCreationDraft = { name: string, suggested_bot_id?: BotId, host_node_id: NodeId, default_profile: ProfileId, default_adapter?: AdapterKind, project_id?: ProjectId, project_name?: string, bindings: Array<BotDraftBindingSpec>, soul_md: string, memory_seed: Array<string>, slug?: string, description?: string, default_model?: string, default_effort?: string, visible_nodes?: Array<NodeId>, };

@@ -72,7 +72,8 @@ applies_to:
 - 遗忘墓碑按规范化文本匹配。单字符仅匹配全文，多字符子串的 ASCII 字母数字端点要求相邻字符为非 ASCII 字母数字或文本边界，中文短语仍可命中句内子串。模糊匹配要求至少三个共同词项且 Jaccard 相似度 ≥ 0.72。
 - 已验签的跨主体 Bot 请求只能向接收方可见范围内的本机 BotHome 发送 `thread.prompt`，禁止覆盖权限模式。代理以只读心智权限启动，`mind_write` 返回 `ReadOnly`。本机与入站轮次切换时销毁原 ACP 会话与代理，再按当前权限启动。
 - `worker_dispatch(op="spawn", binding_id, prompt)` 校验绑定归属、可见节点和项目范围。优先使用绑定适配器，缺省使用 Bot 默认配置，候选节点限于绑定节点。跨机执行由宿主签发 `allowed_mount_ids`，目标节点验签并按挂载策略准备工作区。
-- **只读物理隔离**：外部 / 跨主体入站 Mesh 请求（[Mesh 网关](../../../crates/hitchd-bin/src/gateway/mesh.rs) `incoming` 与 `receive_bot_dispatch`）以及非宿主节点的本地控制面对 `bot.mind_put` 与 `bot.mind_rollback` 强制传入 `BotMindAccessMode::ReadOnly`，由 `BotHostManager::put_mind_checked` / `rollback_mind` 与 `BotMindStore` 在触碰磁盘前物理拒绝（返回 `403`），仅放行只读 `bot.mind_get` / `bot.mind_history`。
+- **主人与 Bot 权限分离**。已配对主人的 `bot.mind_get`、`bot.mind_put`、`bot.mind_history`、`bot.mind_rollback` 与记忆检索、遗忘均由权威宿主执行。远端修改须有绑定的 BotHome。Bot 专用 `receive_bot_dispatch` 先以 403 拒绝心智读写，跨主体入站轮次仍由 `BotMindAccessMode::ReadOnly` 在写盘前拒绝。
+- `bot.memory_search` 只读人格、记忆、主题、错题索引与详情，逐行匹配已脱敏正文，最多返回 50 个相对路径和各 512 字节以内的片段。`bot.memory_forget` 按事实、主题名或错题 ID 移除记忆并提交墓碑。记忆整篇覆盖、主题写入与错题记录同样复核墓碑。遗忘保留 Git 历史，显式回滚会还原该版本的文档和墓碑。
 
 ## 前端薄投影与验证入口
 

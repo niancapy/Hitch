@@ -290,6 +290,107 @@ fn enable_codex_on_disk(dir: &Path) -> NodeId {
     NodeId(config.node_id)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bot_update_clears_model_and_effort_for_dm_and_consult() {
+    use super::{cli_workspace::cli, group_chat::rpc};
+
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    enable_codex_on_disk(dir.path());
+    let spawner = Arc::new(ScriptedSpawner::default());
+    let server = start_scripted(dir, spawner.clone()).await;
+    let mut ws = server.connect().await;
+    let create = |name: &str, model: &str, effort: &str| {
+        json!({
+            "name":name, "adapter":{"slot":"codex"}, "model":model, "effort":effort
+        })
+    };
+    let bot = rpc(&mut ws, "bot.create", create("Scout", "model-x", "high")).await;
+    let id = bot["bot_id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(server.dir.path().join("state.sqlite")).unwrap();
+    let defaults = |id: &str| {
+        db.query_row(
+            "SELECT default_model,default_effort FROM bots WHERE bot_id=?",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(defaults(id), (Some("model-x".into()), Some("high".into())));
+    spawner.push_action(PromptAction::ImmediateOk("before".into()));
+    assert_eq!(
+        cli(&server, &["bot", "ask", id, "first"]).await["final_text"],
+        "before"
+    );
+    rpc(
+        &mut ws,
+        "bot.update",
+        json!({"bot":id,"model":"","effort":""}),
+    )
+    .await;
+    assert_eq!(defaults(id), (None, None));
+
+    let legacy = rpc(&mut ws, "bot.create", create("Legacy", "  ", " ")).await;
+    let legacy_id = legacy["bot_id"].as_str().unwrap();
+    assert_eq!(defaults(legacy_id), (None, None));
+    db.execute(
+        "UPDATE bots SET default_model='',default_effort='  ' WHERE bot_id=?",
+        [legacy_id],
+    )
+    .unwrap();
+    rpc(
+        &mut ws,
+        "bot.update",
+        json!({"bot":legacy_id,"model":null,"description":"legacy"}),
+    )
+    .await;
+    assert_eq!(defaults(legacy_id), (Some(String::new()), Some("  ".into())));
+    for recipient in [id, legacy_id] {
+        for mode in ["ask", "consult"] {
+            spawner.push_action(PromptAction::ImmediateOk(mode.into()));
+            let answer = cli(&server, &["bot", mode, recipient, "check defaults"]).await;
+            assert_eq!(answer["final_text"], mode);
+        }
+    }
+    let selections: Vec<_> = spawner
+        .spawns
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| (s.model.clone(), s.effort.clone()))
+        .collect();
+    assert_eq!(
+        selections,
+        [
+            (Some("model-x".into()), Some("high".into())),
+            (None, None),
+            (None, None),
+            (None, None),
+            (None, None),
+        ]
+    );
+
+    rpc(
+        &mut ws,
+        "bot.update",
+        json!({"bot":id,"model":" model-y ","effort":" low "}),
+    )
+    .await;
+    rpc(
+        &mut ws,
+        "bot.update",
+        json!({"bot":id,"description":"updated"}),
+    )
+    .await;
+    assert_eq!(defaults(id), (Some("model-y".into()), Some("low".into())));
+    rpc(&mut ws, "bot.update", json!({"bot":id,"effort":"  "})).await;
+    assert_eq!(defaults(id), (Some("model-y".into()), None));
+}
+
 fn seed_interrupted_thread(
     dir: &Path,
     node_id: &NodeId,
@@ -1570,24 +1671,14 @@ async fn lody_bot_mind_store_auto_git_freeze_rollback_and_readonly_isolation() {
     let node_a_id = NodeId(server_a.node.clone());
     let caller_bot_id = BotId("bot-external-caller".into());
 
-    // Cross-subject read (bot.mind_history) succeeds over mesh.
-    let remote_hist_val = server_b
-        .state
-        .dispatch_bot_remote_request(
-            &node_a_id,
-            &caller_bot_id,
-            None,
-            None,
-            RpcCall::BotMindHistory(BotMindHistoryParams {
-                bot_id: bot_id.clone(),
-                limit: Some(10),
-            }),
-        )
-        .await
-        .expect("cross-subject read-only bot.mind_history should succeed");
-    let remote_hist: BotMindHistoryResult = serde_json::from_value(remote_hist_val).unwrap();
-    assert_eq!(remote_hist.commits.len(), 3);
-    assert!(remote_hist.session_frozen);
+    let history = RpcCall::BotMindHistory(BotMindHistoryParams {
+        bot_id: bot_id.clone(),
+        limit: Some(10),
+    });
+    let denied = server_b.state
+        .dispatch_bot_remote_request(&node_a_id, &caller_bot_id, None, None, history.clone())
+        .await;
+    assert_eq!(denied.err().map(|err| err.code), Some(403));
 
     // Cross-subject write (`bot.mind_put`) is physically rejected with 403 ReadOnlyAccessDenied.
     let remote_put_err = server_b
@@ -1623,6 +1714,21 @@ async fn lody_bot_mind_store_auto_git_freeze_rollback_and_readonly_isolation() {
         .await
         .expect_err("cross-subject bot.mind_rollback must be physically rejected");
     assert_eq!(remote_rb_err.code, 403, "{remote_rb_err:?}");
+
+    // The paired owner's ordinary Mesh channel retains cross-subject read access.
+    let owner = super::mesh::node().await;
+    let router = super::m5::paired_router(&owner, &server_a).await;
+    let response = router.route_rpc(&node_a_id, JsonRpcRequest {
+        jsonrpc: JsonRpcVersion::V2,
+        id: JsonRpcId::String("owner-history".into()),
+        call: history,
+    }).await.unwrap();
+    let JsonRpcResponse::Success(reply) = response else {
+        panic!("owner history lookup failed");
+    };
+    let remote_hist: BotMindHistoryResult = serde_json::from_value(reply.result).unwrap();
+    assert_eq!(remote_hist.commits.len(), 3);
+    assert!(remote_hist.session_frozen);
 
     // Non-owner local control plane attempting to mutate a remote-hosted bot also gets 403.
     let replicated_bot_on_b = call(

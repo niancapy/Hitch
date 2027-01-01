@@ -690,6 +690,10 @@ async fn pool_protects_recent_and_active_then_reaps_lru_and_ttl_with_mind() {
         events[events.len() - 2].payload["output"],
         NO_TOOL_RESULT_RECORDED
     );
+    // SQLite commits before endpoint release. Gateway replay observes both under the writer lock.
+    let terminal = events.last().unwrap();
+    let replay = subscribe(&mut server.connect().await, &busy, terminal.seq - 1).await;
+    assert_eq!(replay.as_slice(), std::slice::from_ref(terminal));
     assert_eq!(server.state.registry.active_session_count(), 0);
     complete(&server, &mut ws, &busy, "after cancel").await;
     let log = prompts(&server, &busy);

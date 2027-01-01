@@ -122,6 +122,14 @@ impl ManagedCommandSpec {
         self
     }
 
+    // Desktop includes this module via #[path] but never launches agents.
+    #[allow(dead_code)]
+    pub(crate) fn agent(self) -> Self {
+        self.env_remove("HITCH_CLI_TOKEN")
+            .env_remove("HITCH_WORKER_MCP_TICKET")
+            .env("HITCH_AGENT_CONTEXT", "1")
+    }
+
     pub fn stdin(mut self, mode: StdioMode) -> Self {
         self.stdin = mode;
         self
@@ -264,6 +272,8 @@ impl ManagedChild {
         for key in &spec.env_remove {
             command.env_remove(key);
         }
+        // Inherited credentials and slot overrides must both be removed.
+        command.env_remove("HITCH_CLI_TOKEN");
         Self::launch(command, &spec)
     }
 

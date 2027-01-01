@@ -100,6 +100,7 @@ impl NodeAgentRegistry {
         if let Some(filter) = self.filter {
             filter(&mut config);
         }
+        config.extra_env.retain(|key, _| !key.eq_ignore_ascii_case("HITCH_CLI_TOKEN"));
         Ok(ResolvedAgentSlot {
             config,
             isolated_agent_dir: (*adapter == AdapterKind::BuiltinPi)

@@ -358,3 +358,24 @@ async fn bot_factory_rolls_back_mind_and_projections_then_retries_existing_proje
         .await;
     assert!(storage.pending_proposals().unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_owner_compact_draft_from_tool_always_needs_approval() {
+    let (a, mut ws, _, _proxy, mut tools) = setup(None).await;
+    tools
+        .tool("capability_load", json!({"pack":"bot_factory"}))
+        .await;
+    let result=tools.tool("hitch_action",json!({"pack":"bot_factory","action":"propose_bot_draft","payload":{"name":"Reader","offer":false,"adapter":{"slot":"codex"}}})).await;
+    assert_eq!(result["status"], "pending_owner_decision", "{result}");
+    assert_eq!(a.hub.storage.list_bots().unwrap().len(), 1);
+    let pending = call(&mut ws, "inbox.list_proposals", json!({})).await;
+    assert_eq!(pending["result"][0]["proposer_bot_id"], "lead");
+    let approved = call(
+        &mut ws,
+        "inbox.resolve_proposal",
+        json!({"proposal_id":result["proposal_id"],"action":"approve"}),
+    )
+    .await;
+    assert_eq!(approved["result"]["status"], "approved", "{approved}");
+    assert_eq!(a.hub.storage.list_bots().unwrap().len(), 2);
+}

@@ -99,6 +99,7 @@ pub(super) fn prompt(
     storage: &Storage,
     redactor: &SecretRedactor,
     thread: &ThreadId,
+    room: Option<&str>,
     budget: AcpReplayBudget,
     prefix: &str,
     text: &str,
@@ -118,7 +119,7 @@ pub(super) fn prompt(
             .query_events_after(thread, start, Some((cursor - start) as usize))
             .map_err(internal)?;
         for event in page.into_iter().rev() {
-            if event.seq > cursor {
+            if event.seq > cursor || super::groups::room_scope(&event.turn_id) != room {
                 continue;
             }
             let before = history.len();
