@@ -5,7 +5,6 @@
 .ws-tabbar {
   display: flex;
   align-items: center;
-  container-type: inline-size;
   gap: 8px;
   height: 40px;
   min-width: 0;
@@ -210,63 +209,6 @@
   border-radius: 6px;
 }
 
-.ws-mode-switch {
-  display: inline-flex;
-  flex: none;
-  height: 26px;
-  padding: 2px;
-  border-radius: 7px;
-  background: var(--bg-active);
-}
-
-.ws-mode-switch button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  height: 22px;
-  padding: 0 7px;
-  border: 1px solid transparent;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 12px;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    color var(--duration-fast) var(--ease-standard),
-    background-color var(--duration-fast) var(--ease-standard),
-    border-color var(--duration-fast) var(--ease-standard);
-}
-
-.ws-mode-switch svg {
-  width: 12px;
-  height: 12px;
-}
-
-.ws-mode-switch button:hover {
-  color: var(--text-primary);
-}
-
-.ws-mode-switch button[aria-pressed="true"] {
-  background: var(--bg-surface);
-  border-color: var(--border-subtle);
-  color: var(--text-primary);
-}
-
-:root[data-theme="dark"] .ws-mode-switch {
-  background: var(--bg-elevated);
-}
-
-:root[data-theme="dark"] .ws-mode-switch button[aria-pressed="true"] {
-  background: var(--bg-active);
-}
-
-@container (max-width: 460px) {
-  .ws-mode-switch span { display: none; }
-  .ws-mode-switch button { padding: 0 6px; }
-}
-
 /* Workspace Empty State */
 .ws-empty-state {
   flex: 1;
@@ -390,7 +332,6 @@
 }
 
 @media (max-width: 800px) {
-  .ws-mode-switch span { display: none; }
   .ws-tabbar-layout:has(:first-child[aria-pressed="true"]),
   .ws-tabbar-layout .ws-layout-btn:not(:first-child) { display: none; }
   .ws-tabbar-list .ws-tab { min-width: 72px; max-width: max(80%, 84px); }

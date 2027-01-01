@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { isWorkspaceModeShortcut } from "./desktopWindow";
 import type {
   AdapterKind,
   CachedAgentCapability,
@@ -326,7 +325,6 @@ function FloatingComposerMenu({
       onClose();
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!e.repeat && isWorkspaceModeShortcut(e)) onClose();
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -1078,7 +1076,7 @@ export function Composer({
                 ref={plusBtnRef}
                 className={`composer-icon-btn${plusMenuOpen ? " is-active" : ""}`}
                 aria-label="更多操作"
-                title="工作目录与终端模式"
+                title="工作目录与终端"
                 aria-haspopup="menu"
                 aria-expanded={plusMenuOpen}
                 disabled={controlsDisabled}
@@ -1330,13 +1328,13 @@ export function Composer({
               <button
                 type="button"
                 className="composer-context-btn"
-                aria-label="打开终端模式"
-                title="切换到终端模式"
+                aria-label="选择终端或 TUI Agent"
+                title="选择终端或 TUI Agent"
                 disabled={inputDisabled}
                 onClick={onOpenTerminal}
               >
                 <IconTerminal size={13.5} />
-                <span>终端模式</span>
+                <span>新建终端</span>
               </button>
             </div>
           )}
@@ -1381,8 +1379,8 @@ export function Composer({
           >
             <IconTerminal size={14.5} />
             <span className="composer-popover-item-copy">
-              <span className="composer-popover-item-title">切换到终端模式</span>
-              <span className="composer-popover-item-desc">返回最近的终端，或选择 Shell 与 TUI Agent</span>
+              <span className="composer-popover-item-title">选择终端或 TUI Agent</span>
+              <span className="composer-popover-item-desc">在当前工作区新建终端标签</span>
             </span>
           </button>
         )}

@@ -1,4 +1,5 @@
-import type { ProjectMount } from "@hitch/protocol";
+import { threadStorageNodeId } from "./threadStorage";
+import type { ProjectMount, PtyRemovedNotification, ThreadDeletedNotification } from "@hitch/protocol";
 import {
   HOME_WORKSPACE_ID,
   normalizeFsPath,
@@ -133,7 +134,7 @@ function sanitizeTab(
         : isSafeKey(obj.threadId)
           ? obj.threadId
           : undefined;
-    if (threadId === undefined) {
+    if (threadId === undefined || (threadId !== null && id !== threadId)) {
       onStrippedLegacyData?.();
       return null;
     }
@@ -169,7 +170,7 @@ function sanitizeTab(
   }
   if (obj.kind === "terminal") {
     const ptyId = isSafeKey(obj.ptyId) ? obj.ptyId : null;
-    if (!ptyId) {
+    if (!ptyId || id !== "pty/" + ptyId) {
       onStrippedLegacyData?.();
       return null;
     }
@@ -815,31 +816,24 @@ export function renameWorkspaceTab(
   return next;
 }
 
-export function removePtysFromAllWorkspaces(
+export function removeSessionFromAllWorkspaces(
   store: WorkspaceTabsStore,
-  ptyIds: ReadonlySet<string>,
+  session: ThreadDeletedNotification | PtyRemovedNotification,
+  localNodeId?: string,
 ): WorkspaceTabsStore {
-  if (ptyIds.size === 0) return store;
-  let changed = false;
-  const next = createEmptyTabsStore();
+  let next = store;
   for (const [workspaceId, state] of Object.entries(store)) {
-    if (!isSafeWorkspaceKey(workspaceId)) {
-      changed = true;
-      continue;
+    for (const tab of state.tabs) {
+      if ("pty_id" in session) {
+        if (tab.kind !== "terminal" || tab.ptyId !== session.pty_id) continue;
+        if (tab.nodeId && tab.nodeId !== session.origin_node_id) continue;
+      } else {
+        if (tab.kind !== "chat" || tab.threadId !== session.thread_id) continue;
+        const host = threadStorageNodeId(tab.threadId, localNodeId, tab.nodeId ?? session.origin_node_id);
+        if (host !== session.origin_node_id) continue;
+      }
+      next = closeWorkspaceTab(next, workspaceId, tab.id);
     }
-    const remaining = state.tabs.filter(t => !(t.kind === "terminal" && ptyIds.has(t.ptyId)));
-    if (remaining.length === state.tabs.length) {
-      next[workspaceId] = state;
-      continue;
-    }
-    changed = true;
-    let nextActive = state.activeTabId;
-    if (nextActive && !remaining.some(t => t.id === nextActive)) {
-      const oldIdx = state.tabs.findIndex(t => t.id === nextActive);
-      const fallback = remaining[Math.min(oldIdx, remaining.length - 1)] ?? remaining.at(-1) ?? null;
-      nextActive = fallback?.id ?? null;
-    }
-    next[workspaceId] = { tabs: remaining, activeTabId: nextActive };
   }
-  return changed ? next : store;
+  return next;
 }

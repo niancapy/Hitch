@@ -88,7 +88,6 @@ export type WorkspaceTabBarProps = WorkspaceCreateProps & {
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onTabContextMenu?: (tab: WorkspaceTabItem, event: MouseEvent) => void;
-  onSwitchMode?: (mode: WorkspaceTabItem["kind"]) => void;
   onOpenRecentThread: (threadId: string) => void;
   onCreateMenuOpenChange?: (open: boolean) => void;
 };
@@ -100,7 +99,6 @@ export function WorkspaceTabBar({
   recentThreads,
   layout = "single",
   onLayout,
-  onSwitchMode,
   onSelectTab,
   onCloseTab,
   onTabContextMenu,
@@ -110,7 +108,6 @@ export function WorkspaceTabBar({
   engines, engineHint, offline, busy, onNewChat, onNewTerminal, onNewTui,
 }: WorkspaceTabBarProps) {
   const activeRef = useRef<HTMLDivElement>(null);
-  const activeMode = tabs.find(tab => tab.id === activeTabId)?.kind;
   const [trigger, setTrigger] = useState<HTMLButtonElement>();
   const anchor = trigger?.getBoundingClientRect();
   const closeMenu = useCallback(() => setTrigger(undefined), []);
@@ -141,6 +138,7 @@ export function WorkspaceTabBar({
 
   function renderStatusDot(tab: WorkspaceTabItem) {
     if (tab.kind === "terminal") {
+      if (!tab.status) return null;
       return (
         <span
           className={`ws-tab-dot ${tab.status === "exited" ? "is-exited" : "is-terminal-running"}`}
@@ -211,7 +209,7 @@ export function WorkspaceTabBar({
                 type="button"
                 className="ws-tab-close"
                 aria-label={`关闭 ${tab.label}`}
-                title="关闭标签页"
+                title={tab.kind === "terminal" && tab.status === "running" ? "停止终端并关闭标签" : "关闭标签页"}
                 onClick={e => {
                   e.stopPropagation();
                   onCloseTab(tab.id);
@@ -240,16 +238,6 @@ export function WorkspaceTabBar({
           <IconPlus size={14} />
         </button>
       </nav>
-
-      <div className="ws-mode-switch" role="group" aria-label="会话模式切换">
-        {([["chat", "对话", IconChat], ["terminal", "终端", IconTerminal]] as const).map(([mode, label, Icon]) => (
-          <button key={mode} type="button" aria-label={`切换到${label}视图`} title={`切换到${label}视图`}
-            aria-pressed={activeMode === mode} onClick={() => onSwitchMode?.(mode)}>
-            <Icon size={12} />
-            <span>{label}</span>
-          </button>
-        ))}
-      </div>
 
       {onLayout && tabs.length > 1 && (
         <div className="ws-tabbar-layout" aria-label="分屏布局">

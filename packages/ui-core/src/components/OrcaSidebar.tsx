@@ -16,6 +16,8 @@ import {
   IconTerminal,
   IconServer,
   IconPlus,
+  IconPin,
+  IconTrash,
   IconSearch,
 } from "../icons";
 import type { WorkspaceTabItem } from "./WorkspaceTabBar";
@@ -167,6 +169,8 @@ export type OrcaSidebarProps = {
   onToggleWorkspace?: (id: string) => void;
   onSelectSession?: (workspaceId: string, tabId: string) => void;
   onCloseSession?: (workspaceId: string, tabId: string) => void;
+  onSessionContextMenu?: (workspaceId: string, item: WorkspaceTabItem, isTab: boolean, event: MouseEvent | React.KeyboardEvent) => void;
+  onRemoveTerminal?: (ptyId: string) => void;
   onQuickCreate?: (workspaceId: string, event: MouseEvent) => void;
   onManageProject?: (project: ProjectSummary) => void;
   onOpenHosts?: () => void;
@@ -194,7 +198,7 @@ export function OrcaSidebar({
   onCreateWorkspace,
   onSelectWorkspace,
   sessions, selectedTabId, onToggleWorkspace, onSelectSession, onCloseSession,
-  onQuickCreate, onManageProject, onOpenHosts,
+  onSessionContextMenu, onRemoveTerminal, onQuickCreate, onManageProject, onOpenHosts,
   onProjectContextMenu,
   onWorkspaceContextMenu,
 }: OrcaSidebarProps) {
@@ -357,14 +361,25 @@ export function OrcaSidebar({
       .some(v => v?.toLowerCase().includes(query));
     const matches = (items: WorkspaceTabItem[] = []) =>
       filter ? items.filter(item => item.label.toLowerCase().includes(query)) : items;
-    const tabs = matches(sessions?.get(id));
-    const others = matches(available.get(id));
+    const pinned = (item: WorkspaceTabItem) => item.kind === "chat" && safePrefs.pinnedThreadIds?.includes(item.id);
+    const pinnedFirst = (a: WorkspaceTabItem, b: WorkspaceTabItem) => Number(!!pinned(b)) - Number(!!pinned(a));
+    const tabs = matches(sessions?.get(id)).toSorted(pinnedFirst);
+    const others = matches(available.get(id)).toSorted(pinnedFirst);
     const open = Boolean(query || !safePrefs.collapsedWorkspaceIds?.includes(id));
     const location = ws ? name + " · " + device + " · " + ws.mount.local_path : "Home · 临时对话 · 未绑定目录";
     const description = ws ? name : "临时工作区";
     function session(item: WorkspaceTabItem, isTab: boolean) {
-      return <div key={item.id} className="orca-session">
+      const exited = item.kind === "terminal" && item.status === "exited";
+      const unread = item.kind === "chat" && safePrefs.unreadThreadIds?.includes(item.id);
+      return <div key={item.id} className="orca-session" data-exited={exited}
+        onContextMenu={e => onSessionContextMenu?.(id, item, isTab, e)}>
         <button type="button" className="orca-session-link" data-close-sidebar
+          aria-haspopup={onSessionContextMenu && "menu"}
+          onKeyDown={e => {
+            if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+              onSessionContextMenu?.(id, item, isTab, e);
+            }
+          }}
           aria-label={(isTab ? "切换到 " : "打开会话 ") + item.label}
           aria-pressed={isTab && selected && selectedTabId === item.id}
           title={item.label} onClick={() => onSelectSession?.(id, item.id)}>
@@ -373,8 +388,15 @@ export function OrcaSidebar({
             : item.status === "running" ? <span className="status-dot running" />
             : <IconChat size={14} />}
           <span className="truncate">{item.label}</span>
+          {pinned(item) && <IconPin size={12} aria-label="已置顶" />}
+          {unread && <span className="status-dot running" aria-label="未读" />}
+          {exited && <small>已退出</small>}
         </button>
+        {!isTab && exited && onRemoveTerminal && <button type="button" className="orca-reveal"
+          aria-label={"彻底清除 " + item.label} title="彻底清除已退出的终端"
+          onClick={() => onRemoveTerminal(item.id.slice(4))}><IconTrash size={13} /></button>}
         {isTab && onCloseSession && <button type="button" className="orca-reveal"
+          title={item.kind === "terminal" && item.status === "running" ? "停止终端并关闭标签" : "关闭标签"}
           aria-label={"关闭标签 " + item.label} onClick={() => onCloseSession(id, item.id)}>
           <IconClose size={13} />
         </button>}
