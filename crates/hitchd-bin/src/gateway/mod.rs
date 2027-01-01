@@ -35,6 +35,7 @@
 pub mod acp_pool;
 mod bot_factory;
 mod groups;
+mod handoff;
 mod outbound;
 mod events;
 mod inbox;

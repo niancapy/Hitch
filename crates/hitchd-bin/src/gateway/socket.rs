@@ -376,6 +376,10 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                 if let Some(previous) = subscriptions.insert(key, task) {
                     previous.abort();
                 }
+            } else if notification && matches!(
+                call, Ok(rpc::Call::Standard(RpcCall::WorkspaceHandoff(_) | RpcCall::PtyExportExcerpt(_)))
+            ) {
+                continue;
             } else if let Ok(rpc::Call::Standard(RpcCall::PtyWriteInput(p))) = call {
                 if !notification {
                     pty::enqueue_input(
@@ -394,6 +398,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                 | RpcCall::PtyAttach(_)
                 | RpcCall::PtyDetach(_)
                 | RpcCall::PtyResize(_)
+                | RpcCall::PtyExportExcerpt(_)
                 | RpcCall::PtyRemove(_)
                 | RpcCall::PtyKill(_)),
             )) = call

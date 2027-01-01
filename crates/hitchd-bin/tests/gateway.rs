@@ -1787,3 +1787,6 @@ async fn provider_secrets_revision_and_rpc_errors() {
 #[path = "gateway/tool_broker.rs"]
 mod tool_broker;
 #[path = "gateway/bot_factory.rs"] mod bot_factory;
+
+#[path = "gateway/handoff.rs"]
+mod handoff;

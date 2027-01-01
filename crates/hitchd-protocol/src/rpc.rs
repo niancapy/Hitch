@@ -139,6 +139,10 @@ macro_rules! methods {
         #[serde(tag = "method", content = "params")]
         pub enum RpcCall {
             $(#[serde(rename = $name)] $variant($params),)+
+            // Authenticated owner-to-controller protocol only. No RpcMethod on /ws.
+            #[serde(rename = "mesh.handoff")]
+            #[ts(skip)]
+            MeshHandoff(Value),
         }
 
         #[derive(TS)]
@@ -156,6 +160,7 @@ methods! {
     PtyDetach: "pty.detach" (PtyDetachParams) -> (),
     PtyWriteInput: "pty.write_input" (PtyWriteInputParams) -> PtyWriteInputResult,
     PtyResize: "pty.resize" (PtyResizeParams) -> PtyResizeResult,
+    PtyExportExcerpt: "pty.export_excerpt" (PtyExportExcerptParams) -> PtyExportExcerptResult,
     PtyRemove: "pty.remove" (PtyRemoveParams) -> PtyRemoveResult,
     PtyKill: "pty.kill" (PtyKillParams) -> PtyKillResult,
     PrefsUiSurfaceGet: "prefs.ui_surface_get" (EmptyParams) -> UiSurfacePreferences,
@@ -235,6 +240,7 @@ methods! {
     ProfileDelete: "profile.delete" (ProfileDeleteParams) -> ProfileDeleteResult,
     QuotaStatusGet: "quota.status_get" (QuotaStatusGetParams) -> NodeQuotaSummary,
     QuotaCooldownClear: "quota.cooldown_clear" (QuotaCooldownClearParams) -> NodeQuotaSummary,
+    WorkspaceHandoff: "workspace.handoff" (WorkspaceHandoffParams) -> WorkspaceHandoffResult,
     ThreadHandoff: "thread.handoff" (ThreadHandoffParams) -> ThreadHandoffResult,
     MeshSyncWorkspace: "mesh.sync_workspace" (SyncWorkspaceParams) -> SyncWorkspaceResult,
     MeshPushArtifact: "mesh.push_artifact" (PushArtifactParams) -> RunArtifact,

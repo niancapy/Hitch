@@ -254,7 +254,7 @@ impl Terminal {
         initial: PtySize,
         capacity: usize,
         summary: PtySessionSummary,
-        owner: String,
+        owner: Option<String>,
     ) -> io::Result<(Arc<Self>, Process, mpsc::Receiver<Vec<u8>>)> {
         let ring = PtyRingBuffer::try_new(capacity)?;
         let (master, process) = platform::open(command, initial)?;
@@ -269,7 +269,7 @@ impl Terminal {
             }),
             input: Mutex::new(Some(input)),
             master: Mutex::new(Some(master)),
-            owner: Mutex::new(Some(owner)),
+            owner: Mutex::new(owner),
         };
         Ok((Arc::new(terminal), process, frames))
     }
@@ -331,6 +331,9 @@ impl PtySessionManager {
         registry: Arc<NodeAgentRegistry>,
         storage: Arc<Storage>,
     ) -> Self {
+        if crate::brief::sweep(&home).is_err() {
+            eprintln!("Handoff brief cleanup failed");
+        }
         if let Err(error) = SystemPiMirror::sweep(&home) {
             eprintln!("System Pi startup cleanup failed: {error}");
         }
@@ -410,6 +413,46 @@ impl PtySessionManager {
         request: PtySpawnRequest,
         client_id: &str,
     ) -> Result<PtySessionSummary, PtyError> {
+        self.spawn_inner(request, Some(client_id.to_owned()), None)
+            .await
+            .map(|(session, _)| session)
+    }
+
+    pub async fn export_excerpt(
+        &self,
+        id: &PtySessionId,
+        max_chars: Option<u32>,
+        redactor: SecretRedactor,
+    ) -> Result<(String, bool), PtyError> {
+        if !self.is_session_accessible_for_diff(id)? {
+            return Err(PtyError::NotFound);
+        }
+        let handle = self.session(id)?;
+        let (bytes, end) = handle.terminal.state.lock().unwrap().ring.preview_tail();
+        Ok(spawn_blocking(move || crate::ring::excerpt(&bytes, end, max_chars, &redactor)).await?)
+    }
+
+    pub async fn spawn_handoff(
+        &self,
+        request: PtySpawnRequest,
+        brief: String,
+    ) -> Result<(PtySessionSummary, String), PtyError> {
+        if !matches!(&request.session_kind, PtySessionKind::AgentTuiWorker { extra_args, .. } if extra_args.is_empty())
+        {
+            return Err(PtyError::Invalid(
+                "Expected an interactive TUI without extra arguments",
+            ));
+        }
+        let (session, path) = self.spawn_inner(request, None, Some(brief)).await?;
+        Ok((session, path.expect("brief created before TUI launch")))
+    }
+
+    async fn spawn_inner(
+        &self,
+        request: PtySpawnRequest,
+        owner: Option<String>,
+        brief: Option<String>,
+    ) -> Result<(PtySessionSummary, Option<String>), PtyError> {
         self.local(&request.target_node_id)?;
         let initial = size(request.initial_cols, request.initial_rows)?;
         let lease = match &request.session_kind {
@@ -450,12 +493,18 @@ impl PtySessionManager {
         let home = self.home.clone();
         let storage = self.storage.clone();
         let exits = self.exits.clone();
-        let owner = client_id.to_owned();
         let retention = config.terminal_and_surface.exited_retention_secs;
-        let (summary, handle) = spawn_blocking(move || -> Result<_, PtyError> {
+        let (summary, handle, brief_path) = spawn_blocking(move || -> Result<_, PtyError> {
             let settings = &config.terminal_and_surface;
-            let (command, mirror, display_program) =
+            let (mut command, mirror, display_program) =
                 tui_launcher::launch(&request, &cwd, &home, settings, lease.as_ref())?;
+            let brief = brief
+                .map(|text| crate::brief::write(&home, &cwd, &text))
+                .transpose()?;
+            let brief_path = brief.as_ref().map(|(_, name)| name.clone());
+            if let Some((path, _)) = &brief {
+                tui_launcher::guide(&mut command, &request.session_kind, path);
+            }
             let record = PtySessionRecord {
                 pty_id: id.clone(),
                 origin_node_id: request.target_node_id.clone(),
@@ -514,6 +563,7 @@ impl PtySessionManager {
             }
             spawn_blocking(move || {
                 let status = terminal.supervise(process, frames, requests);
+                drop(brief);
                 drop(lease);
                 let mirror = terminal.state.lock().unwrap().mirror.take();
                 let cleanup = mirror.map(SystemPiMirror::close).transpose();
@@ -539,7 +589,7 @@ impl PtySessionManager {
                 }
                 finished.send_replace(Some(result.map_err(|error| error.to_string())));
             });
-            Ok((summary, Arc::new(handle)))
+            Ok((summary, Arc::new(handle), brief_path))
         })
         .await??;
         let id = summary.pty_id.clone();
@@ -566,7 +616,7 @@ impl PtySessionManager {
                 }
             }
         });
-        Ok(summary)
+        Ok((summary, brief_path))
     }
 
     pub async fn list(&self, params: PtyListParams) -> Result<Vec<PtySessionSummary>, PtyError> {

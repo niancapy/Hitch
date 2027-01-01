@@ -1103,3 +1103,26 @@ fn inherited_descriptor_does_not_delay_restart() {
     ));
     drop(restarted);
 }
+
+#[test]
+fn handoff_first_event_failure_rolls_back_the_thread() {
+    let dir = tempdir().unwrap();
+    let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let t = thread("handoff");
+    let bad = TurnId("sk-123456789".into());
+    let message = json!({"text":"Bearer abcdefghijkl"});
+    assert!(matches!(
+        storage.create_thread_with_message(&t, &bad, &message),
+        Err(StorageError::SensitiveIdentifier)
+    ));
+    assert!(storage.get_thread(&t.thread_id).unwrap().is_none());
+    let e = storage
+        .create_thread_with_message(&t, &TurnId("first".into()), &message)
+        .unwrap();
+    assert_eq!(e.seq, 1);
+    assert_eq!(e.payload["text"], "[REDACTED]");
+    assert_eq!(
+        storage.get_thread(&t.thread_id).unwrap().unwrap().last_seq,
+        1
+    );
+}

@@ -135,7 +135,7 @@ impl SecretRedactor {
     }
 
     /// Agent diagnostics may echo credentials that were never registered with the daemon.
-    pub fn redact_diagnostic(&self, input: &str) -> String {
+    pub fn redact_credentials(&self, input: &str) -> String {
         static INLINE: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(concat!(
                 r"(?i)\b(?:[a-z0-9]+[_-])*(?:",
@@ -148,8 +148,21 @@ impl SecretRedactor {
             .unwrap()
         });
         let redacted = self.redact_str(input);
-        INLINE
-            .replace_all(&redacted, MASK)
+        INLINE.replace_all(&redacted, MASK).into_owned()
+    }
+
+    pub fn redact_handoff(&self, input: &str) -> String {
+        // A user's spelling can differ from the canonical workspace (symlinks, drives).
+        static ABSOLUTE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"(^|[\s=:('"<>，。])(?:[a-zA-Z]:[\\/]|[/\\]{2}|/)[^\s"'<>]*"#).unwrap()
+        });
+        ABSOLUTE
+            .replace_all(&self.redact_credentials(input), "$1[PATH]")
+            .into_owned()
+    }
+
+    pub fn redact_diagnostic(&self, input: &str) -> String {
+        self.redact_credentials(input)
             .chars()
             .take(512)
             .map(|c| if c.is_control() { ' ' } else { c })

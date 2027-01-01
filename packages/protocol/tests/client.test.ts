@@ -1066,3 +1066,29 @@ it("keeps a confirmed exit when a running attach snapshot arrives late", async (
   expect(() => client.ptyWriteInput("p", "x")).toThrow(/PTY/);
   client.disconnect();
 });
+
+it("exports only on request and hands off the edited brief independently", async () => {
+  const { client, first } = setup();
+  const local = client.ptyExportExcerpt({ pty_id: "p" });
+  const remote = client.ptyExportExcerpt({ target_node_id: "a", pty_id: "p", max_chars: 40 });
+  const source = { kind: "terminal", origin_node_id: "a", pty_id: "p" } as const;
+  const params = { source, target_kind: "chat", target_node_id: "b", target_mount_id: "m",
+    target_adapter: { slot: "codex" }, confirmed_brief: "edited" } as const;
+  const moved = client.workspaceHandoff(params);
+  expect(first.sent.map(({method, params}) => [method, params])).toEqual([
+    ["pty.export_excerpt", {pty_id:"p"}],
+    ["pty.export_excerpt", {target_node_id:"a", pty_id:"p", max_chars:40}],
+    ["workspace.handoff", params],
+  ]);
+  const preview = { origin_node_id:"a", pty_id:"p", excerpt:"preview", truncated:true,
+    touched_files:[] } satisfies import("../src").PtyExportExcerptResult;
+  const result = { source, from_node_id:"a", to_node_id:"b", to_adapter:{slot:"codex"},
+    target_kind:"chat", to_thread_id:"t", handoff_context:{goal_summary:"edited",
+      completed_steps:[], touched_files:[], source_label:"Shell"} } satisfies import("../src").WorkspaceHandoffResult;
+  first.receive({id:first.sent[2]!.id,result});
+  first.receive({id:first.sent[1]!.id,result:preview});
+  first.receive({id:first.sent[0]!.id,result:{...preview,origin_node_id:"local"}});
+  expect((await local).origin_node_id).toBe("local");
+  await expect(remote).resolves.toEqual(preview);
+  await expect(moved).resolves.toEqual(result);
+});

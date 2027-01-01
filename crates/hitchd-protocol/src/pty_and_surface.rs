@@ -253,3 +253,27 @@ pub struct PtyExitedNotification {
     #[ts(optional)]
     pub reason: Option<PtyExitReason>,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct PtyExportExcerptParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+    pub pty_id: PtySessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_chars: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct PtyExportExcerptResult {
+    pub origin_node_id: NodeId,
+    pub pty_id: PtySessionId,
+    pub excerpt: String,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub git_status_summary: Option<String>,
+    pub touched_files: Vec<String>,
+}

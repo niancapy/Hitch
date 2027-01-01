@@ -260,6 +260,18 @@ impl GatewayState {
         path: Option<PathBuf>,
         controller: Option<&NodeId>,
     ) -> RpcResult<ThreadSummary> {
+        let thread = self.prepare_thread(params, path, controller)?;
+        self.hub.storage.create_thread(&thread)
+            .map_err(|err| self.diagnostic("Create thread", err))?;
+        Ok(thread)
+    }
+
+    pub(super) fn prepare_thread(
+        &self,
+        params: ThreadCreateParams,
+        path: Option<PathBuf>,
+        controller: Option<&NodeId>,
+    ) -> RpcResult<ThreadSummary> {
         if params.thread_kind == ThreadKind::BotHome || params.bot_id.is_some() {
             self.require_bots()?;
         }
@@ -330,10 +342,6 @@ impl GatewayState {
             created_at_ms: now,
             updated_at_ms: now,
         };
-        self.hub
-            .storage
-            .create_thread(&thread)
-            .map_err(|err| self.diagnostic("Create thread", err))?;
         Ok(thread)
     }
 
@@ -802,7 +810,7 @@ impl GatewayState {
         let mut budget = hitchd_orchestrator::TurnBudget::new(max_turn_budget_usd)
             .map_err(super::orchestration::orchestration_error)?;
         let handoff = match &prompt {
-            Prompt::Handoff(_, _, context) => Some(context.clone()),
+            Prompt::Handoff(_, _, context) => context.clone(),
             _ => None,
         };
         let end_at_reply = matches!(
@@ -846,7 +854,7 @@ impl GatewayState {
             .await?
         };
         let effective_mode = mode_override.unwrap_or_else(|| *session.mode.lock().unwrap());
-        let user_message = handoff.is_none();
+        let user_message = !matches!(prompt, Prompt::Handoff(..));
         let append_user_message = user_message && !matches!(prompt, Prompt::StoredBotDm(_));
         let resident = self.bots_enabled
             && user_message

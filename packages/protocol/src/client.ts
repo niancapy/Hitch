@@ -774,6 +774,14 @@ export class HitchRpcClient implements RpcClient {
     return this.call("quota.cooldown_clear", params);
   }
 
+  ptyExportExcerpt(params: Params<"pty.export_excerpt">) {
+    return this.call("pty.export_excerpt", params);
+  }
+
+  workspaceHandoff(params: Params<"workspace.handoff">) {
+    return this.call("workspace.handoff", params);
+  }
+
   threadHandoff(params: Params<"thread.handoff">) {
     return this.call("thread.handoff", params);
   }

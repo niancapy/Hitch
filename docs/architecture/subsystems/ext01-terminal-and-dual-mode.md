@@ -50,3 +50,11 @@ TUI 批注通过 `pty.write_input` 发送 `{ pty_id, data }`，按当前连接�
 独立终端调用 `workspace.diff` 时将 `thread_id` 和 `turn_id` 都设为 `pty_id`。[处理器](../../../crates/hitchd-bin/src/gateway/workspace.rs) 优先查询线程，线程缺失时由 `is_session_accessible_for_diff` 校验 PTY。仅当前进程持有的运行会话或仍在保留期内的正常退出记录可访问，其余返回 404。启动对账将遗留的 `running` 持久化为 `exited` 且 `ended_at_ms = 0`，立即失效，下次启动按过期记录清理。由 `workspace_diff(cwd, None)` 打开 Git 仓库并返回相对 HEAD 的文件与 Hunk。回滚和提交审阅仍要求真实线程。
 
 [真实 Shell 回归](../../../crates/hitchd-bin/tests/gateway/pty_shell.rs) 覆盖二进制写入、偏移连续性、断线回放、Diff、进程树回收和 `thread_events` 零写入。
+
+## 手动交接预览
+
+用户点击「交接」后，交互客户端可调用 `pty.export_excerpt`。成功的 spawn 或 attach 为该连接和终端授予一次预览，120 秒后过期。远端用 Mesh 视图 ID、连接世代、来源和当前配对关系验权。用完或过期须重新 attach。通知、Bot 转发、MCP 和后台任务没有预览入口。是否发生点击由交互客户端把关。
+
+宿主在环形缓冲锁内只复制末尾至多 128 KiB。窗口失去开头时丢弃首个不完整行，无法安全解码时返回空摘录及 `truncated: true`，允许手填。去除控制序列、规范换行、按工作区密钥及凭据规则脱敏后截取尾部。默认 4000 字符，上限 8000 字符和 8192 UTF-8 字节。只读 Git 状态按真实工作区范围提取，跳过敏感路径和链接，至多 128 个文件及 4096 字节状态文字。预览不写事件、日志或文件，取消时客户端丢弃。交接请求独立提交确认稿。
+
+目标 TUI 使用 `HITCH_HOME/handoff-briefs/` 下独占创建的随机 Markdown 文件。拒绝目录重定向和工作区内落盘。Unix 目录权限 0700、文件权限 0600。内置引擎通过独立参数收到短引导和目标机文件位置，Antigravity 使用 `-i`。正文不进参数、环境或会话摘要。自定义 ACP 必须配置 `tui_command`，启动后以 `requires_manual_copy: true` 提示用户手动引用。返回的 `brief_path` 相对目标 HITCH_HOME。进程退出或启动失败时释放文件，启动守护进程和写新稿时清扫超过 24 小时的遗留稿。

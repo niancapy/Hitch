@@ -48,6 +48,7 @@ pub(crate) struct TargetView {
     id: Option<PtySessionId>,
     attached: bool,
     detach_pending: bool,
+    preview_until: Option<Instant>,
     lifetime: Arc<View>,
 }
 
@@ -155,6 +156,7 @@ impl Client {
             RpcCall::PtyDetach(p) => Some(&p.pty_id),
             RpcCall::PtyResize(p) => Some(&p.pty_id),
             RpcCall::PtyRemove(p) => Some(&p.pty_id),
+            RpcCall::PtyExportExcerpt(p) => Some(&p.pty_id),
             RpcCall::PtyKill(p) => Some(&p.pty_id),
             _ => None,
         };
@@ -184,6 +186,21 @@ impl Client {
                     return Err(invalid());
                 }
                 Some(p.pty_id.clone())
+            }
+            RpcCall::PtyExportExcerpt(p) => {
+                let id = p.pty_id.clone();
+                let limit = p.max_chars.unwrap_or(4000).min(8000) as usize;
+                let reply = slot.request(state, call).await?;
+                let preview: PtyExportExcerptResult =
+                    serde_json::from_value(reply).map_err(internal)?;
+                if preview.origin_node_id != node
+                    || preview.pty_id != id
+                    || preview.excerpt.len() > 8192
+                    || preview.excerpt.chars().count() > limit
+                {
+                    return Err(invalid());
+                }
+                return encode(preview);
             }
             RpcCall::PtyRemove(p) => {
                 let pty_id = p.pty_id.clone();
@@ -369,12 +386,38 @@ pub(crate) async fn incoming(
     let mut client = Client {
         id: format!("mesh:{}:{epoch}:{key}", origin.0),
         views: HashMap::new(),
+        previews: HashMap::new(),
         remote: HashMap::new(),
         pending: None,
     };
     let requested = match &call {
         RpcCall::PtyAttach(p) => Some(&p.pty_id),
         RpcCall::PtySpawn(_) => None,
+        RpcCall::PtyExportExcerpt(p) => {
+            if p.target_node_id.as_ref() != Some(&route.target_node_id)
+                || !(route.is_direct() || route.is_origin_verified())
+                || state
+                    .mesh
+                    .peers
+                    .get_peer(origin)
+                    .map_err(mesh_error)?
+                    .is_none()
+            {
+                return Err(error(403, "Invalid terminal preview route"));
+            }
+            let until = state
+                .mesh
+                .views
+                .lock()
+                .unwrap()
+                .get_mut(&index)
+                .filter(|v| v.epoch == epoch && v.id.as_ref() == Some(&p.pty_id))
+                .and_then(|v| v.preview_until.take());
+            if !until.is_some_and(|t| Instant::now() < t) {
+                return Err(error(403, "Attach this terminal again for a new preview"));
+            }
+            return state.export_preview(p.clone()).await;
+        }
         RpcCall::PtyWriteInput(p) => {
             let attached = state
                 .mesh
@@ -450,6 +493,7 @@ pub(crate) async fn incoming(
                 id: None,
                 attached: false,
                 detach_pending: false,
+                preview_until: None,
                 lifetime: view,
             },
         )
@@ -488,6 +532,7 @@ pub(crate) async fn incoming(
         let mut views = state.mesh.views.lock().unwrap();
         let slot = views.get_mut(&index).unwrap();
         slot.id = Some(id.clone());
+        slot.preview_until = Some(Instant::now() + PREVIEW_TTL);
         slot.attached = attached;
         slot.detach_pending
     };

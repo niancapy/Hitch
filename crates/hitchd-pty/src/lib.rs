@@ -7,6 +7,7 @@
 //! A successful write means the session accepted the frame into its bounded queue.
 //! On restart only metadata survives. Diff access ends at the retention deadline.
 
+mod brief;
 mod manager;
 mod ring;
 mod tui_launcher;

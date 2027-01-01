@@ -232,7 +232,7 @@ impl GatewayState {
         let turn = event.turn_id.clone();
         let resume = async {
             self.release_for_handoff(&source, active).await?;
-            self.prompt(id.clone(), Prompt::Handoff(event, fallbacks, Box::new(result.handoff_context.clone())))
+            self.prompt(id.clone(), Prompt::Handoff(event, fallbacks, Some(Box::new(result.handoff_context.clone()))))
                 .await
         };
         if let Err(err) = resume.await {

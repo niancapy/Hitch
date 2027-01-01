@@ -100,6 +100,21 @@ fn resolve_program(mut program: PathBuf, cwd: &Path, path: &str) -> Option<PathB
     })
 }
 
+pub(super) fn guide(command: &mut CommandBuilder, kind: &PtySessionKind, path: &Path) {
+    let PtySessionKind::AgentTuiWorker { adapter, .. } = kind else {
+        return;
+    };
+    match adapter {
+        AdapterKind::CustomAcp { .. } => return,
+        AdapterKind::Antigravity => command.arg("-i"),
+        _ => {}
+    }
+    command.arg(format!(
+        "Read the handoff brief at {} and continue.",
+        path.display()
+    ));
+}
+
 pub(super) fn launch(
     request: &PtySpawnRequest,
     cwd: &Path,

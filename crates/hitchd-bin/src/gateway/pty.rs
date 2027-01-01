@@ -9,6 +9,7 @@ use axum::{body::Bytes, extract::ws::Message};
 use futures::{StreamExt, stream::FuturesUnordered};
 use hitchd_protocol::*;
 use hitchd_pty::{PtyError, PtySessionManager};
+use hitchd_storage::{PtySessionRecord, SecretRedactor};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -25,6 +26,7 @@ use uuid::Uuid;
 
 pub(super) const MAX_ID: usize = 256;
 pub(super) const MAX_PAYLOAD: usize = 256 * 1024;
+const PREVIEW_TTL: Duration = Duration::from_secs(120);
 const MAX_VIEWS: usize = 128;
 const INPUT_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_SAFE_OFFSET: u64 = (1 << 53) - 1;
@@ -48,6 +50,24 @@ pub trait PtyGatewayService: Send + Sync {
         request: PtySpawnRequest,
         client_id: &str,
     ) -> RpcResult<PtySessionSummary>;
+    fn accessible(&self, _id: &PtySessionId) -> RpcResult<bool> {
+        Ok(false)
+    }
+    async fn export_excerpt(
+        &self,
+        _id: &PtySessionId,
+        _max: Option<u32>,
+        _redactor: SecretRedactor,
+    ) -> RpcResult<(String, bool)> {
+        Err(error(-32601, "Terminal preview unavailable"))
+    }
+    async fn spawn_handoff(
+        &self,
+        _request: PtySpawnRequest,
+        _brief: String,
+    ) -> RpcResult<(PtySessionSummary, String)> {
+        Err(error(-32601, "Terminal handoff unavailable"))
+    }
     async fn list(&self, params: PtyListParams) -> RpcResult<Vec<PtySessionSummary>>;
     async fn attach(&self, params: PtyAttachParams, client_id: &str)
     -> RpcResult<PtyAttachSession>;
@@ -81,6 +101,26 @@ fn pty_error(err: PtyError) -> JsonRpcError {
     }
 }
 
+fn spawn_error(err: PtyError) -> JsonRpcError {
+    match err {
+        PtyError::Invalid(reason) => error(-32602, reason),
+        PtyError::Io(_) => error(
+            -32603,
+            err.launch_diagnostic()
+                .unwrap_or("无法准备终端运行目录，请检查目标设备的配置和文件权限。"),
+        ),
+        PtyError::Workspace(_) => {
+            error(-32603, "无法创建工作树，请检查 Git 仓库和工作树目录权限。")
+        }
+        PtyError::Storage(_) => error(
+            -32603,
+            "无法保存终端会话，请检查目标设备的存储空间和写入权限。",
+        ),
+        PtyError::Join(_) => error(-32603, "终端启动任务中断，请重试。"),
+        other => pty_error(other),
+    }
+}
+
 #[async_trait]
 impl PtyGatewayService for PtySessionManager {
     async fn spawn(
@@ -88,25 +128,28 @@ impl PtyGatewayService for PtySessionManager {
         request: PtySpawnRequest,
         client_id: &str,
     ) -> RpcResult<PtySessionSummary> {
-        self.spawn(request, client_id)
+        self.spawn(request, client_id).await.map_err(spawn_error)
+    }
+
+    fn accessible(&self, id: &PtySessionId) -> RpcResult<bool> {
+        self.is_session_accessible_for_diff(id).map_err(pty_error)
+    }
+    async fn export_excerpt(
+        &self,
+        id: &PtySessionId,
+        max: Option<u32>,
+        redactor: SecretRedactor,
+    ) -> RpcResult<(String, bool)> {
+        self.export_excerpt(id, max, redactor)
             .await
-            .map_err(|err| match err {
-                PtyError::Invalid(reason) => error(-32602, reason),
-                PtyError::Io(_) => error(
-                    -32603,
-                    err.launch_diagnostic()
-                        .unwrap_or("无法准备终端运行目录，请检查目标设备的配置和文件权限。"),
-                ),
-                PtyError::Workspace(_) => {
-                    error(-32603, "无法创建工作树，请检查 Git 仓库和工作树目录权限。")
-                }
-                PtyError::Storage(_) => error(
-                    -32603,
-                    "无法保存终端会话，请检查目标设备的存储空间和写入权限。",
-                ),
-                PtyError::Join(_) => error(-32603, "终端启动任务中断，请重试。"),
-                other => pty_error(other),
-            })
+            .map_err(pty_error)
+    }
+    async fn spawn_handoff(
+        &self,
+        request: PtySpawnRequest,
+        brief: String,
+    ) -> RpcResult<(PtySessionSummary, String)> {
+        self.spawn_handoff(request, brief).await.map_err(spawn_error)
     }
 
     async fn list(&self, params: PtyListParams) -> RpcResult<Vec<PtySessionSummary>> {
@@ -162,6 +205,53 @@ impl PtyGatewayService for PtySessionManager {
     }
 }
 
+impl GatewayState {
+    pub(super) fn terminal_record(&self, id: &PtySessionId) -> RpcResult<PtySessionRecord> {
+        let service = self
+            .pty
+            .as_ref()
+            .ok_or_else(|| error(-32001, "Terminal service not mounted"))?;
+        if !service.accessible(id)? {
+            return Err(error(404, "Unknown or expired terminal"));
+        }
+        let record = self
+            .hub
+            .storage
+            .get_pty_session(id)
+            .map_err(internal)?
+            .ok_or_else(|| error(404, "Unknown terminal"))?;
+        self.local(&record.origin_node_id)?;
+        self.check_source_mount(
+            record.mount_id.as_ref(),
+            record.project_id.as_ref(),
+            std::path::Path::new(&record.cwd),
+        )?;
+        Ok(record)
+    }
+
+    async fn export_preview(&self, p: PtyExportExcerptParams) -> RpcResult<Value> {
+        let record = self.terminal_record(&p.pty_id)?;
+        let (git_status_summary, touched_files) = self
+            .handoff_status(std::path::Path::new(&record.cwd))
+            .await?;
+        let service = self
+            .pty
+            .as_ref()
+            .ok_or_else(|| error(-32001, "Terminal service not mounted"))?;
+        let (excerpt, truncated) = service
+            .export_excerpt(&p.pty_id, p.max_chars, self.redactor.clone())
+            .await?;
+        encode(PtyExportExcerptResult {
+            origin_node_id: record.origin_node_id,
+            pty_id: p.pty_id,
+            excerpt,
+            truncated,
+            git_status_summary,
+            touched_files,
+        })
+    }
+}
+
 pub(super) enum Command {
     Removed(PtyRemovedNotification),
     Rpc(Option<JsonRpcId>, Box<RpcCall>),
@@ -214,6 +304,7 @@ pub(super) struct Client {
     id: String,
     // Spawn can grant the viewport before the first attach.
     views: HashMap<PtySessionId, Option<Arc<View>>>,
+    previews: HashMap<PtySessionId, Instant>,
     remote: HashMap<PtySessionId, remote::ViewSlot>,
     // Commands run serially per socket, so at most one view is awaiting its ID.
     pending: Option<remote::PendingView>,
@@ -224,6 +315,7 @@ impl Client {
         Self {
             id: Uuid::new_v4().to_string(),
             views: HashMap::new(),
+            previews: HashMap::new(),
             remote: HashMap::new(),
             pending: None,
         }
@@ -287,6 +379,7 @@ impl Client {
                 Command::Removed(event) => {
                     if !state.remote(&event.origin_node_id) {
                         self.views.remove(&event.pty_id);
+                        self.previews.remove(&event.pty_id);
                     } else if self
                         .remote
                         .get(&event.pty_id)
@@ -404,6 +497,8 @@ impl Client {
         }
         let session = service.attach(p.clone(), &self.id).await?;
         self.views.insert(p.pty_id.clone(), None);
+        self.previews
+            .insert(p.pty_id.clone(), Instant::now() + PREVIEW_TTL);
         let reply = attach_reply(p, &session)?;
         Ok((reply, session))
     }
@@ -424,6 +519,8 @@ impl Client {
                 }
                 let summary = service.spawn(p, &self.id).await?;
                 self.views.entry(summary.pty_id.clone()).or_default();
+                self.previews
+                    .insert(summary.pty_id.clone(), Instant::now() + PREVIEW_TTL);
                 encode(summary)
             }
             RpcCall::PtyList(p) => {
@@ -433,6 +530,7 @@ impl Client {
             RpcCall::PtyDetach(p) => {
                 state.local(&p.target_node_id)?;
                 self.views.remove(&p.pty_id);
+                self.previews.remove(&p.pty_id);
                 match service.detach(&p.pty_id, &self.id).await {
                     Ok(()) | Err(JsonRpcError { code: 404, .. }) => Ok(Value::Null),
                     Err(e) => Err(e),
@@ -441,6 +539,16 @@ impl Client {
             RpcCall::PtyResize(p) => {
                 state.local(&p.target_node_id)?;
                 encode(service.resize(p, &self.id).await?)
+            }
+            RpcCall::PtyExportExcerpt(p) => {
+                if !self
+                    .previews
+                    .remove(&p.pty_id)
+                    .is_some_and(|until| Instant::now() < until)
+                {
+                    return Err(error(403, "Attach this terminal again for a new preview"));
+                }
+                state.export_preview(p).await
             }
             RpcCall::PtyRemove(p) => {
                 if let Some(node) = &p.target_node_id {

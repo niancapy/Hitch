@@ -342,6 +342,9 @@ impl GatewayState {
         if matches!(call, RpcCall::InboxListProposals(_) | RpcCall::InboxResolveProposal(_)) {
             return Err(error(403, "Local owner decisions only"));
         }
+        if let RpcCall::MeshHandoff(value) = call {
+            return self.incoming_handoff(route,value).await;
+        }
         if let Some(target) = rpc::target(&call)? {
             self.local(target)?;
         }
@@ -360,6 +363,7 @@ impl GatewayState {
             | RpcCall::PtyAttach(_)
             | RpcCall::PtyDetach(_)
             | RpcCall::PtyResize(_)
+            | RpcCall::PtyExportExcerpt(_)
             | RpcCall::PtyRemove(_)
             | RpcCall::PtyKill(_)
             | RpcCall::PtyWriteInput(_) => pty::incoming(self, route, id, call).await,

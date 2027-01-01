@@ -122,11 +122,15 @@ impl Storage {
 
     /// The caller supplies the protocol IDs. Only event appends advance last_seq.
     pub fn create_thread(&self, thread: &ThreadSummary) -> Result<()> {
+        self.load_workspace_secrets(thread.workspace_path.as_deref())?;
+        Self::insert_thread(&*self.db()?, thread)
+    }
+
+    fn insert_thread(db: &rusqlite::Connection, thread: &ThreadSummary) -> Result<()> {
         if thread.last_seq != 0 {
             return Err(StorageError::InvalidInitialSequence);
         }
-        self.load_workspace_secrets(thread.workspace_path.as_deref())?;
-        self.db()?.execute(
+        db.execute(
             "INSERT INTO threads
              (thread_id, origin_node_id, trace_id, thread_kind, project_id, issue_id, bot_id,
               adapter_slot, workspace_path, status, created_at_ms, updated_at_ms, permission_mode, mount_id)
@@ -232,6 +236,7 @@ impl Storage {
         now: i64,
     ) -> Result<ThreadEvent> {
         self.append_prepared(
+            None,
             &change.thread_id,
             turn,
             None,
@@ -302,6 +307,24 @@ impl Storage {
     }
 
     /// Allocate the sequence and commit the sanitized event in one write transaction.
+    pub fn create_thread_with_message(
+        &self,
+        thread: &ThreadSummary,
+        turn: &TurnId,
+        message: &Value,
+    ) -> Result<ThreadEvent> {
+        self.append_prepared(
+            Some(thread),
+            &thread.thread_id,
+            turn,
+            None,
+            ThreadEventKind::UserMessage,
+            thread.created_at_ms,
+            |_| Ok(Some(self.redactor.redact_json(message))),
+        )
+        .map(Option::unwrap)
+    }
+
     pub fn append_thread_event(
         &self,
         thread_id: &ThreadId,
@@ -312,6 +335,7 @@ impl Storage {
         created_at_ms: i64,
     ) -> Result<ThreadEvent> {
         self.append_prepared(
+            None,
             thread_id,
             turn_id,
             item_id,
@@ -334,7 +358,7 @@ impl Storage {
         finish: bool,
         created_at_ms: i64,
     ) -> Result<Option<ThreadEvent>> {
-        self.append_prepared(thread_id, turn_id, None, kind, created_at_ms, |_| {
+        self.append_prepared(None, thread_id, turn_id, None, kind, created_at_ms, |_| {
             let mut text = stream.push(chunk, &self.redactor);
             if finish {
                 text.push_str(&stream.flush(&self.redactor));
@@ -344,8 +368,10 @@ impl Storage {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn append_prepared(
         &self,
+        new_thread: Option<&ThreadSummary>,
         thread_id: &ThreadId,
         turn_id: &TurnId,
         item_id: Option<&ItemId>,
@@ -355,6 +381,9 @@ impl Storage {
     ) -> Result<Option<ThreadEvent>> {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(thread) = new_thread {
+            Self::insert_thread(&tx, thread)?;
+        }
         let (seq, workspace) = tx
             .query_row(
                 "UPDATE threads SET last_seq = last_seq + 1, updated_at_ms = ?2

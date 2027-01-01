@@ -991,3 +991,94 @@ async fn remove_exited_is_idempotent_even_with_immediate_retention_cleanup() {
         assert!(f.storage.get_pty_session(&id).unwrap().is_none());
     }
 }
+
+#[tokio::test]
+async fn handoff_private_brief_lives_only_with_the_tui() {
+    let f = Fixture::new(|c, _| {
+        c.agents.codex.tui_extra_args = vec![
+            "-e".into(),
+            "console.log(process.argv.slice(1)); setInterval(()=>{},1000)".into(),
+        ];
+    });
+    let repo = f.dir.path().join("project");
+    git2::Repository::init(&repo).unwrap();
+    let mut request = f.request("");
+    request.cwd = Some(repo.to_string_lossy().into());
+    let PtySessionKind::AgentTuiWorker { extra_args, .. } = &mut request.session_kind else {
+        unreachable!()
+    };
+    extra_args.clear();
+    let (session, relative) = f
+        .manager
+        .spawn_handoff(request.clone(), "approved brief".into())
+        .await
+        .unwrap();
+    let path = f.dir.path().join(&relative);
+    assert_eq!(path.parent().unwrap(), f.dir.path().join("handoff-briefs"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "approved brief");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let out = f.until(&session.pty_id, ".md").await;
+    assert!(!out.contains("approved brief"));
+    assert_eq!(session.session_kind, request.session_kind);
+    assert_eq!(
+        f.storage
+            .get_pty_session(&session.pty_id)
+            .unwrap()
+            .unwrap()
+            .command_line,
+        "node"
+    );
+    f.manager.kill(&session.pty_id).await.unwrap();
+    assert!(!path.exists());
+    request.cwd = Some(f.dir.path().to_string_lossy().into());
+    assert!(
+        f.manager
+            .spawn_handoff(request, "private".into())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn handoff_refuses_custom_acp_without_tui() {
+    let f = Fixture::new(|c, _| {
+        c.agents
+            .custom_acp
+            .push(hitchd_acp::config::CustomAcpSlotConfig {
+                slot_id: "test".into(),
+                label: "Test".into(),
+                enabled: true,
+                command: "node".into(),
+                args: vec![],
+                extra_env: Default::default(),
+                opens_as: Default::default(),
+                default_provider: None,
+                default_model: None,
+                default_effort: None,
+                tui_command: None,
+                tui_extra_args: vec![],
+            })
+    });
+    let mut req = f.request("");
+    let root = tempfile::tempdir().unwrap();
+    req.cwd = Some(root.path().to_string_lossy().into());
+    req.session_kind = PtySessionKind::AgentTuiWorker {
+        adapter: AdapterKind::CustomAcp {
+            slot_id: "test".into(),
+        },
+        model: None,
+        effort: None,
+        extra_args: vec![],
+    };
+    assert!(
+        matches!(f.manager.spawn_handoff(req, "private".into()).await,
+        Err(PtyError::Invalid(message)) if message.contains("TUI"))
+    );
+}
