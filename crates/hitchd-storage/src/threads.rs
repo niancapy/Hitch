@@ -52,7 +52,47 @@ fn checkpoint_row(row: &Row<'_>) -> rusqlite::Result<TurnCheckpoint> {
     })
 }
 
+fn check_deletion(db: &rusqlite::Connection, id: &ThreadId, force: bool) -> Result<bool> {
+    let flags = db
+        .query_row(
+            "SELECT thread_kind != 'direct' OR bot_id IS NOT NULL
+            OR EXISTS(SELECT 1 FROM bots WHERE home_thread_id = ?1)
+            OR EXISTS(SELECT 1 FROM worker_runs WHERE thread_id = ?1 OR parent_thread_id = ?1),
+            EXISTS(SELECT 1 FROM needs_you_proposals WHERE thread_id = ?1 AND status = 'pending')
+         FROM threads WHERE thread_id = ?1",
+            [&id.0],
+            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional()?;
+    match flags {
+        None => Ok(false),
+        Some((true, _)) => Err(StorageError::ProtectedThread),
+        Some((_, true)) if !force => Err(StorageError::PendingApproval),
+        _ => Ok(true),
+    }
+}
+
 impl Storage {
+    pub fn check_thread_deletion(&self, id: &ThreadId, force: bool) -> Result<bool> {
+        check_deletion(&*self.db()?, id, force)
+    }
+
+    pub fn delete_thread(&self, id: &ThreadId, force: bool) -> Result<bool> {
+        self.transaction(|tx| {
+            if !check_deletion(tx, id, force)? {
+                return Ok(false);
+            }
+            // These two tables have no foreign key to threads.
+            tx.execute(
+                "DELETE FROM needs_you_proposals WHERE thread_id = ?1",
+                [&id.0],
+            )?;
+            tx.execute("DELETE FROM run_artifacts WHERE thread_id = ?1", [&id.0])?;
+            tx.execute("DELETE FROM threads WHERE thread_id = ?1", [&id.0])?;
+            Ok(true)
+        })
+    }
+
     // Workspaces can appear later, and rotations can preserve size and mtime.
     pub(super) fn load_workspace_secrets(&self, workspace: Option<&str>) -> Result<()> {
         if let Some(root) = workspace.map(Path::new) {

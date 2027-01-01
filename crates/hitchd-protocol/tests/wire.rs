@@ -412,3 +412,41 @@ fn omp_is_a_standard_adapter_slot() {
     assert_eq!(from_value::<AdapterKind>(slot).unwrap(), AdapterKind::Omp);
     assert_eq!(AdapterKind::Omp.to_string(), "OMP");
 }
+
+#[test]
+fn session_lifecycle_wire() {
+    assert_eq!(to_value(RpcMethod::PtyRemove).unwrap(), "pty.remove");
+    assert_eq!(to_value(RpcMethod::ThreadDelete).unwrap(), "thread.delete");
+    let removed = json!({"pty_id":"p","removed":false});
+    let deleted = json!({"thread_id":"t","deleted":true});
+    assert_eq!(
+        to_value(from_value::<PtyRemoveResult>(removed.clone()).unwrap()).unwrap(),
+        removed
+    );
+    assert_eq!(
+        to_value(from_value::<ThreadDeleteResult>(deleted.clone()).unwrap()).unwrap(),
+        deleted
+    );
+    for wire in [
+        json!({"method":"pty.remove","params":{"pty_id":"p"}}),
+        json!({"method":"pty.remove","params":{"target_node_id":"n","pty_id":"p","force":true}}),
+        json!({"method":"thread.delete","params":{"thread_id":"t"}}),
+        json!({"method":"thread.delete","params":{"target_node_id":"n","thread_id":"t","force":false}}),
+    ] {
+        assert_eq!(
+            to_value(from_value::<RpcCall>(wire.clone()).unwrap()).unwrap(),
+            wire
+        );
+    }
+    for wire in [
+        json!({"jsonrpc":"2.0","method":"event.pty_removed","params":{"origin_node_id":"n","pty_id":"p"}}),
+        json!({"jsonrpc":"2.0","method":"event.thread_deleted","params":{"origin_node_id":"n","thread_id":"t"}}),
+        json!({"jsonrpc":"2.0","method":"event.pty_exited","params":{"origin_node_id":"n","pty_id":"p","exit_code":null,"reason":"disconnected"}}),
+        json!({"jsonrpc":"2.0","method":"event.pty_exited","params":{"origin_node_id":"n","pty_id":"p","exit_code":1,"reason":"exited"}}),
+    ] {
+        assert_eq!(
+            to_value(from_value::<JsonRpcNotification>(wire.clone()).unwrap()).unwrap(),
+            wire
+        );
+    }
+}

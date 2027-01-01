@@ -597,6 +597,7 @@ impl GatewayState {
             return Err(invalid());
         }
         validate_frozen_config(&params.frozen_config)?;
+        let _admission = self.admit_thread(&params.thread_id)?;
         if self.thread(&params.thread_id)?.thread_kind == ThreadKind::BotHome {
             self.require_bots()?;
         }
@@ -628,7 +629,7 @@ impl GatewayState {
             return Err(invalid());
         }
         validate_frozen_config(&params.frozen_config)?;
-        self.thread(&params.thread_id)?;
+        let _admission = self.admit_thread(&params.thread_id)?;
         let result = self
             .hub
             .storage
@@ -658,7 +659,7 @@ impl GatewayState {
         &self,
         params: ThreadQueueRemoveParams,
     ) -> RpcResult<ThreadQueueRemoveResult> {
-        self.thread(&params.thread_id)?;
+        let _admission = self.admit_thread(&params.thread_id)?;
         let removed = self
             .hub
             .storage
@@ -789,7 +790,7 @@ impl GatewayState {
         &self,
         params: TurnContinuationCancelParams,
     ) -> RpcResult<TurnContinuationCancelResult> {
-        self.thread(&params.thread_id)?;
+        let _admission = self.admit_thread(&params.thread_id)?;
         let reason = params.reason.as_deref().unwrap_or("user_cancelled");
         let cancelled = self.cancel_pending_continuations(&params.thread_id, reason)?;
         Ok(TurnContinuationCancelResult {

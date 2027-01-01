@@ -232,6 +232,7 @@ async fn remote_exit_follows_all_tail_bytes() {
     terminal
         .exits
         .send(PtyExitedNotification {
+            reason: None,
             origin_node_id: NodeId(target.node.clone()),
             pty_id: PtySessionId(ID.into()),
             exit_code: Some(7),
@@ -761,6 +762,7 @@ async fn disconnect_detaches_reconnect_replays_and_exit_reaches_online_sockets()
     let mut observer = server.connect().await;
     call(&mut observer, "prefs.ui_surface_get", json!({})).await;
     let event = PtyExitedNotification {
+        reason: None,
         origin_node_id: NodeId(server.node.clone()),
         pty_id: PtySessionId(ID.into()),
         exit_code: Some(7),

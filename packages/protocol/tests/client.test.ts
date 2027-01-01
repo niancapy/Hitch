@@ -986,3 +986,81 @@ it("sends bot.binding_list, bot.binding_upsert and bot.binding_delete with typed
   await expect(Promise.all(calls)).resolves.toEqual(results);
   client.disconnect();
 });
+
+it("keeps a disconnected remote terminal killable without announcing an exit", async () => {
+  const { client, first } = setup();
+  const exited = vi.fn();
+  client.onPtyExited(exited);
+  client.ptyAttach(target, vi.fn());
+  first.receive({ id: 1, result: attached });
+  await vi.advanceTimersByTimeAsync(0);
+  const params = { origin_node_id: "node", pty_id: "p", exit_code: null };
+  first.receive({ method: "event.pty_exited", params: { ...params, reason: "disconnected" } });
+  expect(exited).not.toHaveBeenCalled();
+  expect(() => client.ptyWriteInput("p", "x")).toThrow(/PTY/);
+  const reattached = vi.fn();
+  client.ptyAttach(target, vi.fn(), reattached);
+  expect(first.sent.at(-1)).toMatchObject({ method: "pty.attach", params: target });
+  first.receive({ id: 2, result: attached });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(reattached).toHaveBeenCalledWith(attached);
+  const killing = client.ptyKill(target);
+  expect(first.sent.at(-1)).toMatchObject({ method: "pty.kill", params: target });
+  first.receive({ id: 3, result: { pty_id: "p", exit_code: 1 } });
+  await killing;
+  first.receive({ method: "event.pty_exited", params: { ...params, reason: "exited" } });
+  expect(exited.mock.calls).toEqual([[{ ...params, reason: "exited" }]]);
+  client.disconnect();
+});
+
+it("routes lifecycle calls and releases deletion listeners", async () => {
+  const { client, first } = setup();
+  const removed = vi.fn(), deleted = vi.fn();
+  const offPty = client.onPtyRemoved(removed), offThread = client.onThreadDeleted(deleted);
+  const calls = [client.ptyRemove({ ...target, force: true }), client.threadDelete({ thread_id: "t" })];
+  expect(first.sent.map(({ method, params }) => [method, params])).toEqual([
+    ["pty.remove", { ...target, force: true }], ["thread.delete", { thread_id: "t" }],
+  ]);
+  const results = [{ pty_id: "p", removed: true }, { thread_id: "t", deleted: true }];
+  results.forEach((result, index) => first.receive({ id: index + 1, result }));
+  await expect(Promise.all(calls)).resolves.toEqual(results);
+  const pty = { origin_node_id: "node", pty_id: "p" }, thread = { origin_node_id: "local", thread_id: "t" };
+  for (let i = 0; i < 2; i++) {
+    first.receive({ method: "event.pty_removed", params: pty });
+    first.receive({ method: "event.thread_deleted", params: thread });
+    offPty();
+    offThread();
+  }
+  expect(removed.mock.calls).toEqual([[pty]]);
+  expect(deleted.mock.calls).toEqual([[thread]]);
+  client.disconnect();
+});
+
+it("ignores stale attach and replay replies after deletion and does not resubscribe", async () => {
+  const { client, first, second, events } = setup();
+  const ready = vi.fn();
+  client.ptyAttach(target, vi.fn(), ready);
+  const replay = client.threadSubscribe({ thread_id: "a", after_seq: 0 });
+  first.receive({ method: "event.pty_removed", params: { origin_node_id: "node", pty_id: "p" } });
+  first.receive({ method: "event.thread_deleted", params: { origin_node_id: "node", thread_id: "a" } });
+  first.receive({ id: 1, result: attached });
+  first.receive({ id: 2, result: [event(1)] });
+  await expect(replay).resolves.toEqual([]);
+  expect(ready).not.toHaveBeenCalled();
+  expect(events).toEqual([]);
+  first.close();
+  await vi.advanceTimersByTimeAsync(500);
+  second.onopen!();
+  expect(second.sent).toEqual([]);
+  client.disconnect();
+});
+
+it("keeps a confirmed exit when a running attach snapshot arrives late", async () => {
+  const { client, first } = setup();
+  client.ptyAttach(target, vi.fn());
+  first.receive({ method: "event.pty_exited", params: { origin_node_id: "node", pty_id: "p", exit_code: 0 } });
+  first.receive({ id: 1, result: attached });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(() => client.ptyWriteInput("p", "x")).toThrow(/PTY/);
+  client.disconnect();
+});

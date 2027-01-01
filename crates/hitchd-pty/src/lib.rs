@@ -25,6 +25,8 @@ pub enum PtyError {
     NotFound,
     #[error("PTY session has exited")]
     Exited,
+    #[error("PTY session is running")]
+    Running,
     #[error("PTY input queue is full")]
     InputBackpressure,
     #[error("invalid PTY request: {0}")]

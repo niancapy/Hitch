@@ -75,6 +75,24 @@ impl Mesh {
         }
     }
 
+    pub(in crate::gateway) fn publish_pty_removal(
+        &self,
+        id: &PtySessionId,
+        caller: Option<&NodeId>,
+    ) {
+        // The requesting gateway publishes from the validated RPC reply.
+        let Ok(peers) = self.peers.list_peers() else {
+            return;
+        };
+        for peer in peers {
+            let node = &peer.peer_node_id;
+            if Some(node) != caller && self.router.link_epoch(node).is_ok() {
+                let hint = MeshFrame::Event(serde_json::json!({"pty_removed": id}));
+                let _ = self.router.route_binary_stream(node, hint);
+            }
+        }
+    }
+
     pub(in crate::gateway) fn link(&self, peer: &NodeId) -> RpcResult<(u64, watch::Receiver<()>)> {
         let mut links = self.links.lock().unwrap();
         let path = self.router.link_epoch(peer).map_err(mesh_error)?;
@@ -221,6 +239,25 @@ impl Mesh {
                             let Some(state) = owner.upgrade() else { break };
                             if let Err(err) = state.receive_group_message(route, msg.clone()) {
                                 eprintln!("Group message rejected or awaiting metadata ({})",err.code);
+                            }
+                            continue;
+                        }
+                        if let Some(id) = value.get("pty_removed").and_then(Value::as_str) {
+                            let Some(state) = owner.upgrade() else { break };
+                            if (route.is_direct() || route.is_origin_verified())
+                                && state.mesh.peers.get_peer(&route.origin_node_id).is_ok_and(|peer| peer.is_some()) {
+                                let _ = state.removals.send(RpcEvent::PtyRemoved(PtyRemovedNotification {
+                                    origin_node_id:route.origin_node_id, pty_id:PtySessionId(id.to_owned())
+                                }));
+                            }
+                            continue;
+                        }
+                        if let Some(id) = value.get("chat_deleted").and_then(Value::as_str) {
+                            let Some(state) = owner.upgrade() else { break };
+                            let thread = ThreadId(id.to_owned());
+                            if (route.is_direct() || route.is_origin_verified())
+                                && state.chat_owner(&thread).as_ref() == Some(&route.origin_node_id) {
+                                state.thread_deleted(&route.origin_node_id,&thread);
                             }
                             continue;
                         }

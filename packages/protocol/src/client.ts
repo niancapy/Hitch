@@ -1,7 +1,7 @@
 import type {
   AgentCapabilitiesRefreshResult, BotGroupMessage, BotGroupRecord, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse, NeedsYouProposal,
   NodeQuotaSummary, PermissionRequest, ProjectTakeover, PtyAttachResult, PtyDetachParams,
-  PtyExitedNotification, PtySessionId, PtyWriteInputResult, QueueUpdatedNotification,
+  PtyExitedNotification, PtyRemovedNotification, ThreadDeletedNotification, PtySessionId, PtyWriteInputResult, QueueUpdatedNotification,
   SshBootstrapProgressEvent, ThreadEvent, ThreadSubscribeParams, TurnContinuationUpdatedNotification,
 } from "./generated";
 import { decodePtyOutputFrame, encodePtyInputFrame } from "./binary";
@@ -59,6 +59,8 @@ export class HitchRpcClient implements RpcClient {
   private terminals = new Map<string, PtySubscription>();
   private pendingDetaches = new Map<string, Promise<void>>();
   private offsets = new Map<string, { target_node_id: string; offset: number }>();
+  private removedListeners = new Set<(event: PtyRemovedNotification) => void>();
+  private deletedListeners = new Set<(event: ThreadDeletedNotification) => void>();
   private exitListeners = new Set<(event: PtyExitedNotification) => void>();
   private quotaListeners = new Set<(quota: NodeQuotaSummary) => void>();
   private inboxItemListeners = new Set<(item: InboxItem) => void>();
@@ -146,6 +148,8 @@ export class HitchRpcClient implements RpcClient {
     this.terminals.clear();
     this.offsets.clear();
     this.exitListeners.clear();
+    this.removedListeners.clear();
+    this.deletedListeners.clear();
     this.quotaListeners.clear();
     this.inboxItemListeners.clear();
     this.botListeners.clear();
@@ -164,10 +168,37 @@ export class HitchRpcClient implements RpcClient {
       switch (frame.method) {
         case "event.pty_exited": {
           const sub = this.terminals.get(frame.params.pty_id);
-          if (sub && sub.params.target_node_id === frame.params.origin_node_id && (sub.buffer || sub.running)) {
+          if (frame.params.reason === "disconnected") {
+            if (sub?.params.target_node_id === frame.params.origin_node_id) {
+              sub.buffer = undefined;
+              if (sub.running !== false) sub.running = undefined;
+            }
+            return;
+          }
+          if (sub && sub.params.target_node_id === frame.params.origin_node_id) {
             sub.running = false;
           }
           for (const notify of this.exitListeners) notify(frame.params);
+          return;
+        }
+        case "event.pty_removed": {
+          const { pty_id, origin_node_id } = frame.params;
+          const sub = this.terminals.get(pty_id);
+          if (sub?.params.target_node_id === origin_node_id) {
+            sub.buffer = undefined;
+            this.terminals.delete(pty_id);
+          }
+          if (this.offsets.get(pty_id)?.target_node_id === origin_node_id) this.offsets.delete(pty_id);
+          for (const notify of this.removedListeners) notify(frame.params);
+          return;
+        }
+        case "event.thread_deleted": {
+          const { thread_id } = frame.params;
+          const sub = this.subscriptions.get(thread_id);
+          if (sub) sub.buffer = undefined;
+          this.subscriptions.delete(thread_id);
+          this.lastSeqByThread.delete(thread_id);
+          for (const notify of this.deletedListeners) notify(frame.params);
           return;
         }
         case "event.thread_event": return this.deliver(frame.params.event);
@@ -360,6 +391,7 @@ export class HitchRpcClient implements RpcClient {
   ptySpawn(params: Params<"pty.spawn">) { return this.call("pty.spawn", params); }
   ptyList(params: Params<"pty.list">) { return this.call("pty.list", params); }
   ptyResize(params: Params<"pty.resize">) { return this.call("pty.resize", params); }
+  ptyRemove(params: Params<"pty.remove">) { return this.call("pty.remove", params); }
   ptyKill(params: Params<"pty.kill">) { return this.call("pty.kill", params); }
   prefsUiSurfaceGet() { return this.call("prefs.ui_surface_get", {}); }
   prefsUiSurfacePut(params: Params<"prefs.ui_surface_put">) { return this.call("prefs.ui_surface_put", params); }
@@ -392,6 +424,16 @@ export class HitchRpcClient implements RpcClient {
     return () => { this.inputErrorListeners.delete(listener); };
   }
 
+  onPtyRemoved(listener: (event: PtyRemovedNotification) => void) {
+    this.removedListeners.add(listener);
+    return () => { this.removedListeners.delete(listener); };
+  }
+
+  onThreadDeleted(listener: (event: ThreadDeletedNotification) => void) {
+    this.deletedListeners.add(listener);
+    return () => { this.deletedListeners.delete(listener); };
+  }
+
   onPtyExited(listener: (event: PtyExitedNotification) => void) {
     this.exitListeners.add(listener);
     return () => { this.exitListeners.delete(listener); };
@@ -405,6 +447,9 @@ export class HitchRpcClient implements RpcClient {
     if (sub) {
       if (sub.params.target_node_id !== target_node_id) throw new Error("Conflicting PTY target");
       sub.listeners.add(listener);
+      if (sub.running === undefined && !sub.buffer && this.status === "connected" && !this.pendingDetaches.has(pty_id)) {
+        this.attachTerminal(sub);
+      }
     } else {
       const cursor = this.offsets.get(pty_id);
       const offset = last_byte_offset ?? (cursor?.target_node_id === target_node_id ? cursor.offset : 0);
@@ -743,6 +788,7 @@ export class HitchRpcClient implements RpcClient {
     return this.call("thread.set_model", params);
   }
 
+  threadDelete(params: Params<"thread.delete">) { return this.call("thread.delete", params); }
   threadCancel(params: Params<"thread.cancel">) {
     return this.call("thread.cancel", params);
   }

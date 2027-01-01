@@ -60,12 +60,19 @@ pub trait PtyGatewayService: Send + Sync {
     ) -> RpcResult<()>;
     async fn resize(&self, params: PtyResizeParams, client_id: &str) -> RpcResult<PtyResizeResult>;
     async fn kill(&self, pty_id: &PtySessionId) -> RpcResult<PtyKillResult>;
+    async fn remove(&self, _id: &PtySessionId, _force: bool) -> RpcResult<PtyRemoveResult> {
+        Err(error(-32601, "Terminal removal unavailable"))
+    }
     fn subscribe_exits(&self) -> broadcast::Receiver<PtyExitedNotification>;
 }
 
 fn pty_error(err: PtyError) -> JsonRpcError {
     match err {
         PtyError::NotFound => error(404, "Unknown PTY session"),
+        PtyError::Running => error(
+            409,
+            "PTY is running. Confirm stop and removal with force=true",
+        ),
         PtyError::Exited => error(409, "PTY session has exited"),
         PtyError::Invalid(_) => invalid(),
         PtyError::Registry(err) => disabled(err),
@@ -146,12 +153,17 @@ impl PtyGatewayService for PtySessionManager {
         self.kill(pty_id).await.map_err(pty_error)
     }
 
+    async fn remove(&self, id: &PtySessionId, force: bool) -> RpcResult<PtyRemoveResult> {
+        self.remove(id, force).await.map_err(pty_error)
+    }
+
     fn subscribe_exits(&self) -> broadcast::Receiver<PtyExitedNotification> {
         self.subscribe_exits()
     }
 }
 
 pub(super) enum Command {
+    Removed(PtyRemovedNotification),
     Rpc(Option<JsonRpcId>, Box<RpcCall>),
     Input(
         PtySessionId,
@@ -272,6 +284,18 @@ impl Client {
                         .await?;
                     continue;
                 }
+                Command::Removed(event) => {
+                    if !state.remote(&event.origin_node_id) {
+                        self.views.remove(&event.pty_id);
+                    } else if self
+                        .remote
+                        .get(&event.pty_id)
+                        .is_some_and(|s| s.node == event.origin_node_id)
+                    {
+                        self.remote.remove(&event.pty_id);
+                    }
+                    continue;
+                }
                 Command::Rpc(id, call) => (id, *call),
             };
             if id.is_none() && matches!(call, RpcCall::PtyAttach(_)) {
@@ -333,7 +357,7 @@ impl Client {
                     Err(e) => out.reply(id, Err(e)).await?,
                 }
             } else {
-                let result = self.dispatch(state, service.as_ref(), call).await;
+                let result = self.dispatch(state, service.as_ref(), call, None).await;
                 if let Some(id) = id {
                     out.reply(id, result).await?;
                 }
@@ -389,6 +413,7 @@ impl Client {
         state: &GatewayState,
         service: &dyn PtyGatewayService,
         call: RpcCall,
+        peer: Option<&NodeId>,
     ) -> RpcResult<Value> {
         match call {
             RpcCall::PtySpawn(p) => {
@@ -416,6 +441,25 @@ impl Client {
             RpcCall::PtyResize(p) => {
                 state.local(&p.target_node_id)?;
                 encode(service.resize(p, &self.id).await?)
+            }
+            RpcCall::PtyRemove(p) => {
+                if let Some(node) = &p.target_node_id {
+                    state.local(node)?;
+                }
+                if self.remote.contains_key(&p.pty_id) {
+                    return Err(error(409, "PTY belongs to a different node"));
+                }
+                let result = service.remove(&p.pty_id, p.force.unwrap_or(false)).await?;
+                if result.removed {
+                    state.mesh.publish_pty_removal(&p.pty_id, peer);
+                    let _ = state
+                        .removals
+                        .send(RpcEvent::PtyRemoved(PtyRemovedNotification {
+                            origin_node_id: state.mesh.identity.node_id().clone(),
+                            pty_id: p.pty_id,
+                        }));
+                }
+                encode(result)
             }
             RpcCall::PtyKill(p) => {
                 state.local(&p.target_node_id)?;

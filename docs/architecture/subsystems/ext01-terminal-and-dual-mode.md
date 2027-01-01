@@ -33,6 +33,8 @@ Shell 与 TUI 在目标节点复用 [ACP 的 PATH 水合和可执行文件解析
 
 Pi 的 RPC 与 TUI 共用[镜像实现](../../../crates/hitchd-acp/src/system_pi.rs)。每个会话在 `HITCH_HOME/runtimes/pi/system-mirror/` 下隔离用户配置和托管安装包资源，持有 `fs4` 独占文件租约。退出时删除会话副本，启动和新建镜像时只清扫失去租约的遗留副本。
 
+`pty.kill` 仅停止进程，退出记录仍按保留期清理。`pty.remove({ pty_id, target_node_id?, force? })` 省略目标时在本机执行。运行中的终端默认返回 409，显式 `force: true` 与 kill 共享进程树回收结果。回收成功后立即清除内存和持久化元数据，广播 `event.pty_removed({ origin_node_id, pty_id })`。已清理的 ID 返回 `removed: false`，与保留期到时清理互不冲突。
+
 ## 字节流与恢复
 
 [网关](../../../crates/hitchd-bin/src/gateway/pty.rs) 在同一 WebSocket 上复用 JSON-RPC 控制消息和二进制帧。帧头为 `0x01 | ID 字节数 (u16) | UTF-8 pty_id`，整数均为大端。输入帧随后是原始字节，输出帧在原始字节前增加排他结束偏移 `end_byte_offset (u64)`。

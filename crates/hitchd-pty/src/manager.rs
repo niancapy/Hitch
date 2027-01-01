@@ -524,6 +524,7 @@ impl PtySessionManager {
                 state.summary.exit_code = code;
                 state.output.take();
                 let _ = exits.send(PtyExitedNotification {
+                    reason: None,
                     origin_node_id: record.origin_node_id,
                     pty_id: id,
                     exit_code: code,
@@ -547,7 +548,11 @@ impl PtySessionManager {
         let sessions = Arc::downgrade(&self.sessions);
         let storage = Arc::downgrade(&self.storage);
         tokio::spawn(async move {
-            if done.wait_for(Option::is_some).await.is_ok() {
+            if done
+                .wait_for(Option::is_some)
+                .await
+                .is_ok_and(|r| matches!(&*r, Some(Ok(_))))
+            {
                 tokio::time::sleep(Duration::from_secs(retention)).await;
                 if let Some(sessions) = sessions.upgrade() {
                     sessions.lock().unwrap().remove(&id);
@@ -663,6 +668,13 @@ impl PtySessionManager {
 
     pub async fn kill(&self, pty_id: &PtySessionId) -> Result<PtyKillResult, PtyError> {
         let handle = self.session(pty_id)?;
+        Self::stop_and_wait(pty_id, &handle).await
+    }
+
+    async fn stop_and_wait(
+        pty_id: &PtySessionId,
+        handle: &LivePtyHandle,
+    ) -> Result<PtyKillResult, PtyError> {
         let mut done = handle.done.clone();
         // Concurrent kills and natural exit share one completion result.
         let _ = handle.stop.try_send(());
@@ -679,6 +691,40 @@ impl PtySessionManager {
             pty_id: pty_id.clone(),
             exit_code,
         })
+    }
+
+    pub async fn remove(
+        &self,
+        pty_id: &PtySessionId,
+        force: bool,
+    ) -> Result<PtyRemoveResult, PtyError> {
+        if let Ok(handle) = self.session(pty_id) {
+            if !force && handle.terminal.state.lock().unwrap().summary.running {
+                return Err(PtyError::Running);
+            }
+            Self::stop_and_wait(pty_id, &handle).await?;
+        }
+        let storage = self.storage.clone();
+        let sessions = self.sessions.clone();
+        let id = pty_id.clone();
+        spawn_blocking(move || {
+            let mut sessions = sessions.lock().unwrap();
+            // Restart can leave retained metadata without a live handle.
+            let record = storage.get_pty_session(&id)?;
+            if matches!(
+                record.as_ref().map(|r| &r.status),
+                Some(PtySessionStatus::Running)
+            ) {
+                return Err(PtyError::Running);
+            }
+            storage.delete_pty_session(&id)?;
+            let removed = sessions.remove(&id).is_some() || record.is_some();
+            Ok(PtyRemoveResult {
+                pty_id: id,
+                removed,
+            })
+        })
+        .await?
     }
 
     pub fn subscribe_exits(&self) -> broadcast::Receiver<PtyExitedNotification> {

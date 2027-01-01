@@ -127,6 +127,11 @@ impl ThreadEventHub {
         self.publication.write().unwrap()
     }
 
+    pub(super) fn forget(&self, id: &ThreadId) {
+        self.streams.lock().unwrap().remove(id);
+        self.writers.lock().unwrap().remove(id);
+    }
+
     pub(super) fn subscribe(&self, id: &ThreadId) -> broadcast::Receiver<ThreadEvent> {
         let mut streams = self.streams.lock().unwrap();
         streams.retain(|_, tx| tx.receiver_count() > 0);

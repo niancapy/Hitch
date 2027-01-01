@@ -45,6 +45,7 @@ pub(super) fn target(call: &RpcCall) -> RpcResult<Option<&NodeId>> {
         RpcCall::PtyAttach(p) => Some(&p.target_node_id),
         RpcCall::PtyDetach(p) => Some(&p.target_node_id),
         RpcCall::PtyResize(p) => Some(&p.target_node_id),
+        RpcCall::PtyRemove(p) => p.target_node_id.as_ref(),
         RpcCall::PtyKill(p) => Some(&p.target_node_id),
         RpcCall::PtyWriteInput(p) => p.target_node_id.as_ref(),
         RpcCall::AgentCapabilitiesRefresh(p) => p.node_id.as_ref(),
@@ -164,6 +165,7 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
         | RpcCall::PtyAttach(_)
         | RpcCall::PtyDetach(_)
         | RpcCall::PtyResize(_)
+        | RpcCall::PtyRemove(_)
         | RpcCall::PtyKill(_)
         | RpcCall::PtyWriteInput(_) => {}
         _ => {
@@ -379,6 +381,7 @@ impl GatewayState {
                 Ok(Value::Null)
             }
             RpcCall::ThreadSetModel(p) => encode(self.set_model(p).await?),
+            RpcCall::ThreadDelete(p) => encode(self.delete_thread(p, None).await?),
             RpcCall::ThreadCancel(p) => {
                 let cancelled_cont =
                     self.cancel_pending_continuations(&p.thread_id, "user_cancelled")?;

@@ -54,6 +54,7 @@ fn thread_id(call: &RpcCall) -> Option<&ThreadId> {
         RpcCall::ThreadSubscribe(p) => &p.thread_id,
         RpcCall::ThreadPrompt(p) => &p.thread_id,
         RpcCall::ThreadCancel(p) => &p.thread_id,
+        RpcCall::ThreadDelete(p) => &p.thread_id,
         RpcCall::ThreadSetModel(p) => &p.thread_id,
         RpcCall::ThreadSteer(p) => &p.thread_id,
         RpcCall::ThreadQueueList(p) => &p.thread_id,
@@ -107,12 +108,16 @@ impl GatewayState {
     }
 
     pub(in crate::gateway) fn chat_target(&self, call: &RpcCall) -> RpcResult<Option<NodeId>> {
-        if let RpcCall::ThreadCancel(p) = call
-            && let Some((controller, owner)) = nodes(&p.thread_id)
+        let targeted = match call {
+            RpcCall::ThreadCancel(p) => Some((&p.thread_id, p.target_node_id.as_ref())),
+            RpcCall::ThreadDelete(p) => Some((&p.thread_id, p.target_node_id.as_ref())),
+            _ => None,
+        };
+        if let Some((id, target)) = targeted
+            && let Some((controller, owner)) = nodes(id)
             && self.remote(&owner)
         {
-            if &controller != self.mesh.identity.node_id()
-                || p.target_node_id.as_ref().is_some_and(|id| id != &owner)
+            if &controller != self.mesh.identity.node_id() || target.is_some_and(|id| id != &owner)
             {
                 return Err(error(403, "Remote chat outside caller scope"));
             }
@@ -212,6 +217,10 @@ impl GatewayState {
                 encode(rows)
             }
             RpcCall::InboxResolvePermission(p) => self.resolve_permission(p, Some(&scope)),
+            RpcCall::ThreadDelete(p) => {
+                self.authorize_chat(&p.thread_id, &scope, true)?;
+                encode(self.delete_thread(p, Some(&scope)).await?)
+            }
             _ => {
                 let id = thread_id(&call).ok_or_else(denied)?;
                 if let RpcCall::ThreadCancel(p) = &call
@@ -310,6 +319,31 @@ impl GatewayState {
             true
         });
         Ok(())
+    }
+
+    pub(in crate::gateway) fn thread_deleted(&self, owner: &NodeId, thread: &ThreadId) {
+        self.hub.forget(thread);
+        self.mesh.chat_approvals.send_if_modified(|pages| {
+            let Some(page) = pages.get_mut(owner) else {
+                return false;
+            };
+            let len = page.len();
+            page.retain(|p| &p.thread_id != thread);
+            len != page.len()
+        });
+        let _ = self
+            .removals
+            .send(RpcEvent::ThreadDeleted(ThreadDeletedNotification {
+                origin_node_id: owner.clone(),
+                thread_id: thread.clone(),
+            }));
+    }
+
+    pub(in crate::gateway) fn publish_chat_deletion(&self, thread: &ThreadId) {
+        if let Some(peer) = controller(thread) {
+            let hint = MeshFrame::Event(serde_json::json!({"chat_deleted":thread}));
+            let _ = self.mesh.router.route_binary_stream(&peer, hint);
+        }
     }
 
     pub(in crate::gateway) fn chat_inbox(&self) -> Vec<PermissionRequest> {

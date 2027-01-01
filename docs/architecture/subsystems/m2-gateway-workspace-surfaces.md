@@ -34,6 +34,13 @@ applies_to:
 - 默认网关停用 Bot。Bot、群聊、接管及相关提案 RPC 返回 `-32004`（`Bot subsystem is disabled`）。保留 Bot 数据和底层模块，移除空闲扫描，不补拉群消息、不自动唤醒或续跑 Bot 主线程，也不注入 Bot 工具和心智。普通线程的权限审批和中断恢复继续运行。
 - 已移除看板 RPC、事件、工具和 `board-mcp`。项目、挂载、独占租约和 Mesh 同步继续运行。[追踪瀑布图](../../../crates/hitchd-bin/src/observability.rs) 仍可按 `trace_id` 或 `issue_id` 聚合线程、Worker 运行和产物，无本地线程时可由产物关联远端追踪。资源仪表盘的 `open_issues` 固定为 0，配额与费用统计保持原口径。
 
+## 删除普通会话
+
+`thread.delete({ thread_id, target_node_id?, force? })` 由宿主处理，成功返回 `{ thread_id, deleted }`。跨设备挂载会话沿用聊天专用路由，按线程 ID 定位原控制端和宿主。宿主核对当前互信、控制端、挂载路径及写权限。错误目标、离线或越权时拒绝请求。仅允许普通 Direct 线程，BotHome、WorkerRun、关联 Bot 或被 Worker 作为自身或父线程引用的记录均受保护。
+
+- 删除期间拒绝新提示、纠偏、队列变更、续跑和并发删除。活跃轮次或待审批项默认返回 409。确认 `force: true` 后先取消待续跑任务与活跃轮次，限时等候终态持久化和工作区释放。撤回审批、释放工具代理、关闭 ACP 端点。无法确认终态或关闭失败时保留线程数据。
+- SQLite 写事务复查保护条件，删除该线程的提案和产物元数据，删除线程并级联清理事件、检查点、队列与续跑记录。保留工作区、工作树、Git 引用、索引及用户文件。提交后释放会话、事件流和订阅，向宿主与控制端发布 `event.thread_deleted({ origin_node_id, thread_id })`。
+
 ## Git 工作区
 
 - [Worktree 制备](../../../crates/hitchd-workspace/src/worktree.rs) 仅复制匹配 `.worktreeinclude` 或自定义模式的已忽略文件。先校验源和目标路径，在公共 Git 目录的 `info/exclude` 加锁追加字面路径，确认目标仍被忽略后再复制。

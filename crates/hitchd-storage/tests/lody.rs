@@ -589,3 +589,79 @@ fn acp_capability_cache_blocks_same_version_degradation_and_allows_version_upgra
         vec![claude_auth, degraded_v2]
     );
 }
+
+#[test]
+fn delete_thread_is_atomic_scoped_and_protects_system_threads() {
+    let dir = tempdir().unwrap();
+    let db = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let sql = Connection::open(dir.path().join("state.sqlite")).unwrap();
+    for id in ["delete", "keep"] {
+        db.create_thread(&make_thread(id)).unwrap();
+        for stmt in [
+            "INSERT INTO thread_events VALUES (?1,1,'t',NULL,'user_message','{}',1)",
+            "INSERT INTO turn_checkpoints VALUES (?1,'t',0,'tree',1,NULL)",
+            "INSERT INTO thread_message_queue VALUES (?1,?1,0,'hi','{}','[]','queued',1,1)",
+            "INSERT INTO interrupted_turn_continuations VALUES (?1,'t',NULL,0,'pending',NULL,1,1)",
+            "INSERT INTO needs_you_proposals VALUES (?1,'decision_gate','pending',NULL,?1,NULL,'{}',NULL,NULL,1,NULL)",
+            "INSERT INTO run_artifacts VALUES (?1,NULL,?1,'local','file','text/plain',1,'hash','file',1)",
+        ] {
+            sql.execute(stmt, [id]).unwrap();
+        }
+    }
+    let check = |id: &str, expected: i64| {
+        for table in [
+            "threads",
+            "thread_events",
+            "turn_checkpoints",
+            "thread_message_queue",
+            "interrupted_turn_continuations",
+            "needs_you_proposals",
+            "run_artifacts",
+        ] {
+            let query = format!("SELECT count(*) FROM {table} WHERE thread_id=?1");
+            assert_eq!(
+                sql.query_row(&query, [id], |r| r.get::<_, i64>(0)).unwrap(),
+                expected,
+                "{table}"
+            );
+        }
+    };
+    let id = ThreadId("delete".into());
+    assert!(matches!(
+        db.delete_thread(&id, false),
+        Err(StorageError::PendingApproval)
+    ));
+    sql.execute_batch(
+        "CREATE TRIGGER stop BEFORE DELETE ON threads BEGIN SELECT RAISE(ABORT,'stop'); END;",
+    )
+    .unwrap();
+    assert!(db.delete_thread(&id, true).is_err());
+    check("delete", 1);
+    sql.execute_batch("DROP TRIGGER stop").unwrap();
+    assert!(db.delete_thread(&id, true).unwrap());
+    assert!(!db.delete_thread(&id, true).unwrap());
+    check("delete", 0);
+    check("keep", 1);
+    for (id, kind) in [
+        ("bot", ThreadKind::BotHome),
+        ("worker", ThreadKind::WorkerRun),
+        ("parent", ThreadKind::Direct),
+        ("home", ThreadKind::Direct),
+    ] {
+        let thread = ThreadSummary {
+            thread_kind: kind,
+            ..make_thread(id)
+        };
+        db.create_thread(&thread).unwrap();
+    }
+    sql.execute_batch("INSERT INTO worker_runs (run_id,parent_thread_id,thread_id,node_id,adapter_json,depth,status,created_at_ms,updated_at_ms) VALUES ('run','parent','keep','node','{}',1,'running',1,1);
+        INSERT INTO bots (bot_id,name,host_node_id,visible_nodes,default_profile,home_thread_id,last_hlc_key) VALUES ('b','bot','node','[]','p','home','1');").unwrap();
+    for id in ["bot", "worker", "parent", "keep", "home"] {
+        let id = ThreadId(id.into());
+        assert!(matches!(
+            db.delete_thread(&id, true),
+            Err(StorageError::ProtectedThread)
+        ));
+        assert!(db.get_thread(&id).unwrap().is_some());
+    }
+}

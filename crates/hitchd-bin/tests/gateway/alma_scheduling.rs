@@ -901,3 +901,113 @@ async fn dangling_calls_settle_before_failure_without_reusing_old_output() {
         ]
     );
 }
+
+#[tokio::test]
+async fn thread_delete_excludes_new_work_and_reaps_a_hung_agent() {
+    use hitchd_acp::process_cage::{ManagedCommandSpec, spawn_and_capture};
+    let server = fixture("1k", "").await;
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, false).await;
+    let turn = start(&mut ws, &id, "hang").await;
+    wait_for(&server, &id, &turn, ThreadEventKind::ToolCall).await;
+    let dir = root(&server, &id);
+    fs::write(dir.join("user.txt"), "keep").unwrap();
+    let queued = call(
+        &mut ws,
+        "thread.queue_enqueue",
+        json!({"thread_id":id,"text":"queued"}),
+    )
+    .await;
+    assert_eq!(queued["result"]["item"]["text"], "queued", "{queued}");
+    let delete = json!({"thread_id":id,"force":true});
+    let mut control = server.connect().await;
+    send(&mut control, "thread.delete", delete.clone()).await;
+    timeout(Duration::from_secs(3), async {
+        while !dir.join("cancelled").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(server.hub.storage.get_thread(&id).unwrap().is_some());
+    for method in [
+        "thread.prompt",
+        "thread.steer",
+        "thread.queue_enqueue",
+        "thread.delete",
+    ] {
+        let params = if method == "thread.delete" {
+            delete.clone()
+        } else {
+            json!({"thread_id":id,"text":"late"})
+        };
+        let denied = call(&mut ws, method, params).await;
+        assert_eq!(denied["error"]["code"], 409, "{method} {denied}");
+    }
+    loop {
+        let reply = next(&mut control).await;
+        if reply["id"] == "req" {
+            assert_eq!(
+                reply["result"],
+                json!({"thread_id":id,"deleted":true}),
+                "{reply}"
+            );
+            break;
+        }
+    }
+    assert_eq!(fs::read_to_string(dir.join("user.txt")).unwrap(), "keep");
+    assert_eq!(server.state.registry.active_session_count(), 0);
+    assert!(
+        server
+            .hub
+            .storage
+            .query_events_after(&id, 0, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        server
+            .hub
+            .storage
+            .list_thread_queue(&id)
+            .unwrap()
+            .is_empty()
+    );
+    let probe = ManagedCommandSpec::new("node").cwd(&dir).args([
+        "-e",
+        r#"const pid = Number(require('node:fs').readFileSync('cancelled'));
+        require('node:assert/strict').throws(() => process.kill(pid,0),{code:'ESRCH'});"#,
+    ]);
+    let status = spawn_and_capture(probe, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+}
+
+#[tokio::test]
+async fn thread_delete_rejects_bot_home_even_when_forced() {
+    let server = fixture("1k", "").await;
+    let mut ws = server.connect().await;
+    let id = create(&server, &mut ws, true).await;
+    let reply = call(
+        &mut ws,
+        "thread.delete",
+        json!({"thread_id":id,"force":true}),
+    )
+    .await;
+    assert_eq!(reply["error"]["code"], 403, "{reply}");
+    assert_eq!(
+        server
+            .hub
+            .storage
+            .get_thread(&id)
+            .unwrap()
+            .unwrap()
+            .thread_kind,
+        ThreadKind::BotHome
+    );
+}

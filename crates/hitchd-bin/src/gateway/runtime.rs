@@ -29,7 +29,9 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, mpsc, oneshot};
+use tokio::sync::{
+    Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock, mpsc, oneshot,
+};
 use uuid::Uuid;
 
 #[async_trait]
@@ -204,6 +206,7 @@ pub(super) struct Session {
     thread_compaction_mark: Mutex<String>,
     spawned: Mutex<Option<SpawnedConfig>>,
     pub(super) tool_broker: Mutex<Option<(BotToolBroker, Arc<BotToolRouter>)>>,
+    admission: Arc<RwLock<()>>,
     active: Mutex<Option<Active>>,
 }
 
@@ -217,6 +220,13 @@ impl Session {
             ),
             None => CompactDecision::None,
         }
+    }
+
+    fn admit(&self) -> RpcResult<OwnedRwLockReadGuard<()>> {
+        self.admission
+            .clone()
+            .try_read_owned()
+            .map_err(|_| error(409, "Thread deletion in progress"))
     }
 
     fn try_lock(&self) -> RpcResult<OwnedMutexGuard<Endpoint>> {
@@ -236,7 +246,12 @@ fn nonblank(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-pub(super) type LockedSession = (Arc<Session>, OwnedMutexGuard<Endpoint>, WorkspaceGuard);
+pub(super) type LockedSession = (
+    Arc<Session>,
+    OwnedMutexGuard<Endpoint>,
+    WorkspaceGuard,
+    OwnedRwLockReadGuard<()>,
+);
 
 impl GatewayState {
     pub(super) fn create(
@@ -343,6 +358,7 @@ impl GatewayState {
                     thread_compaction_mark: Mutex::default(),
                     spawned: Mutex::default(),
                     tool_broker: Mutex::default(),
+                    admission: Arc::default(),
                     active: Mutex::default(),
                 })
             })
@@ -414,6 +430,7 @@ impl GatewayState {
         wake_queue: bool,
     ) -> RpcResult<LockedSession> {
         let session = self.session(thread);
+        let admission = session.admit()?;
         if session.active.lock().unwrap().is_some() {
             return Err(error(409, "Thread busy"));
         }
@@ -425,7 +442,7 @@ impl GatewayState {
             wake_queue.then(|| Arc::downgrade(self)),
         )?;
         let endpoint = session.try_lock()?;
-        Ok((session, endpoint, workspace))
+        Ok((session, endpoint, workspace, admission))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -796,7 +813,7 @@ impl GatewayState {
         if !remote {
             self.check_quota(&adapter)?;
         }
-        let (session, endpoint, workspace) = match prelocked {
+        let (session, endpoint, workspace, _admission) = match prelocked {
             Some(locked) => locked,
             None => self.try_lock_session_and_workspace(&thread, false)?,
         };
@@ -1079,14 +1096,17 @@ impl GatewayState {
             let completed = matches!(&result, Ok(r) if matches!(
                 r.stop_reason, AcpStopReason::EndTurn | AcpStopReason::MaxTokens
             ));
+            let mut retiring = events.timed_out_endpoint.take();
             if result.is_err()
                 || endpoint.is_none()
                 || ((!hot || injected_mind) && !completed)
                 || matches!(&result, Ok(r) if matches!(r.stop_reason, AcpStopReason::QuotaExhausted { .. }))
             {
+                if endpoint.is_some() {
+                    retiring = endpoint.take();
+                }
                 state.retire_endpoint(&thread_id, &session, &mut endpoint);
             }
-            session.turn_guard.mark_prompt_settled();
             *session.last_idle_since.lock().unwrap() = Some(Instant::now());
             let outcome = terminal(&state, result);
             let prewarm = hot
@@ -1106,6 +1126,12 @@ impl GatewayState {
                     // work only after the terminal broadcast and publication lock release.
                     waiters = workspace.release();
                     drop(workspace);
+                    // A waiting delete must observe shutdown errors even after ACP cancellation timed out.
+                    if session.admission.try_read().is_err() && retiring.is_some() {
+                        *endpoint = retiring.take();
+                    }
+                    drop(retiring);
+                    session.turn_guard.mark_prompt_settled();
                     drop(endpoint);
                 })
             })
@@ -1133,6 +1159,8 @@ impl GatewayState {
         let thread = self.thread(&params.thread_id)?;
         self.local(&thread.origin_node_id)?;
         let session = self.session(&thread);
+        let _admission = session.admit()?;
+        self.thread(&params.thread_id)?;
         if let Some(active) = session.active.lock().unwrap().as_mut() {
             if active.steering.len() >= 16 {
                 return Err(error(409, "Steering queue full"));
@@ -1162,6 +1190,7 @@ impl GatewayState {
             .map_err(disabled)?
             .config;
         let session = self.session(&self.thread(&params.thread_id)?);
+        let _admission = session.admit()?;
         let mut endpoint = session.try_lock()?;
         if session.active.lock().unwrap().is_some() {
             return Err(error(409, "Thread busy"));
@@ -1298,6 +1327,117 @@ impl GatewayState {
         self.thread(&thread.thread_id)
     }
 
+    pub(super) fn admit_thread(&self, id: &ThreadId) -> RpcResult<OwnedRwLockReadGuard<()>> {
+        self.session(&self.thread(id)?).admit()
+    }
+
+    pub(super) async fn delete_thread(
+        &self,
+        params: ThreadDeleteParams,
+        scope: Option<&str>,
+    ) -> RpcResult<ThreadDeleteResult> {
+        if let Some(node) = &params.target_node_id {
+            self.local(node)?;
+        }
+        let id = params.thread_id;
+        let force = params.force.unwrap_or(false);
+        let thread = self.thread(&id)?;
+        self.local(&thread.origin_node_id)?;
+        let protected = |e| match e {
+            hitchd_storage::StorageError::ProtectedThread => {
+                error(403, "System or referenced thread cannot be deleted")
+            }
+            hitchd_storage::StorageError::PendingApproval => error(
+                409,
+                "Pending approval. Confirm stop and deletion with force=true",
+            ),
+            other => internal(other),
+        };
+        let session = self.session(&thread);
+        // Preparation holds a read guard through active-turn registration, never through execution.
+        let _deleting = session
+            .admission
+            .try_write()
+            .map_err(|_| error(409, "Thread busy"))?;
+        if !self
+            .hub
+            .storage
+            .check_thread_deletion(&id, force)
+            .map_err(protected)?
+        {
+            return Err(error(404, "Unknown thread"));
+        }
+        let busy = || {
+            error(
+                409,
+                "Thread busy. Confirm stop and deletion with force=true",
+            )
+        };
+        let mut endpoint = if force {
+            self.cancel_pending_continuations(&id, "thread_deleted")?;
+            if let Some(turn) = session.active.lock().unwrap().take() {
+                session.turn_guard.mark_cancel_requested();
+                let _ = turn.cancel.send(());
+            }
+            tokio::time::timeout(Duration::from_secs(5), session.endpoint.lock())
+                .await
+                .map_err(|_| error(408, "Timed out waiting for turn completion"))?
+        } else {
+            if self
+                .inbox
+                .updates
+                .borrow()
+                .iter()
+                .any(|p| p.thread_id == id)
+            {
+                return Err(busy());
+            }
+            session.endpoint.try_lock().map_err(|_| busy())?
+        };
+        if session.turn_guard.is_in_flight()
+            || session.active.lock().unwrap().is_some()
+            || matches!(
+                self.thread(&id)?.status,
+                ThreadStatus::Running | ThreadStatus::AwaitingPermission
+            )
+        {
+            return Err(error(409, "Turn completion not confirmed"));
+        }
+        self.inbox.withdraw(&id);
+        let previous = endpoint.take();
+        self.retire_endpoint(&id, &session, &mut endpoint);
+        if let Some(root) = thread.workspace_path.as_deref() {
+            self.workspaces
+                .standby
+                .discard(&thread.adapter, Path::new(root));
+        }
+        if let Some(engine) = previous {
+            tokio::time::timeout(Duration::from_secs(5), engine.shutdown())
+                .await
+                .map_err(|_| error(408, "Timed out stopping thread process"))?
+                .map_err(|_| error(500, "Thread process shutdown failed"))?;
+        }
+        if let Some(scope) = scope {
+            self.authorize_chat(&id, scope, true)?;
+        }
+        let deleted = self
+            .hub
+            .storage
+            .delete_thread(&id, force)
+            .map_err(protected)?;
+        self.sessions.lock().unwrap().remove(&id);
+        if deleted {
+            self.thread_deleted(self.mesh.identity.node_id(), &id);
+            if scope.is_none() {
+                self.publish_chat_deletion(&id);
+            }
+        }
+        Ok(ThreadDeleteResult {
+            thread_id: id,
+            deleted,
+        })
+    }
+
     pub(super) fn cancel(&self, params: ThreadTurnParams) -> RpcResult<()> {
         let sessions = self.sessions.lock().unwrap();
         let session = sessions.get(&params.thread_id).ok_or_else(invalid)?;
@@ -1391,6 +1531,7 @@ pub(super) enum EventSink {
 pub(super) struct TurnEvents {
     pub(super) sink: EventSink,
     batch: DeltaBatch,
+    timed_out_endpoint: Endpoint,
 }
 
 impl TurnEvents {
@@ -1398,6 +1539,7 @@ impl TurnEvents {
         Self {
             sink,
             batch: DeltaBatch::default(),
+            timed_out_endpoint: None,
         }
     }
 
@@ -1695,7 +1837,13 @@ async fn drive_prompt(
             let cancelled = match tokio::time::timeout_at(deadline.into(), engine.cancel()).await {
                 Ok(result) => result,
                 Err(_) => {
-                    *endpoint = None;
+                    if let Some(events) = events
+                        && matches!(events.sink, EventSink::Thread { .. })
+                    {
+                        events.timed_out_endpoint = endpoint.take();
+                    } else {
+                        *endpoint = None;
+                    }
                     Ok(())
                 }
             };

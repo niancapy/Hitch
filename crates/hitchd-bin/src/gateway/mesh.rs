@@ -239,6 +239,18 @@ impl GatewayState {
         call: RpcCall,
     ) -> RpcResult<Value> {
         match call {
+            RpcCall::ThreadDelete(ref p) => {
+                let thread_id = p.thread_id.clone();
+                let reply = self.mesh.request(target, id, call).await?;
+                let result: ThreadDeleteResult = serde_json::from_value(reply).map_err(internal)?;
+                if result.thread_id != thread_id {
+                    return Err(invalid());
+                }
+                if result.deleted {
+                    self.thread_deleted(target, &thread_id);
+                }
+                encode(result)
+            }
             RpcCall::ThreadCreate(params) => {
                 let call = RpcCall::ThreadCreate(params.clone());
                 let reply = self.mesh.request(target, id, call).await?;
@@ -348,6 +360,7 @@ impl GatewayState {
             | RpcCall::PtyAttach(_)
             | RpcCall::PtyDetach(_)
             | RpcCall::PtyResize(_)
+            | RpcCall::PtyRemove(_)
             | RpcCall::PtyKill(_)
             | RpcCall::PtyWriteInput(_) => pty::incoming(self, route, id, call).await,
             RpcCall::MeshPushArtifact(_) | RpcCall::MeshSyncWorkspace(_) => {

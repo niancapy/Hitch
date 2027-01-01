@@ -924,3 +924,70 @@ async fn omp_native_tui_uses_thinking_and_round_trips_the_stored_slot() {
     );
     f.manager.kill(&id).await.unwrap();
 }
+
+#[tokio::test]
+async fn remove_requires_force_and_reaps_before_forgetting() {
+    let f = Fixture::new(|_, _| {});
+    let req = f.request("console.log('pid='+process.pid+'!'); setTimeout(()=>{},60000)");
+    let id = f.manager.spawn(req, "A").await.unwrap().pty_id;
+    let text = f.until(&id, "!").await;
+    let pid = text
+        .split_once("pid=")
+        .unwrap()
+        .1
+        .split_once('!')
+        .unwrap()
+        .0
+        .parse()
+        .unwrap();
+    assert!(matches!(
+        f.manager.remove(&id, false).await,
+        Err(PtyError::Running)
+    ));
+    assert!(alive(pid));
+    assert!(f.manager.remove(&id, true).await.unwrap().removed);
+    assert!(!alive(pid));
+    assert_eq!(f.registry.active_session_count(), 0);
+    assert!(f.storage.get_pty_session(&id).unwrap().is_none());
+    assert!(!f.manager.remove(&id, true).await.unwrap().removed);
+}
+
+#[tokio::test]
+async fn remove_exited_is_idempotent_even_with_immediate_retention_cleanup() {
+    for retention in [3600, 0] {
+        let f = Fixture::new(|cfg, _| cfg.terminal_and_surface.exited_retention_secs = retention);
+        let mut exits = f.manager.subscribe_exits();
+        let id = f
+            .manager
+            .spawn(f.request("process.exit(3)"), "A")
+            .await
+            .unwrap()
+            .pty_id;
+        assert_eq!(
+            timeout(Duration::from_secs(5), exits.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .exit_code,
+            Some(3)
+        );
+        let (a, b) = tokio::join!(f.manager.remove(&id, false), f.manager.remove(&id, false));
+        let removed = [a.unwrap().removed, b.unwrap().removed];
+        assert!(!removed[0] || !removed[1]);
+        if retention > 0 {
+            assert!(removed.contains(&true));
+        }
+        assert!(
+            f.manager
+                .list(PtyListParams {
+                    target_node_id: NodeId("local".into()),
+                    project_id: None,
+                    running_only: None
+                })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(f.storage.get_pty_session(&id).unwrap().is_none());
+    }
+}

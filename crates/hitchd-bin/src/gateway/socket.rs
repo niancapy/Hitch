@@ -127,6 +127,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
     };
     let mut updates = state.inbox.updates.subscribe();
     let mut remote_updates = state.mesh.chat_approvals.subscribe();
+    let mut removals = state.removals.subscribe();
     let mut proposals = state.inbox.proposals.subscribe();
     let mut progress = state.mesh.progress.subscribe();
     let mut quotas = state.quota_updates.subscribe();
@@ -202,6 +203,20 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                 event = quotas.recv() => {
                     let message = notification(RpcEvent::QuotaUpdated(event.map_err(|_| ())?))?;
                     out.high_priority_tx.send(Some(message)).await.map_err(|_| ())?;
+                    continue;
+                }
+                event = removals.recv() => {
+                    let event = event.map_err(|_| ())?;
+                    match &event {
+                        RpcEvent::ThreadDeleted(e) => {
+                            if let Some(task) = subscriptions.remove(&e.thread_id) {
+                                task.abort();
+                            }
+                        }
+                        RpcEvent::PtyRemoved(e) => pty_tx.send(pty::Command::Removed(e.clone())).await.map_err(|_| ())?,
+                        _ => unreachable!(),
+                    }
+                    out.high_priority_tx.send(Some(notification(event)?)).await.map_err(|_| ())?;
                     continue;
                 }
                 event = proposals.recv() => {
@@ -379,6 +394,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                 | RpcCall::PtyAttach(_)
                 | RpcCall::PtyDetach(_)
                 | RpcCall::PtyResize(_)
+                | RpcCall::PtyRemove(_)
                 | RpcCall::PtyKill(_)),
             )) = call
             {
