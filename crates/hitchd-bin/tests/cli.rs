@@ -15,10 +15,14 @@ async fn worker_mcp_stdio_scopes_catalog_and_denies_nested_spawn() {
     config.agents.codex.enabled = true;
     config.agents.codex.binary_path = Some(dir.path().join("missing-cli").display().to_string());
     config.save_atomic(&home).unwrap();
+    let ticket = uuid::Uuid::new_v4().to_string();
+    let grant = dir.path().join(format!("worker-mcp-catalog-{ticket}"));
+    std::fs::write(&grant, []).unwrap();
     let mut child = ManagedChild::spawn(
         ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
             .cwd(dir.path())
             .env("HITCH_HOME", dir.path())
+            .env("HITCH_WORKER_MCP_TICKET", ticket)
             .env("PI_CODING_AGENT_DIR", dir.path().join("pi"))
             .args([
                 "worker-mcp",
@@ -67,6 +71,7 @@ async fn worker_mcp_stdio_scopes_catalog_and_denies_nested_spawn() {
         .lines()
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
+    assert!(!grant.exists());
     assert_eq!(messages.len(), 4);
     assert_eq!(messages[0]["result"]["serverInfo"]["name"], "worker-mcp");
     assert_eq!(messages[1]["result"]["tools"].as_array().unwrap().len(), 6);

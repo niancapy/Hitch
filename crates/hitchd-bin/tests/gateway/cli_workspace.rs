@@ -49,6 +49,9 @@ async fn cli_remote_chat_and_control() {
         .find(|h| h["node_id"] == peer.node)
         .unwrap();
     assert_eq!(remote["status"], "online");
+    let ping = cli(&caller, &["hosts", "ping", "lab"]).await;
+    assert_eq!(ping["node_id"], peer.node);
+    assert!(ping["round_trip_ms"].is_u64(), "{ping}");
     assert_eq!(remote["enabled_agents"][0]["slot"], "codex");
     assert_eq!(
         cli(&caller, &["mount", "list", "--node", "lab"]).await[0]["mount_id"],

@@ -123,9 +123,22 @@ pub async fn run(client: &mut Client, a: &Args) -> Result<Value> {
         }
         return Ok(json!(rows));
     }
-    let row = lookup(&rows, &a.words[0])?;
-    if a.path == "hosts ping" && row["online"] != true {
-        return Err(Error::offline());
+    let mut row = lookup(&rows, &a.words[0])?;
+    if a.path == "hosts ping" {
+        if row["online"] != true {
+            return Err(Error::offline());
+        }
+        let start = std::time::Instant::now();
+        let reply = client
+            .call(
+                "node.settings_get",
+                json!({"target_node_id":row["node_id"]}),
+            )
+            .await?;
+        if reply["node_id"] != row["node_id"] {
+            return Err(Error::new("RPC_ERROR", "Unexpected ping responder"));
+        }
+        row["round_trip_ms"] = json!(start.elapsed().as_millis());
     }
     Ok(row)
 }

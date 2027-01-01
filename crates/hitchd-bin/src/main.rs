@@ -38,7 +38,7 @@ Common commands
 
 Internal / Plumbing commands
        hitchd tool-proxy --url <loopback-url> --token-env HITCH_TOOL_BROKER_TOKEN
-       hitchd worker-mcp [--depth <u8>] [--parent-thread <id>] [--visible-nodes <id1,id2>]
+       hitchd worker-mcp [--depth 1] [--parent-thread <id>] [--visible-nodes <id1,id2>]
        hitchd peer trust-upsert --node-id <id> --pubkey <hex> [--alias <name>] [--print-self] [--attempt <uuid> [--rollback|--confirm]] [--expected-key <hex>] [--home <dir>]
        hitchd [mesh] stdio-bridge [--home <dir>]
        hitchd promote --self-test [--watch] [--observation-ms <ms>] [--health-url <url>] [--expected-version <ver>] [--home <dir>]";
@@ -51,7 +51,6 @@ fn main() -> ExitCode {
         // SAFETY: single-threaded entry, before Tokio or any child (including PTY) starts.
         unsafe {
             env::remove_var("HITCH_CLI_TOKEN");
-            env::remove_var("HITCH_WORKER_MCP_TICKET");
         }
     }
     start()
@@ -72,6 +71,10 @@ async fn start() -> ExitCode {
 }
 
 fn restricted() -> bool {
+    agent_context() || env::var_os("HITCH_WORKER_MCP_TICKET").is_some()
+}
+
+fn agent_context() -> bool {
     [
         "HITCH_AGENT_CONTEXT",
         "HITCHD_AGENT_CONTEXT",
@@ -115,7 +118,12 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
         }
         _ => {}
     }
-    if restricted() && name != Some("tool-proxy") {
+    let denied = match name {
+        Some("tool-proxy") => false,
+        Some("worker-mcp") => agent_context(),
+        _ => restricted(),
+    };
+    if denied {
         return Ok(cli::Error::auth().report(bin, args.any(|v| v == "--json")));
     }
     match name {
@@ -152,18 +160,22 @@ async fn run() -> Result<ExitCode, Box<dyn Error>> {
             use hitchd_orchestrator::{CallerScope, serve_stdio};
             let home = HitchHomePaths::from_env()?;
             let mut scope = CallerScope::default();
-            if args.len() == 0 {
-                // Standalone owner launch consumes a one-shot local ticket, like SSH bootstrap.
-                let ticket = env::var("HITCH_WORKER_MCP_TICKET")
-                    .ok()
-                    .and_then(|s| uuid::Uuid::parse_str(&s).ok())
-                    .ok_or("missing worker-mcp ticket")?;
-                std::fs::remove_file(
-                    home.state_sqlite()
-                        .with_file_name(format!("worker-mcp-{ticket}")),
-                )
-                .map_err(|_| "invalid worker-mcp ticket")?;
-            } else {
+            let json = env::args_os().any(|s| s == "--json");
+            let mut args = args.filter(|s| s != "--json").peekable();
+            let catalog = args.peek().is_some();
+            // Separate grants prevent a catalog caller from escalating by omitting flags.
+            let prefix = if catalog { "worker-mcp-catalog" } else { "worker-mcp" };
+            let consumed = env::var("HITCH_WORKER_MCP_TICKET")
+                .ok()
+                .and_then(|s| uuid::Uuid::parse_str(&s).ok())
+                .is_some_and(|ticket| {
+                    let file = home.state_sqlite().with_file_name(format!("{prefix}-{ticket}"));
+                    std::fs::remove_file(file).is_ok()
+                });
+            if !consumed {
+                return Ok(cli::Error::auth().report(bin, json));
+            }
+            if catalog {
                 // Legacy catalog mode cannot attach to a parent or gain spawn rights.
                 let mut depth = false;
                 let mut parent = false;

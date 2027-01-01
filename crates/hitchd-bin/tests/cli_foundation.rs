@@ -92,6 +92,7 @@ async fn cli_no_agent_or_forged_owner_fallback() {
     let dir = tempfile::tempdir().unwrap();
     for args in [
         vec!["worker-mcp"],
+        vec!["worker-mcp", "--depth", "1", "--parent-thread", "forged"],
         vec!["worker-mcp", "--depth", "0", "--parent-thread", "forged"],
         vec!["worker-mcp", "--bot-id", "forged"],
     ] {
@@ -101,6 +102,19 @@ async fn cli_no_agent_or_forged_owner_fallback() {
         assert_eq!(out.status.code(), Some(1));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
+    let ticket = uuid::Uuid::new_v4().to_string();
+    let grant = dir.path().join(format!("worker-mcp-catalog-{ticket}"));
+    fs::write(&grant, []).unwrap();
+    for args in [vec!["worker-mcp"], vec!["hosts", "list"]] {
+        let denied = result(
+            cli(dir.path(), &args).env("HITCH_WORKER_MCP_TICKET", &ticket),
+            1,
+        )
+        .await;
+        assert_eq!(denied["error"]["code"], "AUTH_FAILED");
+        assert!(grant.exists());
+    }
+    fs::remove_file(grant).unwrap();
     let state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
     let server = GatewayServer::bind("127.0.0.1:0".parse().unwrap(), state)
         .await

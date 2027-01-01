@@ -80,4 +80,4 @@ Pi 在 `get_state` 后按模型、思考级别的顺序应用，报告了 `think
 
 `agent-context --json` 的 Schema v1 和 `skills get [topic]` 共享[命令表](../../../crates/hitchd-bin/src/cli/guide.rs)。成功直接输出结果，`--full` 保留详细字段，`thread watch` 按行输出事件。JSON 错误包含 `ok: false` 和 `error.{code,message,nextSteps}`。通用错误退出 1，用法错误退出 2。只读发现不会初始化节点。诊断仅报告目录配置状态，不回显凭证和引擎诊断原文。
 
-`hosts list` 以节点 ID 合并已绑定 SSH 目标，区分在线、离线缓存和未配对目标。跨机发送要求目标在线且可以唯一确定可写挂载，支持 ID、标签和路径。创建 Direct 后按需切模，再提交正文。等待时按线程订阅回放与增量，只消费匹配的 Turn。Worker 审批必须匹配当前派发、运行、请求与内容 ID。见[发现与隔离测试](../../../crates/hitchd-bin/tests/cli_foundation.rs)和[跨设备回归](../../../crates/hitchd-bin/tests/gateway/cli_workspace.rs)。
+`hosts list` 以节点 ID 合并已绑定 SSH 目标，区分在线、离线缓存和未配对目标。`hosts ping` 用目标节点的只读设置请求核对节点 ID 并测量往返时间。跨机发送要求目标在线且可以唯一确定可写挂载，支持 ID、标签和路径。创建 Direct 后按需切模，再提交正文。等待时按线程订阅回放与增量，只消费匹配的 Turn。Worker 审批必须匹配当前派发、运行、请求与内容 ID。见[发现与隔离测试](../../../crates/hitchd-bin/tests/cli_foundation.rs)和[跨设备回归](../../../crates/hitchd-bin/tests/gateway/cli_workspace.rs)。
