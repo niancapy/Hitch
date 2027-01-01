@@ -159,7 +159,41 @@ fn refresh_dependencies(tx: &Transaction, parent: &ThreadId) -> DbResult<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+pub(in crate::gateway) enum PanelChange {
+    Updated(OrchestratorUpdatedNotification),
+    Resync(NodeId),
+}
+
 impl GatewayState {
+    pub(in crate::gateway) fn resync_worker_panels(&self, peer: &NodeId) -> RpcResult<()> {
+        let prefix = chat::prefix(peer, self.mesh.identity.node_id());
+        let parents = self.db(|tx| {
+            let mut stmt = tx.prepare(
+                "SELECT parent_thread_id FROM orchestration_tasks
+                 WHERE substr(parent_thread_id,1,length(?1))=?1
+                 UNION SELECT parent_thread_id FROM parent_wakeup_batches
+                 WHERE batch_id='' AND substr(parent_thread_id,1,length(?1))=?1",
+            )?;
+            Ok(stmt
+                .query_map([prefix], |r| Ok(ThreadId(r.get(0)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        for parent in parents {
+            if self.authorize_parent(&parent).is_ok() {
+                self.send_panel_hint(peer, &parent);
+            }
+        }
+        Ok(())
+    }
+
+    fn send_panel_hint(&self, peer: &NodeId, parent: &ThreadId) {
+        let _ = self.mesh.router.route_binary_stream(
+            peer,
+            hitchd_mesh::transport::MeshFrame::Event(json!({"orchestrator_updated":parent})),
+        );
+    }
+
     fn panel_changed(&self, parent: &ThreadId) {
         if self.authorize_parent(parent).is_err() {
             return;
@@ -169,12 +203,9 @@ impl GatewayState {
             origin_node_id: self.mesh.identity.node_id().clone(),
         };
         if let Some(peer) = chat::controller(parent) {
-            let _ = self.mesh.router.route_binary_stream(
-                &peer,
-                hitchd_mesh::transport::MeshFrame::Event(json!({"orchestrator_updated":parent})),
-            );
+            self.send_panel_hint(&peer, parent);
         }
-        let _ = self.dispatch.updates.send(event);
+        let _ = self.dispatch.updates.send(PanelChange::Updated(event));
     }
 
     fn db<T>(&self, apply: impl FnOnce(&Transaction) -> DbResult<T>) -> RpcResult<T> {

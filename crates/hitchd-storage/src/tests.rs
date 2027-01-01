@@ -1210,3 +1210,57 @@ fn handoff_first_event_failure_rolls_back_the_thread() {
         1
     );
 }
+
+#[test]
+fn worker_scope_backfill_binds_v14_controller_and_revokes_on_unpair() {
+    let dir = tempdir().unwrap();
+    let db = Connection::open(dir.path().join("state.sqlite")).unwrap();
+    for sql in &migrations::MIGRATIONS[..14] {
+        db.execute_batch(sql).unwrap();
+    }
+    db.execute_batch("PRAGMA user_version=14;
+      INSERT INTO mesh_peers(peer_node_id,alias,peer_source,public_key_hex,endpoints_json,updated_at_ms)
+      VALUES('ctrl-1','fixture','access_link','00','[]',1);").unwrap();
+    for (run, parent) in [
+        ("r1", "chat_ctrl-1_host_uuid"),
+        ("r2", "chat_~435f32_host_uuid"),
+        ("r3", "private"),
+    ] {
+        db.execute("INSERT INTO threads(thread_id,origin_node_id,trace_id,thread_kind,adapter_slot,last_seq,status,created_at_ms,updated_at_ms)
+            VALUES(?1,'host','t','direct','codex',0,'idle',1,1)",[parent]).unwrap();
+        db.execute("INSERT INTO worker_runs(run_id,parent_thread_id,thread_id,node_id,adapter_json,depth,status,created_at_ms,updated_at_ms)
+            VALUES(?1,?2,?1,'exec','{}',1,'waiting_reply',1,1)",[run,parent]).unwrap();
+        db.execute("INSERT INTO orchestration_tasks(parent_thread_id,task_id,deps_json,spec,node_id,dispatch_id,run_id,status)
+            VALUES(?1,?2,'[]','{}','exec',?2,?2,'dispatched')",[parent,run]).unwrap();
+    }
+    db.execute_batch("INSERT INTO worker_runs(run_id,thread_id,node_id,adapter_json,depth,status,created_at_ms,updated_at_ms)
+        VALUES('r4','remote','exec','{}',1,'waiting_reply',1,1);
+        INSERT INTO worker_dispatches(controller_node_id,dispatch_id,run_id,digest,order_json,state)
+        VALUES('host','remote','r4','digest',json_object('spec',json_object('parent','chat_ctrl-1_host_other')),'waiting_reply');").unwrap();
+    drop(db);
+    let s = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let db = s.db().unwrap();
+    let controller = |id: &str| {
+        db.query_row(
+            "SELECT controller FROM worker_scopes WHERE run_id=?1",
+            [id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(controller("r1").as_deref(), Some("ctrl-1"));
+    assert_eq!(controller("r2").as_deref(), Some("C_2"));
+    assert_eq!(controller("r3"), None);
+    assert_eq!(controller("r4").as_deref(), Some("ctrl-1"));
+    db.execute("DELETE FROM mesh_peers WHERE peer_node_id='ctrl-1'", [])
+        .unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM worker_scopes WHERE run_id IN ('r1','r4')",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}

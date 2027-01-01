@@ -911,10 +911,124 @@ fn worker_gate_path_distinguishes_siblings_and_symlinks() {
     }
     #[cfg(unix)]
     {
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        assert_eq!(
+            worker_path_label(&alias, &root.canonicalize().unwrap().join("new")),
+            "new"
+        );
+        assert_eq!(worker_path_label(&alias, &alias.join("new")), "new");
         std::os::unix::fs::symlink(tmp.path(), root.join("link")).unwrap();
         assert_eq!(
             worker_path_label(&root, &root.join("link/outside")),
             "[outside or unverified path]"
         );
+    }
+}
+
+#[tokio::test]
+async fn worker_commit_refuses_index_deletion_with_working_copy() {
+    let tmp = tempdir().unwrap();
+    let source = tmp.path().join("source");
+    let repo = init(&source, &[("config.toml", b"original")]);
+    let initial = repo.head().unwrap().target().unwrap();
+    let manager = WorktreeManager {
+        source,
+        worktree_root: tmp.path().join("trees"),
+        redactor: SecretRedactor::default(),
+        setup_timeout: Duration::from_secs(1),
+    };
+    let path = manager
+        .prepare_worktree("worker-index", &[], &[], |_| {})
+        .await
+        .unwrap();
+    let linked = Repository::open(&path).unwrap();
+    let file = Path::new("config.toml");
+    let mut index = linked.index().unwrap();
+    index.remove_path(file).unwrap();
+    index.write().unwrap();
+    assert_eq!(
+        linked.status_file(file).unwrap(),
+        git2::Status::INDEX_DELETED | git2::Status::WT_NEW
+    );
+    assert!(matches!(
+        manager.commit_worker("worker-index", &initial.to_string()),
+        Err(WorkspaceError::WorktreeBusy)
+    ));
+    assert_eq!(linked.head().unwrap().target(), Some(initial));
+    assert!(linked.index().unwrap().get_path(file, 0).is_none());
+    assert_eq!(fs::read(path.join(file)).unwrap(), b"original");
+
+    fs::write(path.join(".gitignore"), "config.toml\n").unwrap();
+    assert!(linked.status_should_ignore(file).unwrap());
+    assert!(matches!(
+        manager.commit_worker("worker-index", &initial.to_string()),
+        Err(WorkspaceError::WorktreeBusy)
+    ));
+    assert_eq!(linked.head().unwrap().target(), Some(initial));
+    assert_eq!(fs::read(path.join(file)).unwrap(), b"original");
+
+    fs::remove_file(path.join(file)).unwrap();
+    let commit = manager
+        .commit_worker("worker-index", &initial.to_string())
+        .unwrap();
+    assert_ne!(commit, initial.to_string());
+    assert_eq!(repo.head().unwrap().target(), Some(initial));
+}
+
+#[tokio::test]
+async fn worker_commit_scans_worker_created_commits_against_baseline() {
+    let tmp = tempdir().unwrap();
+    let source = tmp.path().join("source");
+    let repo = init(&source, &[("config.toml", b"old"), ("other", b"old")]);
+    let initial = repo.head().unwrap().target().unwrap();
+    let manager = WorktreeManager {
+        source,
+        worktree_root: tmp.path().join("trees"),
+        redactor: SecretRedactor::default(),
+        setup_timeout: Duration::from_secs(1),
+    };
+    manager.redactor.register_secret("fixture-sample-value");
+    for (name, file, data, extra) in [
+        ("worker-env", ".env", "hidden", false),
+        (
+            "worker-secret",
+            "config.toml",
+            "key = 'fixture-sample-value'",
+            true,
+        ),
+    ] {
+        let path = manager
+            .prepare_worktree(name, &[], &[], |_| {})
+            .await
+            .unwrap();
+        let linked = Repository::open(&path).unwrap();
+        fs::write(path.join(file), data).unwrap();
+        let mut index = linked.index().unwrap();
+        index.add_path(Path::new(file)).unwrap();
+        index.write().unwrap();
+        let tree = linked.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = Signature::now("Fixture", "test@example.invalid").unwrap();
+        let tip = linked
+            .commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                "worker",
+                &tree,
+                &[&linked.find_commit(initial).unwrap()],
+            )
+            .unwrap();
+        if extra {
+            fs::write(path.join("other"), "local").unwrap();
+        }
+        assert!(matches!(
+            manager.commit_worker(name, &initial.to_string()),
+            Err(WorkspaceError::UnsafePath)
+        ));
+        assert_eq!(linked.head().unwrap().target(), Some(tip));
+        assert_eq!(linked.index().unwrap().write_tree().unwrap(), tree.id());
+        assert_eq!(fs::read_to_string(path.join(file)).unwrap(), data);
+        assert_eq!(repo.head().unwrap().target(), Some(initial));
     }
 }

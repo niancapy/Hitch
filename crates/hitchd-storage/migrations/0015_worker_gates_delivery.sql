@@ -24,16 +24,21 @@ CREATE TABLE IF NOT EXISTS worker_scopes (
 );
 
 -- A suspended v14 question has no live permission handle. Bind the root on resume.
-INSERT INTO worker_scopes(run_id,mount_id,peer)
-SELECT t.run_id, json_extract(t.spec,'$.mount'),t.node_id FROM orchestration_tasks t
-JOIN worker_runs r USING(run_id)
-WHERE json_extract(t.spec,'$.mount') IS NULL OR EXISTS(
-    SELECT 1 FROM project_mounts WHERE mount_id=json_extract(t.spec,'$.mount') AND deleted=0);
-INSERT OR IGNORE INTO worker_scopes(run_id,mount_id,peer)
-SELECT d.run_id,d.mount_id,d.controller_node_id FROM worker_dispatches d
-JOIN worker_runs r USING(run_id)
-WHERE d.mount_id IS NULL OR EXISTS(
-    SELECT 1 FROM project_mounts WHERE mount_id=d.mount_id AND deleted=0);
+WITH runs(run_id,mount_id,peer,parent) AS (
+    SELECT run_id,json_extract(spec,'$.mount'),node_id,parent_thread_id FROM orchestration_tasks
+    UNION ALL
+    SELECT run_id,mount_id,controller_node_id,json_extract(order_json,'$.spec.parent') FROM worker_dispatches
+), scoped AS (
+    SELECT runs.*, CASE WHEN parent GLOB 'chat_?*_?*_*'
+        THEN substr(parent,6,instr(substr(parent,6),'_')-1) END AS component
+    FROM runs JOIN worker_runs USING(run_id)
+    WHERE runs.mount_id IS NULL OR EXISTS(
+        SELECT 1 FROM project_mounts m WHERE m.mount_id=runs.mount_id AND m.deleted=0)
+)
+INSERT OR IGNORE INTO worker_scopes(run_id,mount_id,peer,controller)
+SELECT run_id,mount_id,peer,CASE WHEN component GLOB '~*'
+    THEN CAST(unhex(substr(component,2)) AS TEXT) ELSE component END
+FROM scoped;
 
 -- Recreating an identical mount or pairing must never restore a previous grant.
 CREATE TRIGGER IF NOT EXISTS revoke_worker_mount AFTER UPDATE ON project_mounts

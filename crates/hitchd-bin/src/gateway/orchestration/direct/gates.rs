@@ -17,6 +17,35 @@ pub(super) struct Ask {
     pub out_of_scope: bool,
 }
 
+pub(super) const ACTION_LIMIT: usize = 512;
+pub(super) const IMPACT_LIMIT: usize = 8192;
+
+impl Ask {
+    pub(super) fn valid(&self) -> bool {
+        !self.prompt.trim().is_empty()
+            && self.prompt.len() <= IMPACT_LIMIT
+            && self.action.len() <= ACTION_LIMIT
+            && self.impact.len() <= IMPACT_LIMIT
+            && self.options.len() <= 32
+            && self
+                .options
+                .iter()
+                .all(|s| !s.trim().is_empty() && s.len() <= ACTION_LIMIT)
+    }
+}
+
+pub(super) fn preview(mut text: String, limit: usize) -> String {
+    if text.len() > limit {
+        let mut end = limit - '…'.len_utf8();
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push('…');
+    }
+    text
+}
+
 fn stale() -> JsonRpcError {
     error(409, "question_mismatch")
 }
@@ -176,8 +205,11 @@ impl AcpPermissionHandler for Permission {
                 ));
             }
         }
-        let impact = state.redactor.redact_handoff(&display.to_string());
-        let action = state.redactor.redact_handoff(&req.tool_name);
+        let impact = preview(
+            state.redactor.redact_handoff(&display.to_string()),
+            IMPACT_LIMIT,
+        );
+        let action = preview(state.redactor.redact_handoff(&req.tool_name), ACTION_LIMIT);
         let mut card = WorkerGate {
             dispatch_id: o.id(),
             run_id: o.run(),

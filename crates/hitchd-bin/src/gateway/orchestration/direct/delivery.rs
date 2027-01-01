@@ -5,6 +5,43 @@ use super::{
 use hitchd_workspace::WorktreeManager;
 
 impl GatewayState {
+    pub(in crate::gateway) fn authorize_worker_artifact(
+        &self,
+        peer: &NodeId,
+        parent: &ThreadId,
+        meta: &RunArtifact,
+    ) -> RpcResult<()> {
+        let denied = || error(403, "Artifact outside worker dispatch");
+        if meta.mime_type != "text/x-diff" || meta.issue_id.is_some() {
+            return Err(denied());
+        }
+        let row = self
+            .db(|tx| {
+                Ok(tx
+                    .query_row(
+                        "SELECT run_id,spec FROM orchestration_tasks
+             WHERE parent_thread_id=?1 AND node_id=?2 AND status='dispatched'
+             AND run_id||'.patch'=?3",
+                        params![parent.0, peer.0, meta.file_name],
+                        |r| Ok((WorkerRunId(r.get(0)?), r.get::<_, String>(1)?)),
+                    )
+                    .optional()?)
+            })?
+            .ok_or_else(denied)?;
+        let spec: Spec = serde_json::from_str(&row.1).map_err(internal)?;
+        if spec.delivery_mode != Some(WorkerDeliveryMode::Patch)
+            || self
+                .authorize_parent(parent)
+                .map_err(|_| denied())?
+                .project_id
+                != spec.project
+        {
+            return Err(denied());
+        }
+        self.validate_worker_target(&spec).map_err(|_| denied())?;
+        self.require_worker_scope(&row.0)
+    }
+
     fn tree_manager(&self, o: &Order) -> RpcResult<WorktreeManager> {
         self.require_worker_scope(&o.run())?;
         self.validate_worker_target(&o.spec)?;

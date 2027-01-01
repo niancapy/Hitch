@@ -33,11 +33,16 @@ pub struct WorktreeManager {
 }
 
 pub fn worker_path_label<'a>(root: &Path, path: &'a Path) -> &'a str {
-    let relative = path.strip_prefix(root).unwrap_or(path);
+    let canonical = root.canonicalize().ok();
+    let actual = canonical.as_deref().unwrap_or(root);
+    let relative = path
+        .strip_prefix(actual)
+        .or_else(|_| path.strip_prefix(root))
+        .unwrap_or(path);
     if relative.as_os_str().is_empty() {
         return ".";
     }
-    if checked_path(root, relative, false).is_err() {
+    if checked_path(actual, relative, false).is_err() {
         return "[outside or unverified path]";
     }
     relative.to_str().unwrap_or("[unverified path]")
@@ -195,10 +200,11 @@ impl WorktreeManager {
         {
             return Err(WorkspaceError::WorktreeBusy);
         }
+        let root = repo.workdir().ok_or(WorkspaceError::UnsafePath)?;
         let mut index = repo.index()?;
         for entry in repo.statuses(None)?.iter() {
             let status = entry.status();
-            if status.is_wt_new() {
+            if status == Status::WT_NEW {
                 continue;
             }
             let path = entry.path()?;
@@ -209,30 +215,50 @@ impl WorktreeManager {
                         | Status::INDEX_DELETED
                         | Status::INDEX_RENAMED
                         | Status::INDEX_TYPECHANGE,
-                ) && status
-                    .intersects(Status::WT_MODIFIED | Status::WT_DELETED | Status::WT_TYPECHANGE))
+                ) && status.intersects(
+                    Status::WT_MODIFIED
+                        | Status::WT_DELETED
+                        | Status::WT_TYPECHANGE
+                        | Status::WT_NEW,
+                ))
             {
                 return Err(WorkspaceError::WorktreeBusy);
             }
             let path = Path::new(path);
+            // An ignored working copy after rm --cached does not set WT_NEW.
+            if status.is_index_deleted()
+                && !matches!(root.join(path).symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            {
+                return Err(WorkspaceError::WorktreeBusy);
+            }
             if status.is_wt_deleted() {
                 index.remove_path(path)?;
             } else if status.is_wt_modified() || status.is_wt_typechange() {
-                checked_path(
-                    repo.workdir().ok_or(WorkspaceError::UnsafePath)?,
-                    path,
-                    false,
-                )?;
-                self.check_commit_bytes(&fs::read(
-                    repo.workdir().ok_or(WorkspaceError::UnsafePath)?.join(path),
-                )?)?;
+                checked_path(root, path, false)?;
+                self.check_commit_bytes(&fs::read(root.join(path))?)?;
                 index.add_path(path)?;
-            }
-            if let Some(entry) = index.get_path(path, 0) {
-                self.check_commit_bytes(repo.find_blob(entry.id)?.content())?;
             }
         }
         let tree = repo.find_tree(index.write_tree()?)?;
+        // A worker can commit before handing back a clean checkout.
+        let base = repo.find_commit(initial)?.tree()?;
+        for delta in repo
+            .diff_tree_to_tree(Some(&base), Some(&tree), None)?
+            .deltas()
+        {
+            if delta.status() == git2::Delta::Deleted {
+                continue;
+            }
+            let file = delta.new_file();
+            let path = file
+                .path()
+                .and_then(Path::to_str)
+                .ok_or(WorkspaceError::UnsafePath)?;
+            if path.split('/').any(crate::inspect::is_sensitive_filename) {
+                return Err(WorkspaceError::UnsafePath);
+            }
+            self.check_commit_bytes(repo.find_blob(file.id())?.content())?;
+        }
         if tree.id() == parent.tree_id() {
             return Ok(parent.id().to_string());
         }

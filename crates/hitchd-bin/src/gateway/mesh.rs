@@ -367,6 +367,15 @@ impl GatewayState {
             | RpcCall::PtyRemove(_)
             | RpcCall::PtyKill(_)
             | RpcCall::PtyWriteInput(_) => pty::incoming(self, route, id, call).await,
+            RpcCall::MeshListArtifacts(ref p) => {
+                self.authorize_artifact_peer(&route)?;
+                let thread = p
+                    .thread_id
+                    .as_ref()
+                    .ok_or_else(|| error(403, "Artifact thread required"))?;
+                self.authorize_artifact_chat(&route, thread, false)?;
+                self.dispatch(call).await
+            }
             RpcCall::MeshPushArtifact(_) | RpcCall::MeshSyncWorkspace(_) => {
                 self.receive_transfer(route, id, call).await
             }

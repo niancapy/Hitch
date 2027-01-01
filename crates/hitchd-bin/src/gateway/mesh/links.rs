@@ -2,6 +2,7 @@
 //! both ends of every local forwarding task, including paths through that peer.
 //! Oplog pages use internal mesh events and never enter the browser RPC surface.
 use super::*;
+use crate::gateway::orchestration::direct::PanelChange;
 use hitchd_mesh::{
     oplog::{MeshOpRecord, VersionVector},
     relay::LinkEpoch,
@@ -181,6 +182,7 @@ impl Mesh {
         let mut chats = state.hub.remote_changes.subscribe();
         let mut approvals = state.inbox.updates.subscribe();
         let mut previous = std::collections::HashSet::new();
+        let mut panel_epochs = HashMap::new();
         let peers = self.peers.list_peers().map_err(std::io::Error::other)?;
         let targets = SshConfigScanner::open(&state.data_dir(), &state.hub.storage)
             .and_then(|scanner| scanner.list_ssh_targets())
@@ -238,6 +240,9 @@ impl Mesh {
                                     continue;
                                 };
                                 for peer in peers {
+                                    if state.resync_worker_panels(&peer.peer_node_id).is_err() {
+                                        eprintln!("Worker panel resync failed");
+                                    }
                                     let hint = MeshFrame::Event(serde_json::json!({"chat_resync":true}));
                                     let _ = state.mesh.router.route_binary_stream(&peer.peer_node_id, hint);
                                 }
@@ -262,6 +267,19 @@ impl Mesh {
                         mesh.links.lock().unwrap().active.retain(|id, link| {
                             mesh.router.link_epoch(id).is_ok_and(|path| path == link.path)
                         });
+                        if let Ok(peers) = mesh.peers.list_peers() {
+                            let mut current = HashMap::new();
+                            for peer in peers {
+                                let node = peer.peer_node_id;
+                                let Ok(epoch) = mesh.router.link_epoch(&node) else { continue };
+                                if panel_epochs.get(&node) != Some(&epoch)
+                                    && state.resync_worker_panels(&node).is_err() {
+                                    eprintln!("Worker panel resync failed");
+                                }
+                                current.insert(node, epoch);
+                            }
+                            panel_epochs = current;
+                        }
                         if state.bots_enabled { state.sync_groups(); }
                     }
                     _ = sync.tick() => {
@@ -294,6 +312,7 @@ impl Mesh {
                                     continue;
                                 };
                                 for peer in peers {
+                                    let _ = state.dispatch.updates.send(PanelChange::Resync(peer.peer_node_id.clone()));
                                     let _ = state.mesh.chat_changes.send(ChatChange::Resync(peer.peer_node_id));
                                 }
                                 continue;
@@ -350,7 +369,8 @@ impl Mesh {
                             if (route.is_direct() || route.is_origin_verified())
                                 && state.chat_owner(&parent_thread_id).as_ref() == Some(&route.origin_node_id)
                                 && state.mesh.peers.get_peer(&route.origin_node_id).ok().flatten().is_some() {
-                                let _ = state.dispatch.updates.send(OrchestratorUpdatedNotification {parent_thread_id,origin_node_id:route.origin_node_id});
+                                let event = OrchestratorUpdatedNotification {parent_thread_id,origin_node_id:route.origin_node_id};
+                                let _ = state.dispatch.updates.send(PanelChange::Updated(event));
                             }
                             continue;
                         }
@@ -366,7 +386,11 @@ impl Mesh {
                         }
                         if value.get("chat_resync").and_then(Value::as_bool) == Some(true) {
                             let Some(state) = owner.upgrade() else { break };
-                            if route.is_direct() || route.is_origin_verified() {
+                            if (route.is_direct() || route.is_origin_verified())
+                                && state.mesh.peers.get_peer(&route.origin_node_id).is_ok_and(|p| p.is_some()) {
+                                if state.resync_worker_panels(&route.origin_node_id).is_err() {
+                                    eprintln!("Worker panel resync failed");
+                                }
                                 let _ = state.mesh.chat_changes.send(ChatChange::Resync(route.origin_node_id));
                             }
                             continue;

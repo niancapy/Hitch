@@ -40,9 +40,9 @@ impl Change {
                         && card.node_id == o.spec.node
                         && card.adapter == o.spec.adapter
                         && card.content_id.len() == 64
-                        && card.summary.len() <= 8192
-                        && card.impact.len() <= 8192
-                        && card.action.len() <= 512
+                        && card.summary.len() <= gates::IMPACT_LIMIT
+                        && card.impact.len() <= gates::IMPACT_LIMIT
+                        && card.action.len() <= gates::ACTION_LIMIT
                         && card.options.len() <= 32
                         && card.options.iter().all(|v| v.len() <= 512)
                         && (card.kind != WorkerGateKind::Permission || card.requires_human),
@@ -254,9 +254,10 @@ impl GatewayState {
     ) -> RpcResult<u32> {
         match &mut *update {
             Change::Gate(g) => {
-                g.action = self.redactor.redact_str(&g.action);
-                g.summary = self.redactor.redact_str(&g.summary);
-                g.impact = self.redactor.redact_str(&g.impact);
+                g.action = gates::preview(self.redactor.redact_str(&g.action), gates::ACTION_LIMIT);
+                g.summary =
+                    gates::preview(self.redactor.redact_str(&g.summary), gates::IMPACT_LIMIT);
+                g.impact = gates::preview(self.redactor.redact_str(&g.impact), gates::IMPACT_LIMIT);
                 for option in &mut g.options {
                     *option = self.redactor.redact_str(option);
                 }

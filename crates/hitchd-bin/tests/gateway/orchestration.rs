@@ -805,13 +805,21 @@ async fn gate(ws: &mut Client, id: &Value, previous: &Value) -> Value {
 }
 
 fn ask_permission(child: &Turn) -> tokio::task::JoinHandle<AcpPermissionResolution> {
+    permission_input(child, "edit".into(), json!({"path":"file"}))
+}
+
+fn permission_input(
+    child: &Turn,
+    tool_name: String,
+    input: Value,
+) -> tokio::task::JoinHandle<AcpPermissionResolution> {
     let handler = child.permission.clone();
     tokio::spawn(async move {
         handler
             .resolve(AcpPermissionRequest {
                 request_id: "request".into(),
-                tool_name: "edit".into(),
-                input: json!({"path":"file"}),
+                tool_name,
+                input,
                 options: ["allow_once", "reject_once"]
                     .into_iter()
                     .map(|kind| AcpPermissionOption {
@@ -1222,14 +1230,7 @@ async fn worker_delivery_only_prunes_confirmed_clean_patch() {
     }
 }
 
-#[tokio::test]
-async fn worker_three_nodes_only_bound_controller_can_decide() {
-    let (host, mut parent_turns) = node(m4::fixture(false)).await;
-    let (executor, mut children) = node(m4::fixture(false)).await;
-    let controller = mesh::node().await;
-    let mut local = host.connect().await;
-    mesh::pair(&mut local, &executor).await;
-    remote_mounts(&host, &executor);
+async fn mounted_parent(host: &Server, ws: &mut Client) -> Value {
     let root = host.dir.path().join("parent");
     bot_bindings::init_git_repo(&root);
     host.hub
@@ -1242,12 +1243,24 @@ async fn worker_three_nodes_only_bound_controller_can_decide() {
             .unwrap(),
         )
         .unwrap();
-    let mut ws = controller.connect().await;
-    mesh::pair(&mut ws, &host).await;
+    mesh::pair(ws, host).await;
     let mut create = host.create_params();
     create["mount_id"] = json!("parent");
-    let id = call(&mut ws, "thread.create", create).await["result"]["thread_id"].clone();
+    let id = call(ws, "thread.create", create).await["result"]["thread_id"].clone();
     assert!(id.is_string());
+    id
+}
+
+#[tokio::test]
+async fn worker_three_nodes_only_bound_controller_can_decide() {
+    let (host, mut parent_turns) = node(m4::fixture(false)).await;
+    let (executor, mut children) = node(m4::fixture(false)).await;
+    let controller = mesh::node().await;
+    let mut local = host.connect().await;
+    mesh::pair(&mut local, &executor).await;
+    remote_mounts(&host, &executor);
+    let mut ws = controller.connect().await;
+    let id = mounted_parent(&host, &mut ws).await;
     let started = call(
         &mut ws,
         "thread.prompt",
@@ -1305,4 +1318,212 @@ async fn worker_three_nodes_only_bound_controller_can_decide() {
     assert!(!live.is_finished());
     child.finish.send(()).unwrap();
     assert_ne!(live.await.unwrap(), AcpPermissionResolution::AllowOnce);
+}
+
+#[tokio::test]
+async fn worker_oversized_permission_keeps_live_handle_and_full_input_binding() {
+    let (host, mut turns) = node(m4::fixture(false)).await;
+    let (executor, mut workers) = node(m4::fixture(false)).await;
+    let mut ws = host.connect().await;
+    mesh::pair(&mut ws, &executor).await;
+    remote_mounts(&host, &executor);
+    let (id, root) = root(&host, &mut turns, &mut ws).await;
+    let (_proxy, mut tools) = Mcp::connect(&root.tools);
+    let mut request = task("long");
+    request["target_mount_id"] = json!("exclusive");
+    let run = tools.tool("worker_spawn", request).await;
+    let child = turn(&mut workers).await;
+    let mut previous = Value::Null;
+    for suffix in ["one", "two"] {
+        let tool = "动作".repeat(120);
+        let input = json!({"data":format!("{}{suffix}","长".repeat(3000))});
+        let mut live = permission_input(&child, tool.clone(), input.clone());
+        let card = tokio::select! {
+            card=gate(&mut ws,&id,&previous["content_id"])=>card,
+            resolution=&mut live=>panic!("unexpected resolution before approval: {resolution:?}"),
+        };
+        for (field, limit) in [("action", 512), ("impact", 8192)] {
+            let value = card[field].as_str().unwrap();
+            assert!(value.len() <= limit && value.len() > limit - 4 && value.ends_with('…'));
+            if previous.is_object() {
+                assert_eq!(card[field], previous[field]);
+            }
+        }
+        assert_ne!(card["content_id"], previous["content_id"]);
+        // Different versions alone would also produce distinct IDs.
+        use sha2::{Digest, Sha256};
+        let mut unsigned: WorkerGate = serde_json::from_value(card.clone()).unwrap();
+        unsigned.content_id.clear();
+        let options = ["allow_once", "reject_once"].map(|k| (k, format!("option-{k}"), k));
+        let wire = serde_json::to_vec(&(unsigned, 1, tool, input, options, "exclusive")).unwrap();
+        assert_eq!(card["content_id"], hex::encode(Sha256::digest(wire)));
+        let answer=call(&mut ws,"orchestrator.gate_resolve",json!({"parent_thread_id":id,"dispatch_id":run["dispatch_id"],
+            "run_id":run["run_id"],"request_id":card["request_id"],"content_id":card["content_id"],"decision":"allow_once"})).await;
+        assert_eq!(answer["result"]["resolved"], true, "{answer}");
+        assert_eq!(live.await.unwrap(), AcpPermissionResolution::AllowOnce);
+        previous = card;
+    }
+    child.finish.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn worker_ask_expansion_is_invalid_and_does_not_suspend() {
+    let (server, mut turns) = node(m4::fixture(false)).await;
+    let mut ws = server.connect().await;
+    let (id, root) = root(&server, &mut turns, &mut ws).await;
+    let (_proxy, mut tools) = Mcp::connect(&root.tools);
+    tools.tool("worker_spawn", task("ask")).await;
+    let child = turn(&mut turns).await;
+    let (_child_proxy, mut report) = Mcp::connect(&child.tools);
+    for (key, limit) in [
+        ("action", 512),
+        ("impact", 8192),
+        ("prompt", 8192),
+        ("options", 512),
+    ] {
+        let text = format!("{} /x", "a".repeat(limit - 3));
+        let mut ask = json!({"prompt":"choose"});
+        ask[key] = if key == "options" {
+            json!([text])
+        } else {
+            json!(text)
+        };
+        report.reject("worker_ask", ask, "invalid_request").await;
+    }
+    assert!(listed(&mut ws, &id).await["tasks"][0]["pending_gate"].is_null());
+    report.tool("worker_ask", json!({"prompt":"retry"})).await;
+    assert_eq!(gate(&mut ws, &id, &Value::Null).await["summary"], "retry");
+}
+
+fn artifact(source: &Server, origin: &str, thread: &Value) -> RunArtifact {
+    hitchd_mesh::artifacts::ArtifactStore::open(source.dir.path(), &source.hub.storage)
+        .unwrap()
+        .store_artifact(
+            NodeId(origin.into()),
+            None,
+            serde_json::from_value(thread.clone()).unwrap(),
+            "note.txt",
+            "text/plain",
+            b"fixture",
+            1,
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn worker_artifact_list_is_controller_scoped() {
+    let (host, executor, controller) = (mesh::node().await, mesh::node().await, mesh::node().await);
+    remote_mounts(&host, &executor);
+    let mut ws = controller.connect().await;
+    let parent = mounted_parent(&host, &mut ws).await;
+    let mut other = executor.connect().await;
+    mesh::pair(&mut other, &host).await;
+    let owned = artifact(&host, &executor.node, &parent);
+    let local = call(
+        &mut host.connect().await,
+        "thread.create",
+        host.create_params(),
+    )
+    .await["result"]["thread_id"]
+        .clone();
+    assert!(local.is_string());
+    artifact(&host, &host.node, &local);
+    let list = json!({"target_node_id":host.node,"thread_id":parent});
+    assert_eq!(
+        call(&mut ws, "mesh.list_artifacts", list.clone()).await["result"],
+        json!([owned])
+    );
+    for (client, thread) in [(&mut other, parent.clone()), (&mut ws, local)] {
+        let denied = call(
+            client,
+            "mesh.list_artifacts",
+            json!({"target_node_id":host.node,"thread_id":thread}),
+        )
+        .await;
+        assert_eq!(denied["error"]["code"], 403);
+        assert_eq!(
+            call(
+                client,
+                "mesh.list_artifacts",
+                json!({"target_node_id":host.node,"thread_id":null})
+            )
+            .await["error"]["code"],
+            403
+        );
+    }
+    hitchd_mesh::peer_store::PeerTrustStore::open(
+        &HitchHomePaths::new(host.dir.path()),
+        host.hub.storage.clone(),
+    )
+    .unwrap()
+    .remove_peer(&NodeId(controller.node.clone()))
+    .unwrap();
+    assert_eq!(
+        call(&mut ws, "mesh.list_artifacts", list).await["error"]["code"],
+        403
+    );
+}
+
+#[tokio::test]
+async fn worker_artifact_push_rejects_forged_peer_and_thread_before_storage() {
+    let (host, other, controller) = (mesh::node().await, mesh::node().await, mesh::node().await);
+    remote_mounts(&host, &other);
+    let mut ws = controller.connect().await;
+    let parent = mounted_parent(&host, &mut ws).await;
+    let mut foreign = other.connect().await;
+    mesh::pair(&mut foreign, &host).await;
+    for (client, meta) in [
+        (&mut ws, artifact(&controller, &other.node, &parent)),
+        (&mut foreign, artifact(&other, &other.node, &parent)),
+    ] {
+        let denied = call(
+            client,
+            "mesh.push_artifact",
+            json!({"target_node_id":host.node,"artifact":meta}),
+        )
+        .await;
+        assert_eq!(denied["error"]["code"], 403);
+    }
+    let absent = json!(format!("{}-missing", parent.as_str().unwrap()));
+    let forged = artifact(&controller, &controller.node, &absent);
+    assert_eq!(
+        call(
+            &mut ws,
+            "mesh.push_artifact",
+            json!({"target_node_id":host.node,"artifact":forged})
+        )
+        .await["error"]["code"],
+        403
+    );
+    let store =
+        hitchd_mesh::artifacts::ArtifactStore::open(host.dir.path(), &host.hub.storage).unwrap();
+    assert!(store.list_artifacts(None, None).unwrap().is_empty());
+    let meta = artifact(&controller, &controller.node, &parent);
+    assert_eq!(
+        call(
+            &mut ws,
+            "mesh.push_artifact",
+            json!({"target_node_id":host.node,"artifact":meta})
+        )
+        .await["result"],
+        json!(meta)
+    );
+    hitchd_mesh::peer_store::PeerTrustStore::open(
+        &HitchHomePaths::new(host.dir.path()),
+        host.hub.storage.clone(),
+    )
+    .unwrap()
+    .remove_peer(&NodeId(controller.node.clone()))
+    .unwrap();
+    let denied = artifact(&controller, &controller.node, &parent);
+    assert_eq!(
+        call(
+            &mut ws,
+            "mesh.push_artifact",
+            json!({"target_node_id":host.node,"artifact":denied})
+        )
+        .await["error"]["code"],
+        403
+    );
+    assert_eq!(store.list_artifacts(None, None).unwrap(), vec![meta]);
 }

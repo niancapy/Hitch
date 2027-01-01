@@ -5,7 +5,7 @@ use tokio::sync::{Notify, Semaphore};
 pub(super) const QUEUE_LIMIT: i64 = 32;
 pub(in crate::gateway) struct Scheduler {
     pub(in crate::gateway) notify: Notify,
-    pub(in crate::gateway) updates: tokio::sync::broadcast::Sender<OrchestratorUpdatedNotification>,
+    pub(in crate::gateway) updates: tokio::sync::broadcast::Sender<PanelChange>,
     pub(super) permissions:
         std::sync::Mutex<BTreeMap<String, oneshot::Sender<AcpPermissionResolution>>>,
     pub(in crate::gateway::orchestration) permits: Arc<Semaphore>,

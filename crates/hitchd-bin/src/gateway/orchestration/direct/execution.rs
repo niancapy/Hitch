@@ -54,32 +54,26 @@ impl BotToolHandler for Reporter {
                 else {
                     return invalid;
                 };
-                if ask.prompt.trim().is_empty()
-                    || ask.prompt.len() > 8192
-                    || ask.action.len() > 512
-                    || ask.impact.len() > 8192
-                    || ask.options.len() > 32
-                    || ask
-                        .options
-                        .iter()
-                        .any(|x| x.trim().is_empty() || x.len() > 512)
-                {
+                if !ask.valid() {
                     return invalid;
                 }
-                let prompt = state.redactor.redact_handoff(&ask.prompt);
+                ask.prompt = state.redactor.redact_handoff(&ask.prompt);
                 ask.action = state.redactor.redact_handoff(&ask.action);
                 ask.impact = state.redactor.redact_handoff(&ask.impact);
                 for option in &mut ask.options {
                     *option = state.redactor.redact_handoff(option);
                 }
-                question = Some(ask);
+                if !ask.valid() {
+                    return invalid;
+                }
                 report.status = WorkerRunStatus::WaitingReply;
                 report.finished_at_ms = None;
                 report.pending_question = Some(WorkerQuestion {
                     question_id: Uuid::new_v4().to_string(),
-                    prompt,
+                    prompt: std::mem::take(&mut ask.prompt),
                     created_at_ms: now_ms(),
                 });
+                question = Some(ask);
             }
             "worker_done" => {
                 let Ok(done) = serde_json::from_value::<Done>(args) else {

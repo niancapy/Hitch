@@ -997,3 +997,237 @@ fn worker_dispatch_and_verification_reject_legacy_gate_protocol() {
         assert!(serde_json::from_value::<scheduler::Command>(wire).is_err());
     }
 }
+
+#[tokio::test]
+async fn worker_mesh_panel_recovers_permission_on_reconnect_and_frame_lag() {
+    use crate::gateway::GatewayServer;
+    use futures::{SinkExt, StreamExt};
+    use hitchd_acp::endpoint::AcpPermissionOption;
+    use hitchd_mesh::{
+        access_link::create_access_link,
+        transport::{MeshFrame, StreamDir},
+    };
+    use tokio::time::timeout;
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let (home, host, mut order) = fixture();
+    let (exec_home, executor, _) = fixture();
+    let c = tempfile::tempdir().unwrap();
+    let server = GatewayServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        GatewayState::open(HitchHomePaths::new(c.path())).unwrap(),
+    )
+    .await
+    .unwrap();
+    let controller = server.state();
+    let addr = server.local_addr().unwrap();
+    let serving = tokio::spawn(server.serve());
+    // Keep the host's scheduler stopped so a status probe cannot supply the missing hint.
+    host.mesh.bind(&host).unwrap();
+    executor.mesh.bind(&executor).unwrap();
+    let (link, _) = create_access_link(
+        &controller.mesh.identity,
+        "controller",
+        &addr.to_string(),
+        &[],
+    )
+    .unwrap();
+    let cid = host.mesh.router.pair(&link).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (link, _) = create_access_link(
+        &executor.mesh.identity,
+        "exec",
+        &listener.local_addr().unwrap().to_string(),
+        &[],
+    )
+    .unwrap();
+    let (exec, accepted) = tokio::join!(host.mesh.router.pair(&link), async {
+        executor
+            .mesh
+            .router
+            .accept_ws(listener.accept().await.unwrap().0)
+            .await
+    });
+    let hid = accepted.unwrap();
+    let eid = exec.unwrap();
+    let mut parent = host.thread(&order.spec.parent).unwrap();
+    parent.thread_id = ThreadId(format!("{}panel", chat::prefix(&cid, &hid)));
+    parent.mount_id = Some(MountId("parent".into()));
+    parent.project_id = Some(ProjectId("p".into()));
+    parent.workspace_path = Some(home.path().canonicalize().unwrap().display().to_string());
+    for state in [&host, &executor] {
+        let db = &state.hub.storage;
+        db.upsert_project(
+            &serde_json::from_value(json!({"project_id":"p","name":"Test"})).unwrap(),
+        )
+        .unwrap();
+        for (id, node, path) in [
+            ("parent", &hid, home.path()),
+            ("exec", &eid, exec_home.path()),
+        ] {
+            db.upsert_mount(&serde_json::from_value(json!({"mount_id":id,"project_id":"p","node_id":node,"role":"primary-dev","local_path":path,"strategy_kind":"git_worktree"})).unwrap()).unwrap();
+        }
+    }
+    host.hub.storage.create_thread(&parent).unwrap();
+    order.spec.parent = parent.thread_id.clone();
+    order.spec.project = parent.project_id;
+    order.spec.node = eid;
+    order.spec.mount = Some(MountId("exec".into()));
+    order.spec.strategy = Some(WorkspaceStrategyKind::GitWorktree);
+    host.submit(order.clone(), vec![]).unwrap();
+    host.claim_orders(0).unwrap();
+    executor.admit_order(&order).unwrap();
+    executor
+        .db(|tx| Ok(tx.execute("UPDATE worker_dispatches SET state='running'", [])?))
+        .unwrap();
+    let (ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+    let (mut send, mut ws) = ws.split();
+    let list=Message::text(json!({"jsonrpc":"2.0","id":"list","method":"orchestrator.tasks_list","params":{"parent_thread_id":parent.thread_id}}).to_string());
+    let mut read = async |key: &str, expected: &str| {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let frame = ws.next().await.unwrap().unwrap();
+                if !frame.is_text() {
+                    continue;
+                }
+                let value: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                if value[key] == expected {
+                    break value;
+                }
+            }
+        })
+        .await
+        .expect("missing panel update on original controller socket")
+    };
+    send.send(list.clone()).await.unwrap();
+    let before = read("id", "list").await;
+    assert_eq!(before["result"]["tasks"][0]["run_id"], order.run().0);
+    assert!(before["result"]["tasks"][0]["pending_gate"].is_null());
+    host.mesh.router.disconnect(&cid).await;
+    assert!(host.mesh.router.link_epoch(&cid).is_err());
+    let handler = gates::Permission {
+        state: Arc::downgrade(&executor),
+        order: order.clone(),
+        turn: 1,
+        root: exec_home.path().into(),
+    };
+    let pending = tokio::spawn(async move {
+        handler
+            .resolve(AcpPermissionRequest {
+                request_id: "action".into(),
+                tool_name: "edit".into(),
+                input: json!({"path":"file"}),
+                options: ["allow_once", "reject_once"]
+                    .into_iter()
+                    .map(|k| AcpPermissionOption {
+                        kind: k.into(),
+                        name: k.into(),
+                        option_id: k.into(),
+                    })
+                    .collect(),
+            })
+            .await
+    });
+    let batch = timeout(Duration::from_secs(2), async {
+        loop {
+            let batch = executor.unsent(now_ms()).unwrap();
+            if !batch.is_empty() {
+                break batch;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    executor.push_feedback(batch).await;
+    let card = host
+        .orchestration_snapshot(&parent.thread_id, None)
+        .unwrap()
+        .tasks
+        .remove(0)
+        .pending_gate
+        .unwrap();
+    assert_eq!(card.kind, WorkerGateKind::Permission);
+    assert!(!pending.is_finished());
+    host.mesh
+        .router
+        .connect_ws(&format!("ws://{addr}/mesh"), &cid)
+        .await
+        .unwrap();
+    let event = read("method", "event.orchestrator_updated").await;
+    assert_eq!(
+        event["params"],
+        json!({"parent_thread_id":parent.thread_id,"origin_node_id":hid})
+    );
+    send.send(list).await.unwrap();
+    let snapshot = read("id", "list").await;
+    assert_eq!(snapshot["result"]["tasks"][0]["pending_gate"], json!(card));
+    for _ in 0..65 {
+        controller
+            .mesh
+            .router
+            .route_binary_stream(
+                &cid,
+                MeshFrame::PtyBinary {
+                    pty_id: PtySessionId("busy".into()),
+                    stream_dir: StreamDir::Output,
+                    payload: vec![0; 16],
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        read("method", "event.orchestrator_updated").await["params"],
+        event["params"]
+    );
+    controller
+        .mesh
+        .router
+        .route_binary_stream(&hid, MeshFrame::Event(json!({"chat_resync":true})))
+        .unwrap();
+    assert_eq!(
+        read("method", "event.orchestrator_updated").await["params"],
+        event["params"]
+    );
+    // Replaying many parents can also overflow the gateway's local update queue.
+    for i in 0..257 {
+        controller
+            .dispatch
+            .updates
+            .send(PanelChange::Updated(OrchestratorUpdatedNotification {
+                parent_thread_id: ThreadId(format!("{}other-{i}", chat::prefix(&cid, &hid))),
+                origin_node_id: hid.clone(),
+            }))
+            .unwrap();
+    }
+    assert_eq!(
+        read("method", "event.orchestrator_updated").await["params"],
+        event["params"]
+    );
+    let mut held = host.thread(&parent.thread_id).unwrap();
+    held.thread_id = ThreadId(format!("{}held", chat::prefix(&cid, &hid)));
+    host.hub.storage.create_thread(&held).unwrap();
+    let empty = host
+        .orchestration_snapshot(&held.thread_id, Some(true))
+        .unwrap();
+    assert!(empty.hold && empty.tasks.is_empty());
+    assert_eq!(
+        read("method", "event.orchestrator_updated").await["params"]["parent_thread_id"],
+        held.thread_id.0
+    );
+    controller
+        .mesh
+        .router
+        .route_binary_stream(&hid, MeshFrame::Event(json!({"chat_resync":true})))
+        .unwrap();
+    let mut parents = Vec::new();
+    for _ in 0..2 {
+        let notification = read("method", "event.orchestrator_updated").await;
+        parents.push(notification["params"]["parent_thread_id"].clone());
+    }
+    assert!(parents.contains(&json!(held.thread_id)));
+    assert!(parents.contains(&json!(parent.thread_id)));
+    assert!(!pending.is_finished());
+    pending.abort();
+    serving.abort();
+}
