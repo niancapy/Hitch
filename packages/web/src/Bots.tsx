@@ -22,7 +22,7 @@ function identity(gateway: Gateway, bot: BotDetails) {
 }
 
 export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: boolean) => void,
-  openMenu: (e: MenuEvent, items: ContextMenuEntry[], label: string) => void) {
+  openMenu: (e: MenuEvent, items: ContextMenuEntry[], label: string, target: { botId: string }) => void) {
   const [conversations, setConversations] = useState(new Map<string, BotConversation>());
   const [selected, setSelected] = useState("");
   const [dialog, setDialog] = useState<BotDialog>();
@@ -57,16 +57,21 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
   }
 
   function menu(event: MenuEvent, bot: BotDetails) {
-    const id = bot.bot_id;
+    openMenu(event, [], "Bot · " + bot.name + " 菜单", { botId: bot.bot_id });
+  }
+
+  function menuItems(id: string): ContextMenuEntry[] {
+    const bot = bots.find(row => row.bot_id === id);
+    if (!bot) return [];
     const disabled = busy || !identity(gateway, bot).online;
-    openMenu(event, [
+    return [
       { type: "item", id: "dm", label: "打开对话", onSelect: () => open(id) },
       { type: "item", id: "wake", label: bot.sleep_status === "awake" ? "休眠" : "唤醒", disabled, onSelect: () => toggle(bot) },
       { type: "item", id: "edit", label: "编辑设置", onSelect: () => setDialog({ kind: "edit", id }) },
       { type: "item", id: "mind", label: "SOUL 与记忆", onSelect: () => setDialog({ kind: "mind", id }) },
       { type: "separator" },
       { type: "item", id: "delete", label: "删除 Bot", disabled, danger: true, onSelect: () => setDialog({ kind: "delete", id }) },
-    ], "Bot · " + bot.name + " 菜单");
+    ];
   }
 
   if (!botsEnabled) return {};
@@ -111,7 +116,7 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
       new Map(previous).set(selected, { ...previous.get(selected), ...patch }))}
     {...identity(gateway, current)} onToggle={() => toggle(current)}
     onMind={() => setDialog({ kind: "mind", id: current.bot_id })} />;
-  return { sidebar, modal, chat };
+  return { sidebar, modal, chat, menuItems };
 }
 
 function DeleteBot({ bot, gateway, online, close }: {

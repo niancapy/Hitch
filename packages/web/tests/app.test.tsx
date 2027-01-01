@@ -3681,3 +3681,16 @@ it("Bots retries the same unconfirmed send after navigating away without losing 
   expect(sends[0]?.params).toMatchObject({ text: "保留请求", request_id: expect.any(String) });
   expect(sends[1]?.params).toEqual(sends[0]?.params);
 });
+
+it("Bots checks current host availability even for a menu opened before a catalog timeout", async () => {
+  const { replies, calls } = await mountBots({ "bot.sleep": { ...bot, sleep_status: "sleeping" } });
+  fireEvent.contextMenu(screen.getByRole("button", { name: "打开对话 Scribe" }));
+  replies["bot.list"] = ({ target_node_id }: { target_node_id?: string }) =>
+    target_node_id ? new Error("Host timeout") : [];
+  await act(async () => fireEvent.focus(window));
+  expect(screen.getByRole("region", { name: "Bots 列表" }).textContent).toContain("未确认");
+  const sleep = screen.getByRole<HTMLButtonElement>("menuitem", { name: "休眠" });
+  expect(sleep.disabled).toBe(true);
+  await act(async () => fireEvent.click(sleep));
+  expect(calls.map(call => call.method)).not.toContain("bot.sleep");
+});

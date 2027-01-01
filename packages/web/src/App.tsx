@@ -1122,7 +1122,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     },
     [],
   );
-  const [contextMenu, setContextMenu] = useState<(ContextMenuState & { createIn?: string; session?: SessionMenu }) | null>(null);
+  const [contextMenu, setContextMenu] = useState<(ContextMenuState & { createIn?: string; session?: SessionMenu; botId?: string }) | null>(null);
   const [tabMenuOpen, setTabMenuOpen] = useState(false);
   const closeContextMenu = useCallback(() => setContextMenu(null), []);
   const [removal, setRemoval] = useState<RemovalPrompt | null>(null);
@@ -4694,7 +4694,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   function openMenuAt(
     event: MouseEvent | React.KeyboardEvent, items: ContextMenuEntry[], ariaLabel: string,
-    target?: string | SessionMenu,
+    target?: string | SessionMenu | { botId: string },
   ) {
     const createIn = typeof target === "string" ? target : undefined;
     if (shouldIgnoreContextMenuEvent(event.target)) return;
@@ -4714,7 +4714,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
       items,
       ariaLabel,
       createIn,
-      session: typeof target === "object" ? target : undefined,
+      session: typeof target === "object" && "wsId" in target ? target : undefined,
+      botId: typeof target === "object" && "botId" in target ? target.botId : undefined,
     });
   }
 
@@ -6283,7 +6284,8 @@ export function App({ socketFactory, onBackgroundPermission }: {
       open={Boolean(contextMenu)}
       x={contextMenu?.x ?? 0}
       y={contextMenu?.y ?? 0}
-      items={contextMenu?.session ? sessionMenu(contextMenu.session) : contextItems}
+      items={contextMenu?.session ? sessionMenu(contextMenu.session)
+        : contextMenu?.botId ? botViews.menuItems?.(contextMenu.botId) ?? [] : contextItems}
       compact={Boolean(contextMenu?.session)}
       returnFocusTo={contextMenu?.session?.returnFocusTo}
       ariaLabel={contextMenu?.ariaLabel}
