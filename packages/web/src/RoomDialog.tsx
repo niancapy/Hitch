@@ -112,7 +112,9 @@ export function RoomDialog({ kind, room, gateway, write, close, open }: {
 
   const bots = members.filter(bot => !bot.human);
   const choices = [...bots, ...available];
-  const selected = choices.filter(bot => changes.get(bot.id) ?? ("muted" in bot));
+  const joined = new Set(bots.map(bot => bot.id));
+  const checked = (id: string) => changes.get(id) ?? joined.has(id);
+  const selected = choices.filter(bot => checked(bot.id));
   const needsDefault = mode === "default_bot";
   const invalid = !name.trim() || (needsDefault && !selected.some(bot => bot.id === defaultId)) ||
     available.some(bot => changes.get(bot.id) && !bot.online);
@@ -156,7 +158,7 @@ export function RoomDialog({ kind, room, gateway, write, close, open }: {
           <h3>Bot 成员 · 已选 {selected.length}</h3>
           <div className="room-members">
             {choices.map(bot => <label key={bot.id}>
-              <input type="checkbox" checked={selected.includes(bot)} disabled={!("muted" in bot) && !bot.online}
+              <input type="checkbox" checked={checked(bot.id)} disabled={!joined.has(bot.id) && !bot.online && !checked(bot.id)}
                 onChange={e => setChanges(new Map(changes).set(bot.id, e.target.checked))} />
               {identity(bot)}
             </label>)}

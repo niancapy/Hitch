@@ -20,7 +20,7 @@ export function useRoomHistory({ client, botsReady, roomEvents, reconnectEpoch }
   const oldest = useRef(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const cursor = useRef(0);
+  const cursor = useRef<number | null>(null);
   const version = useRef(0);
   const page = (since: number) => client.groupListMessages({ group_id, since, limit: limit + 1 });
   const merge = (batch: RoomMessage[]) => setMessages(rows => mergeMessages(group_id, rows, batch));
@@ -57,7 +57,7 @@ export function useRoomHistory({ client, botsReady, roomEvents, reconnectEpoch }
       setLoading(true);
       try {
         // Only a completed forward read can advance the cursor. Pushes may skip a sequence.
-        if (!cursor.current) {
+        if (cursor.current === null) {
           const rows = await readWindow(ticket);
           if (!rows) return;
           merge(rows);

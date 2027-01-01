@@ -33,9 +33,22 @@ export function RoomChat({ room, gateway, sync, refresh, toggle, show, draft, up
   const [index, setIndex] = useState(0);
   const listId = useId();
   const mention = caret === null ? null : mentionAt(text, caret);
-  const options = mention ? [{ id: "all", slug: "all", label: "全部成员" }, ...members.flatMap(bot =>
-    bot.slug && !bot.human ? [{ id: bot.id, slug: bot.slug, label: bot.name + " · " + bot.hostLabel }] : [])]
-    .filter(item => item.slug.toLowerCase().startsWith(mention.query)) : [];
+  const matches = mention ? members.filter(bot => !bot.human && bot.slug?.toLowerCase().startsWith(mention.query)) : [];
+  const options = mention && "all".startsWith(mention.query) ? [{ id: "@all", slug: "all", label: "全部成员" }] : [];
+  const blocked = [];
+  const counts = new Map<string, number>();
+  for (const bot of matches) {
+    const slug = bot.slug!.toLowerCase();
+    counts.set(slug, (counts.get(slug) ?? 0) + 1);
+  }
+  for (const bot of matches) {
+    const slug = bot.slug!.toLowerCase();
+    const label = bot.name + " · " + bot.hostLabel;
+    const reason = slug === "all" || slug === "everyone" ? "全员保留词" : counts.get(slug)! > 1 ? "同名" : "";
+    if (reason) blocked.push({ id: bot.id, slug, label, reason });
+    else options.push({ id: bot.id, slug, label });
+  }
+  const expanded = options.length + blocked.length > 0;
   const selected = index < options.length ? index : 0;
   const activeId = options.length ? listId + "-" + selected : undefined;
   const first = history.messages[0]?.message_id;
@@ -67,11 +80,11 @@ export function RoomChat({ room, gateway, sync, refresh, toggle, show, draft, up
     if (disabled) return;
     const params = attempt ?? { group_id, message_kind: kind, body_md: text.trim(), request_id: requestId(), message_id: requestId(7) };
     setCaret(null);
+    pinned.current = true;
     update({ text, kind, attempt: params, sending: true });
     try {
       const result = await client.groupPostMessage(params);
       if (result.group_id !== group_id || result.message_id !== params.message_id) throw new Error("群消息回执不匹配，请重试。");
-      pinned.current = true;
       gateway.roomEvents.current.onGroupMessageReceived?.(result);
       update(undefined, params.request_id);
     } catch (cause) {
@@ -115,14 +128,18 @@ export function RoomChat({ room, gateway, sync, refresh, toggle, show, draft, up
     {history.error && <div role="alert" className="row">{history.error}<Button disabled={!botsReady} onClick={refresh}>重试加载</Button></div>}
     {error && <p role="alert">发送失败 · {error}</p>}
     <div className="room-compose">
-      {!!options.length && <div className="room-mentions" role="listbox" aria-label="提及群成员" id={listId}>
+      {expanded && <div className="room-mentions" role="listbox" aria-label="提及群成员" id={listId}>
         {options.map((option, i) => <button key={option.id} type="button" role="option" aria-selected={selected === i}
           tabIndex={-1} id={listId + "-" + i} onMouseDown={e => e.preventDefault()} onClick={() => insert(option.slug)}>
           @{option.slug} <small>{option.label}</small>
         </button>)}
+        {blocked.map(option => <button key={option.id} role="option" aria-selected={false} aria-disabled="true"
+          type="button" disabled>
+          @{option.slug} <small>{option.label} · {option.reason}，无法单独提及</small>
+        </button>)}
       </div>}
       <Textarea aria-label="群消息" rows={2} value={text} placeholder="输入群消息，@ 提及成员" readOnly={sending}
-        aria-autocomplete="list" aria-controls={options.length ? listId : undefined} aria-activedescendant={activeId}
+        aria-autocomplete="list" aria-controls={expanded ? listId : undefined} aria-activedescendant={activeId}
         ref={input}
         onBlur={() => setCaret(null)}
         onChange={e => {
@@ -132,11 +149,14 @@ export function RoomChat({ room, gateway, sync, refresh, toggle, show, draft, up
         }}
         onKeyDown={e => {
           if (e.nativeEvent.isComposing || sending) return;
-          if (options.length && ["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(e.key)) {
+          if (expanded && e.key === "Escape") {
             e.preventDefault();
             e.stopPropagation();
-            if (e.key === "Escape") setCaret(null);
-            else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            setCaret(null);
+          } else if (options.length && ["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(e.key)) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
               setIndex((selected + (e.key === "ArrowDown" ? 1 : -1) + options.length) % options.length);
             } else insert(options[selected]!.slug);
           } else if (e.key === "Enter" && !e.shiftKey) {

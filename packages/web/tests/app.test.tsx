@@ -4164,3 +4164,71 @@ it("Rooms keeps an in-flight failure with its original group and leaves the next
   expect(screen.getByRole("alert").textContent).toContain("Room turn limit reached");
   expect(screen.getByLabelText<HTMLTextAreaElement>("群消息").value).toBe("请求复核");
 });
+
+it("Rooms fills every gap after the first empty history was confirmed", async () => {
+  const { replies, push } = await mountRooms();
+  await click("打开群聊 校对组");
+  const backlog = Array.from({ length: 60 }, (_, i) => roomMessage(i + 1, "追补 " + (i + 1)));
+  push("event.group_message_received", backlog[0]!);
+  replies["group.list_messages"] = ({ since, limit }: { since: number; limit: number }) =>
+    backlog.filter(row => row.seq > since).slice(0, limit);
+  await act(async () => push("event.group_resync", {}));
+  const log = within(screen.getByRole("log"));
+  expect(log.getAllByRole("article").map(el => el.querySelector("p")?.textContent)).toEqual(backlog.map(m => m.body_md));
+});
+
+it("Rooms distinguishes reserved and ambiguous handles from selectable single-member mentions", async () => {
+  const group = { ...room, members: [scribe, { ...author, slug: "scribe" },
+    { ...author, member_id: "broadcast", slug: "all" }, { ...author, member_id: "reserved", slug: "everyone" }] };
+  await mountRooms({ "group.list": [group], "group.get": group });
+  await click("打开群聊 校对组");
+  typeIn("群消息", "@");
+  const choices = within(screen.getByRole("listbox")).getAllByRole("option");
+  expect(choices.filter(el => el.getAttribute("aria-disabled") !== "true").map(el => el.textContent)).toEqual(["@all 全部成员"]);
+  expect(choices.filter(el => el.textContent?.includes("同名")).map(el => el.textContent)).toEqual([
+    expect.stringContaining("DevBox"), expect.stringContaining("本机"),
+  ]);
+  expect(choices.filter(el => el.textContent?.includes("全员保留词"))).toHaveLength(2);
+  typeIn("群消息", "@sc");
+  expect(screen.getByRole("listbox").textContent).toContain("同名");
+  fireEvent.keyDown(screen.getByLabelText("群消息"), { key: "Escape" });
+  expect(screen.queryByRole("listbox")).toBeNull();
+});
+
+it("Rooms keeps the user's scroll position when the receipt follows the live echo", async () => {
+  let finish!: (value: object) => void;
+  const { calls, push } = await mountRooms({ "group.post_message": new Promise(resolve => { finish = resolve; }) });
+  await click("打开群聊 校对组");
+  const log = screen.getByRole("log");
+  Object.defineProperties(log, { scrollHeight: { value: 1200 }, clientHeight: { value: 400 } });
+  typeIn("群消息", "已发");
+  await click("发送");
+  const params = calls.find(c => c.method === "group.post_message")!.params as { message_id: string };
+  const echo = { ...roomMessage(1, "已发"), sender_kind: "human", message_id: params.message_id };
+  push("event.group_message_received", echo);
+  log.scrollTop = 120;
+  fireEvent.scroll(log);
+  await act(async () => finish(echo));
+  expect(log.scrollTop).toBe(120);
+  expect(within(log).getAllByText("已发")).toHaveLength(1);
+});
+
+it("Rooms lets the owner deselect a newly offline candidate without losing the form", async () => {
+  const { replies } = await mountRooms();
+  await click("新建群组");
+  typeIn("群名", "保留群名");
+  const form = within(screen.getByRole("dialog"));
+  fireEvent.click(form.getByRole("checkbox", { name: /Scribe/ }));
+  replies["hosts.list"] = { ...hosts, servers: [{ ...server, online: false }] };
+  replies["bot.list"] = [localBot];
+  await act(async () => fireEvent.focus(window));
+  const remote = form.getByRole<HTMLInputElement>("checkbox", { name: /Scribe.*离线/ });
+  const create = form.getByRole<HTMLButtonElement>("button", { name: "创建群组" });
+  expect(create.disabled).toBe(true);
+  expect(remote.disabled).toBe(false);
+  fireEvent.click(remote);
+  expect(remote.checked).toBe(false);
+  expect(remote.disabled).toBe(true);
+  expect(create.disabled).toBe(false);
+  expect(screen.getByLabelText<HTMLInputElement>("群名").value).toBe("保留群名");
+});
