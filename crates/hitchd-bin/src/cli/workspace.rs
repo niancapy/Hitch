@@ -116,6 +116,8 @@ async fn handoff(c: &mut Client, a: &Args) -> Result<Value> {
                 "to_thread_id",
                 "to_pty_id",
                 "target_kind",
+                "requires_manual_copy",
+                "brief_path",
             ],
         );
     }

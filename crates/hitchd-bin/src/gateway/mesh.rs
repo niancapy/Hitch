@@ -251,6 +251,19 @@ impl GatewayState {
                 }
                 encode(result)
             }
+            RpcCall::ThreadSetModel(params) => {
+                let call = RpcCall::ThreadSetModel(params.clone());
+                let reply = self.mesh.request(target, id, call).await?;
+                let thread: ThreadSummary = serde_json::from_value(reply).map_err(internal)?;
+                let scope = chat::prefix(self.mesh.identity.node_id(), target);
+                if !chat::owned_by(&thread, &scope, target)
+                    || thread.thread_id != params.thread_id
+                    || thread.adapter != params.adapter
+                {
+                    return Err(error(403, "remote model response outside requested thread"));
+                }
+                encode(thread)
+            }
             RpcCall::ThreadCreate(params) => {
                 let call = RpcCall::ThreadCreate(params.clone());
                 let reply = self.mesh.request(target, id, call).await?;

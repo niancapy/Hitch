@@ -72,7 +72,6 @@ impl Local {
             || info.listen_addr != self.addr
             || health["pid"] != info.pid
             || health["started_at_ms"] != info.started_at_ms
-            || health["daemon_version"] != info.daemon_version
             || std::env::var_os("HITCH_CLI_TOKEN").is_some_and(|t| t != info.cli_token.as_str())
         {
             return Err(Error::auth());

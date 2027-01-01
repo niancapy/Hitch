@@ -37,9 +37,11 @@ applies_to:
 ## 本机运行文件与主人连接
 
 - 绑定成功后，[发现模块](../../../crates/hitchd-bin/src/gateway/discovery.rs) 以同目录临时文件写入、同步并替换 `HITCH_HOME/runtime.json`。Unix 权限为 `0600`。文件记录实际回环地址、PID、节点 ID、版本、启动毫秒数和每次监听重新生成的 `cli_token`。正常停机只清理本次发布的文件。崩溃遗留文件由下一实例覆盖。
-- 连接地址按 `--listen`、运行文件、节点配置、`127.0.0.1:9400` 顺序选取。`GET /health` 仅返回公开身份、PID、启动时间和生效的 `bots_enabled` 等状态。CLI 核对服务名、协议、节点与实例标识后才向同一地址提交凭证。重复或无效的 Authorization 一律返回 401，即使同时提供合法 Origin。
+- 连接地址按 `--listen`、运行文件、节点配置、`127.0.0.1:9400` 顺序选取。`GET /health` 仅返回公开身份、PID、启动时间和生效的 `bots_enabled` 等状态。CLI 核对服务名、协议、节点、PID 和启动毫秒数后才向同一地址提交凭证。热升级能改变活动槽位版本，版本号不参与实例比对。重复或无效的 Authorization 一律返回 401，即使同时提供合法 Origin。
 - 浏览器和 Tauri 沿用同源或桌面来源白名单。Origin 约束浏览器跨站请求，原生客户端可以自行设置此头。相同系统账户下运行的任意代码也可能直接读取主人文件。运行不受信代码时仍需系统级隔离和网络访问限制。
 - 本机 WebSocket 对写请求支持可选顶层 `request_id`（UUID）。[重试记录](../../../crates/hitchd-bin/src/gateway/requests.rs) 按方法和 UUID 保存最近 256 个步骤，同参数复用结果，冲突、执行中或结果未知返回 409。超过 128 KiB 的结果不回放。重启或淘汰后不保证去重。交接同时透传 `handoff_id`，沿用目标侧持久化校验。门禁自身的 `params.request_id` 独立绑定待答请求。
+
+远端 `thread.set_model` 回复必须匹配原请求的控制端、宿主、Direct 线程 ID 和适配器，防止将后续正文送往其他会话。CLI 交接结果保留 `requires_manual_copy` 和 `brief_path`，便于向不支持自动填入的 TUI 传递摘要。
 
 ## 删除普通会话
 

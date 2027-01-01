@@ -632,6 +632,17 @@ async fn remote_mount_chat_timeout_and_bad_list_are_isolated() {
     let mut forged = thread.clone();
     forged.thread_id = bad.clone();
     forged.origin_node_id = router.node_id().clone();
+    for field in ["thread_id", "origin_node_id"] {
+        send(&mut ws, "thread.set_model", json!({
+            "thread_id":bad,"adapter":{"slot":"codex"},"model":"model"
+        })).await;
+        let (request, reply) = next_request().await;
+        assert!(matches!(request, RpcCall::ThreadSetModel(_)));
+        let mut swapped = json!(forged);
+        swapped[field] = json!(thread)[field].clone();
+        reply.send(swapped).unwrap();
+        assert_eq!(next(&mut ws).await["error"]["code"], 403, "{field}");
+    }
     for page in [json!({"invalid":true}), json!([forged, thread])] {
         send(&mut ws, "thread.list", json!({})).await;
         let (request, reply) = next_request().await;

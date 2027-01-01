@@ -261,3 +261,99 @@ async fn cli_stdin_async_and_turn_scoped_events() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn cli_tui_cannot_inherit_owner_access() {
+    let server = node_with_tui().await;
+    let mut ws = server.connect().await;
+    let root = server.dir.path();
+    let check = r#"
+        const child = require('node:child_process').spawnSync(process.argv[1], ['hosts','list','--json'], {encoding:'utf8',windowsHide:true});
+        require('node:fs').writeFileSync('result',JSON.stringify([child.status,JSON.parse(child.stdout).error?.code,!!process.env.HITCH_CLI_TOKEN]));
+    "#;
+    let patch=call(&mut ws,"node.settings_patch",json!({"target_node_id":server.node,"expected_revision":1,
+        "patch":{"agent_configs":[{"adapter":{"slot":"codex"},"tui_extra_args":["-e",check,env!("CARGO_BIN_EXE_hitchd")]}]}})).await;
+    assert_eq!(patch["result"]["config_revision"], 2, "{patch}");
+    let spawned = call(
+        &mut ws,
+        "pty.spawn",
+        json!({"target_node_id":server.node,"cwd":root,
+        "session_kind":{"kind":"agent_tui_worker","adapter":{"slot":"codex"},"extra_args":[]},
+        "create_new_worktree":false,"initial_cols":80,"initial_rows":24}),
+    )
+    .await;
+    assert!(spawned["result"]["pty_id"].is_string(), "{spawned}");
+    let result: Value = timeout(Duration::from_secs(7), async {
+        loop {
+            if let Ok(bytes) = std::fs::read(root.join("result"))
+                && let Ok(row) = serde_json::from_slice(&bytes)
+            {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, json!([1, "AUTH_FAILED", false]));
+}
+
+#[tokio::test]
+async fn cli_custom_tui_reports_required_manual_brief() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.codex.enabled = true;
+    config.agents.custom_acp.push(serde_json::from_value(json!({"slot_id":"demo","label":"demo","enabled":true,"command":"node","tui_command":"node","tui_extra_args":["-e","setInterval(()=>{},1000)"]})).unwrap());
+    config.save_atomic(&home).unwrap();
+    let server = Server::bind(dir, GatewayState::open(home).unwrap()).await;
+    mount(&server, "source").await;
+    let thread = cli(
+        &server,
+        &[
+            "thread",
+            "create",
+            "--node",
+            "local",
+            "--mount",
+            "source",
+            "--adapter",
+            "codex",
+        ],
+    )
+    .await;
+    let result = cli(
+        &server,
+        &[
+            "handoff",
+            "--from-thread",
+            thread["thread_id"].as_str().unwrap(),
+            "--to-tui",
+            "--node",
+            "local",
+            "--adapter",
+            "custom_acp:demo",
+            "brief",
+        ],
+    )
+    .await;
+    assert_eq!(result["requires_manual_copy"], true);
+    let path = result["brief_path"].as_str().unwrap();
+    assert!(path.starts_with("handoff-briefs/"));
+    assert!(
+        std::fs::read_to_string(server.dir.path().join(path))
+            .unwrap()
+            .contains("brief")
+    );
+    cli(
+        &server,
+        &[
+            "pty",
+            "kill",
+            result["to_pty_id"].as_str().unwrap(),
+            "--node",
+            "local",
+        ],
+    )
+    .await;
+}

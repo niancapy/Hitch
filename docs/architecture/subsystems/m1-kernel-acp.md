@@ -21,7 +21,7 @@ applies_to:
 
 ## 进程、注册表与会话
 
-托管进程在应用槽位环境后统一移除 `HITCH_CLI_TOKEN`。Stdio ACP、Pi RPC、引擎探测和模型目录进程还会清掉独立 MCP 票据并设置 `HITCH_AGENT_CONTEXT=1`。持有 Agent 标记或会话令牌的进程只能读命令指南、查看版本与帮助，或以专用工具令牌运行 `tool-proxy`。主人命令在打开运行文件、数据库和读取正文前拒绝这些会话。
+托管进程在应用槽位环境后统一移除 `HITCH_CLI_TOKEN`。Stdio ACP、Pi RPC、引擎探测和模型目录进程还会清掉独立 MCP 票据并设置 `HITCH_AGENT_CONTEXT=1`。Agent TUI 启动器过滤 `HITCH_*` 槽位变量，故会话租约另设 `HITCHD_AGENT_CONTEXT=1`，不影响人工 Shell。持有 Agent 标记或会话令牌的进程只能读命令指南、查看版本与帮助，或以专用工具令牌运行 `tool-proxy`。主人命令在打开运行文件、数据库和读取正文前拒绝这些会话。
 
 - [ManagedChild](../../../crates/hitchd-acp/src/process_cage/mod.rs) 托管探针和引擎。Unix 为独立进程组启动[监护进程](../../../crates/hitchd-acp/src/process_cage/unix.rs)。Linux、BSD 等用 `pipe2(O_CLOEXEC)` 创建控制管道。macOS 等用进程级读写锁隔离管道创建及 `FD_CLOEXEC` 设置（写锁）与派生引擎（读锁）。若父进程被 `SIGKILL` 等异常终止，监护进程从控制管道读到 EOF，向进程组发送 `SIGTERM`，宽限期后再发 `SIGKILL`。Windows 默认隐藏窗口，挂起创建、绑定 JobObject 后再恢复主线程。
 - [NodeAgentRegistry](../../../crates/hitchd-acp/src/registry.rs) 在目标节点核对版本，同目录临时文件同步并原子替换成功后才发布新配置。新会话通过 `acquire_session` 检查开关，已有租约保留原启动配置。

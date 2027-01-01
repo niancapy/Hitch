@@ -74,6 +74,7 @@ async fn start() -> ExitCode {
 fn restricted() -> bool {
     [
         "HITCH_AGENT_CONTEXT",
+        "HITCHD_AGENT_CONTEXT",
         "HITCH_TOOL_BROKER_TOKEN",
         "HITCH_BROKER_TOKEN",
         "HITCH_WORKER_TOKEN",
