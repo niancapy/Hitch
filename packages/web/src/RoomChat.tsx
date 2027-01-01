@@ -149,7 +149,7 @@ export function RoomChat({ room, gateway, sync, refresh, toggle, show, draft, up
         }}
         onKeyDown={e => {
           if (e.nativeEvent.isComposing || sending) return;
-          if (expanded && e.key === "Escape") {
+          if (expanded && (e.key === "Escape" || (!options.length && e.key === "Enter"))) {
             e.preventDefault();
             e.stopPropagation();
             setCaret(null);
@@ -161,7 +161,7 @@ export function RoomChat({ room, gateway, sync, refresh, toggle, show, draft, up
             } else insert(options[selected]!.slug);
           } else if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
-            void send();
+            if (!e.repeat) void send();
           } else if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) setCaret(null);
         }} onClick={() => setCaret(null)} />
       <div className="row">

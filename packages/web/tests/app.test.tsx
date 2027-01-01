@@ -4180,7 +4180,7 @@ it("Rooms fills every gap after the first empty history was confirmed", async ()
 it("Rooms distinguishes reserved and ambiguous handles from selectable single-member mentions", async () => {
   const group = { ...room, members: [scribe, { ...author, slug: "scribe" },
     { ...author, member_id: "broadcast", slug: "all" }, { ...author, member_id: "reserved", slug: "everyone" }] };
-  await mountRooms({ "group.list": [group], "group.get": group });
+  const { calls } = await mountRooms({ "group.list": [group], "group.get": group, "group.post_message": new Error("Unexpected broadcast") });
   await click("打开群聊 校对组");
   typeIn("群消息", "@");
   const choices = within(screen.getByRole("listbox")).getAllByRole("option");
@@ -4189,6 +4189,12 @@ it("Rooms distinguishes reserved and ambiguous handles from selectable single-me
     expect.stringContaining("DevBox"), expect.stringContaining("本机"),
   ]);
   expect(choices.filter(el => el.textContent?.includes("全员保留词"))).toHaveLength(2);
+  typeIn("群消息", "@everyone");
+  const input = screen.getByLabelText<HTMLTextAreaElement>("群消息");
+  await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
+  expect(calls.filter(c => c.method === "group.post_message")).toEqual([]);
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(input.value).toBe("@everyone");
   typeIn("群消息", "@sc");
   expect(screen.getByRole("listbox").textContent).toContain("同名");
   fireEvent.keyDown(screen.getByLabelText("群消息"), { key: "Escape" });
