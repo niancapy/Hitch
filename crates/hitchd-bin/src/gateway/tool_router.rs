@@ -38,6 +38,8 @@ enum Tool {
     },
     MindWrite(MindOperation),
     MsgSend {
+        #[serde(default)]
+        message_kind: GroupMessageKind,
         targets: Vec<Target>,
         text: String,
         #[serde(default)]
@@ -149,7 +151,7 @@ impl BotToolRouter {
             scope: Mutex::new(scope),
             loaded: Mutex::default(),
         });
-        let broker = BotToolBroker::start(depth, router.clone())
+        let broker = BotToolBroker::start(depth, Arc::new(RoomTools(router.clone())))
             .await
             .map_err(internal)?;
         Ok(Some((broker, router)))
@@ -204,6 +206,7 @@ impl BotToolRouter {
         {
             return Err(DENIED);
         }
+        let proposal_origin = || state.tool_proposal_origin(thread_id).map_err(|_| DENIED);
         match tool {
             Tool::MindRead {
                 target,
@@ -289,13 +292,22 @@ impl BotToolRouter {
                         Ok(json!({"bots":bots}))
                     }
                     ("bot_factory", "propose_bot_draft") => {
-                        let mut draft: BotProposeDraftParams = serde_json::from_value(payload).map_err(|_| INVALID)?;
+                        let mut draft: BotProposeDraftParams =
+                            if payload.get("host_node_id").is_some() {
+                                serde_json::from_value(payload).map_err(|_| INVALID)?
+                            } else {
+                                state
+                                    .prepare_bot_draft(
+                                        serde_json::from_value(payload).map_err(|_| INVALID)?,
+                                    )
+                                    .map_err(|_| INVALID)?
+                            };
                         state.validate_draft(&mut draft)?;
                         state.propose(InboxItem::BotDraftConfirm {
-                            proposal_id: ProposalId(uuid::Uuid::now_v7().to_string()),
+                            proposal_id: proposal_origin()?.0,
                             proposer_bot_id: Some(id.clone()),
                             thread_id: thread_id.clone(),
-                            draft,
+                            draft: Box::new(draft),
                             created_at_ms: super::now_ms(),
                         })
                     }
@@ -330,6 +342,7 @@ impl BotToolRouter {
                             )
                             .map_err(|_| DENIED)?;
                         }
+                        let (proposal_id, _) = proposal_origin()?;
                         let (draft, plan) = state
                             .scan_takeover(
                                 id,
@@ -354,7 +367,7 @@ impl BotToolRouter {
                         }
                         state.propose_with_draft(
                             InboxItem::TakeoverConfirm {
-                                proposal_id: ProposalId(uuid::Uuid::now_v7().to_string()),
+                                proposal_id,
                                 bot_id: id.clone(),
                                 thread_id: thread_id.clone(),
                                 plan,
@@ -363,8 +376,28 @@ impl BotToolRouter {
                             Some(&draft),
                         )
                     }
-                    ("group_admin", "group_list" | "group_members" | "group_history") => {
-                        Err(DISABLED)
+                    ("group_admin", "group_list") if payload == json!({}) => {
+                        state.require_bots().map_err(|_| DENIED)?;
+                        let mut groups = state.rooms(None).map_err(|_| "group_lookup_failed")?;
+                        groups.retain(|g| super::groups::member_host(g, &id.0, &bot.host_node_id));
+                        Ok(json!({"groups":groups}))
+                    }
+                    ("group_admin", "group_members" | "group_history") => {
+                        state.require_bots().map_err(|_| DENIED)?;
+                        let mut p: GroupListMessagesParams =
+                            serde_json::from_value(payload).map_err(|_| INVALID)?;
+                        if action == "group_members" {
+                            let g = state.group(&p.group_id).map_err(|_| DENIED)?;
+                            if !super::groups::member_host(&g, &id.0, &bot.host_node_id) {
+                                return Err(DENIED);
+                            }
+                            return Ok(json!({"members":g.members}));
+                        }
+                        p.limit = Some(p.limit.unwrap_or(20).clamp(1, 50));
+                        let messages = state
+                            .room_messages(p, Some(id))
+                            .map_err(|e| if e.code == 403 { DENIED } else { INVALID })?;
+                        Ok(json!({"messages":messages}))
                     }
                     _ => Err(INVALID),
                 }
@@ -433,18 +466,16 @@ impl BotToolRouter {
                 {
                     return Err(INVALID);
                 }
-                let proposal_id = ProposalId(uuid::Uuid::now_v7().to_string());
-                let group_turn = state
-                    .active_turn(&state.thread(thread_id).map_err(|_| DENIED)?)
-                    .filter(|turn| {
-                        scope.mind_access_mode == BotMindAccessMode::ReadOnly
-                            && state
-                                .group_turns
-                                .lock()
-                                .unwrap()
-                                .get(turn)
-                                .is_some_and(|chain| chain.is_group)
-                    });
+                let (proposal_id, active) = proposal_origin()?;
+                let group_turn = active.filter(|turn| {
+                    scope.mind_access_mode == BotMindAccessMode::ReadOnly
+                        && state
+                            .group_turns
+                            .lock()
+                            .unwrap()
+                            .get(turn)
+                            .is_some_and(|chain| chain.is_group)
+                });
                 let result = state.propose(InboxItem::DecisionGate {
                     proposal_id: proposal_id.clone(),
                     bot_id: id.clone(),
@@ -470,11 +501,19 @@ impl BotToolRouter {
                 targets,
                 text,
                 mentions,
+                message_kind,
             } => {
                 let thread = state.thread(thread_id).map_err(|_| DENIED)?;
                 let turn = state.active_turn(&thread).ok_or("no_active_turn")?;
                 state
-                    .send_messages(&bot, thread_id, turn, targets, text, mentions)
+                    .send_messages(
+                        &bot,
+                        thread_id,
+                        turn,
+                        targets,
+                        text,
+                        (mentions, message_kind),
+                    )
                     .await
             }
         }
@@ -483,7 +522,7 @@ impl BotToolRouter {
     fn guide(pack: &str) -> ToolResult {
         let empty = json!({"type":"object","properties":{},"additionalProperties":false});
         let mut actions = json!({});
-        let mut pending = json!({});
+        let pending = json!({});
         let string = json!({"type":"string","minLength":1});
         let object = |properties: Value, required: &[&str]| {
             json!({
@@ -494,11 +533,14 @@ impl BotToolRouter {
         let guide = match pack {
             "bot_factory" => {
                 actions = json!({"hosts_summary":empty,"bots_summary":empty});
-                let binding = object(json!({
-                    "node_id":string, "local_path":string,
-                    "workspace_strategy":{"enum":["git_worktree","read_only","in_place_exclusive"]}
-                }), &["node_id", "local_path"]);
-                actions["propose_bot_draft"] = object(
+                let binding = object(
+                    json!({
+                        "node_id":string, "local_path":string,
+                        "workspace_strategy":{"enum":["git_worktree","read_only","in_place_exclusive"]}
+                    }),
+                    &["node_id", "local_path"],
+                );
+                let full = object(
                     json!({
                         "name": string, "host_node_id": string, "default_profile": string,
                         "suggested_bot_id":string, "project_id":string, "project_name":string,
@@ -508,7 +550,16 @@ impl BotToolRouter {
                     }),
                     &["name", "host_node_id", "default_profile", "bindings", "soul_md"],
                 );
-                "Query hosts_summary with {}. Propose a bot on this host with paired device paths. Supply project_id or a new project_name. Wait for owner confirmation."
+                let compact = object(
+                    json!({
+                        "name":string,"description":string,"slug":string,"soul":string,
+                        "adapter":full["properties"]["default_adapter"], "model":string,"effort":string,
+                        "project_id":string, "mount_id":string, "visible_nodes":{"type":"array","items":string}
+                    }),
+                    &["name"],
+                );
+                actions["propose_bot_draft"] = json!({"oneOf":[full,compact]});
+                "Propose a bot on this host with a name or a full draft. Creation always requires owner confirmation."
             }
             "takeover" => {
                 actions["inspect_candidate"] =
@@ -527,15 +578,15 @@ impl BotToolRouter {
                 "Inspect visible nodes first. Propose paths for this bot only, grouped by Git origin. Optional project_id must match the scan. Wait for owner approval."
             }
             "group_admin" => {
-                pending["group_list"] = empty;
-                pending["group_members"] = object(json!({"group_id":string}), &["group_id"]);
-                pending["group_history"] = object(
+                actions["group_list"] = empty;
+                actions["group_members"] = object(json!({"group_id":string}), &["group_id"]);
+                actions["group_history"] = object(
                     json!({
-                        "group_id":string, "after_message_id":string
+                        "group_id":string, "after_message_id":string,"limit":{"type":"integer","minimum":1,"maximum":50}
                     }),
                     &["group_id"],
                 );
-                "Group listing, membership and history are reserved for Wave 3."
+                "Read your own groups, current members and redacted message history."
             }
             _ => return Err(INVALID),
         };
@@ -635,11 +686,34 @@ impl BotToolHandler for BotToolRouter {
         };
         let result = match self.route(&state, tool).await {
             Ok(value) => value,
+            Err(DENIED) => json!({"error":DENIED,"code":403}),
             Err(DISABLED) => {
                 json!({"error":DISABLED,"message":"Reserved for a later wave. No action was taken."})
             }
             Err(code) => json!({"error":code}),
         };
         state.redactor.redact_json(&result)
+    }
+}
+
+// Extend the shared seven-tool catalog only for resident Bot sessions.
+struct RoomTools(Arc<BotToolRouter>);
+#[async_trait]
+impl BotToolHandler for RoomTools {
+    fn tools(&self) -> Value {
+        let mut catalog = self.0.tools();
+        for tool in catalog["tools"].as_array_mut().unwrap() {
+            if tool["name"] == "msg_send" {
+                tool["description"] =
+                    json!("Send text to user_dm, bot_dm or group. Group status never wakes a bot.");
+                let fields = &mut tool["inputSchema"]["properties"];
+                fields["message_kind"] = json!({"enum":["message","question","handoff","status"]});
+                fields["mentions"] = json!({"type":"array","items":{"type":"string"}});
+            }
+        }
+        catalog
+    }
+    async fn call(&self, name: &str, arguments: Value) -> Value {
+        self.0.call(name, arguments).await
     }
 }

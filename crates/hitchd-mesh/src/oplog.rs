@@ -350,6 +350,10 @@ fn append(
             return Ok(false);
         }
     }
+    // A room ID cannot be reused. Its tombstone wins even over a later offline rename.
+    if op.entity_kind == "bot_group" && op.op_action == "delete" {
+        return project(db, op, receiving_node.is_some());
+    }
     if db.prepare_cached(
         "SELECT 1 FROM mesh_oplog WHERE (hlc_physical_ms,hlc_logical,actor_node_id) > (?1,?2,?3)
          AND entity_kind=?4 AND entity_id=?5",
@@ -364,11 +368,29 @@ fn append(
 // enforced by the `mesh_oplog` HLC check in `append()` before `project()` runs.
 fn project(db: &Connection, op: &MeshOpRecord, allow_unknown_entity: bool) -> Result<bool> {
     let key = op.hlc.canonical_key();
-    if op.entity_kind == "bot_group_member" {
+    if matches!(
+        op.entity_kind.as_str(),
+        "bot_group_member" | "bot_group_mute"
+    ) {
         let obj = op.payload_json.as_object().ok_or(OplogError::InvalidOp)?;
         let group = req_str(obj, "group_id")?;
         let kind = req_enum_str::<hitchd_protocol::GroupMemberKind>(obj, "member_kind")?;
         let member = req_str(obj, "member_id")?;
+        if op.entity_kind == "bot_group_mute" {
+            let join = req_str(obj, "last_hlc_key")?;
+            if op.entity_id != serde_json::to_string(&(group, kind, member, join))?
+                || op.op_action != "upsert"
+                || kind != "bot"
+            {
+                return Err(OplogError::InvalidOp);
+            }
+            let muted = obj["muted"].as_bool().ok_or(OplogError::InvalidOp)?;
+            return Ok(db.execute(
+                "UPDATE bot_group_members SET muted=? WHERE group_id=? AND member_kind=?
+                AND member_id=? AND last_hlc_key=? AND deleted=0",
+                params![muted, group, kind, member, join],
+            )? == 1);
+        }
         if op.entity_id != serde_json::to_string(&(group, kind, member))?
             || member.trim().is_empty()
         {
@@ -388,17 +410,28 @@ fn project(db: &Connection, op: &MeshOpRecord, allow_unknown_entity: bool) -> Re
             return Err(OplogError::InvalidOp);
         }
         let joined = group_time(obj, "joined_at_ms")?;
-        let muted = opt_bool_int(obj, "muted", 0)?;
+        // A second actor's mute may arrive before the join it observed.
+        let muted = db
+            .query_row(
+                "SELECT json_extract(payload_json,'$.muted') FROM mesh_oplog
+             WHERE entity_kind='bot_group_mute' AND entity_id=?
+             ORDER BY hlc_physical_ms DESC,hlc_logical DESC,actor_node_id DESC LIMIT 1",
+                [serde_json::to_string(&(group, kind, member, &key))?],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(opt_bool_int(obj, "muted", 0)?);
+        let slug = opt_str(obj, "slug")?;
         return Ok(db.execute(
-            "INSERT INTO bot_group_members(group_id,member_kind,member_id,bot_host_node_id,muted,joined_at_ms,last_hlc_key)
-             VALUES(?1,?2,?3,?4,?5,?6,?7)
+            "INSERT INTO bot_group_members(group_id,member_kind,member_id,bot_host_node_id,muted,joined_at_ms,last_hlc_key,slug)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
              ON CONFLICT(group_id,member_kind,member_id) DO UPDATE SET
-                bot_host_node_id=excluded.bot_host_node_id,muted=excluded.muted,joined_at_ms=excluded.joined_at_ms,
+                slug=excluded.slug,bot_host_node_id=excluded.bot_host_node_id,muted=excluded.muted,joined_at_ms=excluded.joined_at_ms,
                 last_hlc_key=excluded.last_hlc_key,deleted=0 WHERE last_hlc_key < ?7",
-            params![group,kind,member,host,muted,joined,key],
+            params![group,kind,member,host,muted,joined,key,slug],
         )? == 1);
     }
-    if op.op_action == "delete" {
+    if op.op_action == "delete" && op.entity_kind != "bot_group" {
         return project_delete(db, op, &key, allow_unknown_entity);
     }
     let obj = op.payload_json.as_object().ok_or(OplogError::InvalidOp)?;
@@ -407,13 +440,26 @@ fn project(db: &Connection, op: &MeshOpRecord, allow_unknown_entity: bool) -> Re
             let name = req_str(obj, "name")?;
             let description = opt_str(obj, "description")?.unwrap_or_default();
             let created = group_time(obj, "created_at_ms")?;
+            let mode = opt_enum_str::<hitchd_protocol::GroupReplyMode>(obj, "reply_mode", "all")?;
+            let default = opt_str(obj, "default_bot_id")?;
+            let limit = opt_u32(obj, "max_root_turns", 12)?;
+            let paused = opt_bool_int(obj, "paused", 0)?;
+            let hold = opt_str(obj, "hold_id")?.unwrap_or_default();
+            if name.trim().is_empty()
+                || limit == 0
+                || (mode == "default_bot" && default.is_none_or(str::is_empty))
+            {
+                return Err(OplogError::InvalidOp);
+            }
             Ok(db.execute(
-                "INSERT INTO bot_groups(group_id,name,description,created_at_ms,last_hlc_key)
-                 VALUES(?1,?2,?3,?4,?5)
+                "INSERT INTO bot_groups(group_id,name,description,created_at_ms,last_hlc_key,reply_mode,default_bot_id,max_root_turns,paused,hold_id,deleted)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
                  ON CONFLICT(group_id) DO UPDATE SET name=excluded.name,description=excluded.description,
-                    created_at_ms=excluded.created_at_ms,last_hlc_key=excluded.last_hlc_key,deleted=0
-                 WHERE last_hlc_key < ?5",
-                params![op.entity_id,name,description,created,key],
+                    reply_mode=excluded.reply_mode,default_bot_id=excluded.default_bot_id,
+                    max_root_turns=excluded.max_root_turns,paused=excluded.paused,hold_id=excluded.hold_id,
+                    created_at_ms=excluded.created_at_ms,last_hlc_key=excluded.last_hlc_key,deleted=excluded.deleted
+                 WHERE (deleted=0 AND excluded.deleted=1) OR (deleted=excluded.deleted AND last_hlc_key < ?5)",
+                params![op.entity_id,name,description,created,key,mode,default,limit,paused,hold,op.op_action=="delete"],
             )? == 1)
         }
         "project" => {
@@ -699,7 +745,6 @@ fn project_delete(
             let (table, id, flag) = match kind {
                 "project" => ("projects", "project_id", "deleted=1"),
                 "mount" => ("project_mounts", "mount_id", "deleted=1"),
-                "bot_group" => ("bot_groups", "group_id", "deleted=1"),
                 "bot" => ("bots", "bot_id", "deleted=1"),
                 "bot_binding" => ("bot_device_bindings", "binding_id", "deleted=1"),
                 "takeover" => ("project_takeovers", "takeover_id", "active=0"),

@@ -15,10 +15,14 @@ async fn worker_mcp_stdio_scopes_catalog_and_denies_nested_spawn() {
     config.agents.codex.enabled = true;
     config.agents.codex.binary_path = Some(dir.path().join("missing-cli").display().to_string());
     config.save_atomic(&home).unwrap();
+    let ticket = uuid::Uuid::new_v4().to_string();
+    let grant = dir.path().join(format!("worker-mcp-catalog-{ticket}"));
+    std::fs::write(&grant, []).unwrap();
     let mut child = ManagedChild::spawn(
         ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
             .cwd(dir.path())
             .env("HITCH_HOME", dir.path())
+            .env("HITCH_WORKER_MCP_TICKET", ticket)
             .env("PI_CODING_AGENT_DIR", dir.path().join("pi"))
             .args([
                 "worker-mcp",
@@ -67,6 +71,7 @@ async fn worker_mcp_stdio_scopes_catalog_and_denies_nested_spawn() {
         .lines()
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
+    assert!(!grant.exists());
     assert_eq!(messages.len(), 4);
     assert_eq!(messages[0]["result"]["serverInfo"]["name"], "worker-mcp");
     assert_eq!(messages[1]["result"]["tools"].as_array().unwrap().len(), 6);
@@ -550,4 +555,132 @@ async fn promote_watch_runs_watchdog_promotion_and_validates_flags() {
     })
     .await
     .expect("launchd job survived daemon exit");
+}
+
+#[tokio::test]
+async fn native_hitch_forwards_literal_arguments_streams_and_status() {
+    use hitchd_acp::process_cage::ManagedChild;
+    use std::{env::consts::EXE_SUFFIX, fs};
+    use tokio::io::AsyncWriteExt;
+    let shim = Path::new(env!("CARGO_BIN_EXE_hitch"));
+    let daemon = Path::new(env!("CARGO_BIN_EXE_hitchd"));
+    assert!(fs::metadata(shim).unwrap().len() * 10 < fs::metadata(daemon).unwrap().len());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let version = spawn_and_capture(
+        ManagedCommandSpec::new(shim)
+            .cwd(root)
+            .env("HITCH_HOME", root)
+            .arg("--version"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8(version.stdout).unwrap().trim(),
+        concat!("hitch ", env!("CARGO_PKG_VERSION"))
+    );
+
+    let nested = spawn_and_capture(
+        ManagedCommandSpec::new(shim)
+            .cwd(root)
+            .env("HITCH_HOME", root)
+            .env("HITCH_CLI_AS_HITCH", "1")
+            .arg("--version"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(nested.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&nested.stderr).contains("recursive"));
+
+    // A native argv reader also exercises Windows quoting without a shell or a script interpreter.
+    let bin = root.join("CLI with spaces");
+    fs::create_dir(&bin).unwrap();
+    let entry = bin.join(format!("hitch{EXE_SUFFIX}"));
+    fs::copy(shim, &entry).unwrap();
+    fs::write(
+        root.join("probe.rs"),
+        r#"
+        fn main() {
+            assert_eq!(std::env::var("HITCH_CLI_AS_HITCH").unwrap(), "1");
+            eprint!("{}", std::io::read_to_string(std::io::stdin()).unwrap());
+            print!("{}", std::env::args().skip(1).collect::<Vec<_>>().join("\0"));
+            std::process::exit(37);
+        }
+    "#,
+    )
+    .unwrap();
+    let target = root.join(format!("hitchd{EXE_SUFFIX}"));
+    let build = spawn_and_capture(
+        ManagedCommandSpec::new("rustc")
+            .cwd(root)
+            .args(["probe.rs", "-o"])
+            .arg(&target),
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let args = [
+        "& echo PWNED",
+        "|",
+        "<",
+        "> injected",
+        "^",
+        r#"\""#,
+        "%PATH%",
+        "two words",
+        "",
+        "尾巴 \\",
+        r#"{"x":"a & b","v":"\""}"#,
+    ];
+    for parent in [true, false] {
+        if !parent {
+            fs::rename(&target, bin.join(target.file_name().unwrap())).unwrap();
+        }
+        let mut child =
+            ManagedChild::spawn(ManagedCommandSpec::new(&entry).cwd(root).args(args)).unwrap();
+        let mut stdin = child.take_stdin().unwrap();
+        stdin.write_all(b"from stdin").await.unwrap();
+        drop(stdin);
+        let out = child
+            .wait_with_output_timeout(Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(out.status.code(), Some(37));
+        assert_eq!(out.stderr, b"from stdin");
+        assert_eq!(out.stdout, args.join("\0").as_bytes());
+        assert!(!root.join("injected").exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_hitch_rejects_recursive_links_and_propagates_signals() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let shim = root.join("hitch");
+    let daemon = root.join("hitchd");
+    std::fs::copy(env!("CARGO_BIN_EXE_hitch"), &shim).unwrap();
+    symlink("hitch", &daemon).unwrap();
+    let run = || {
+        spawn_and_capture(
+            ManagedCommandSpec::new(&shim).cwd(root),
+            Duration::from_secs(5),
+        )
+    };
+    let error = run().await.unwrap();
+    assert_eq!(error.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&error.stderr).contains("recursive"));
+    std::fs::remove_file(&daemon).unwrap();
+    std::fs::write(&daemon, "#!/bin/sh\nkill -TERM $$\n").unwrap();
+    std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(run().await.unwrap().status.code(), Some(143));
 }

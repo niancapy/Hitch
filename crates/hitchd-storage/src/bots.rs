@@ -1,14 +1,14 @@
 use crate::{Result, Storage, StorageError, threads::label};
 use hitchd_protocol::{
-    AdapterKind, BindingId, BotDeviceBinding, BotId, BotRecord, MountId, NodeId, ProfileId,
-    ProjectId, ProjectTakeover, TakeoverId, ThreadId, WorkspaceStrategyKind,
+    AdapterKind, BindingId, BotDetails, BotDeviceBinding, BotId, BotRecord, MountId, NodeId,
+    ProfileId, ProjectId, ProjectTakeover, TakeoverId, ThreadId, WorkspaceStrategyKind,
 };
 use rusqlite::{Row, TransactionBehavior, params};
 use serde_json::Value;
 
 const BOTS: &str = "SELECT bot_id, name, host_node_id, visible_nodes, default_profile,
     soul_sha256, memory_sha256, home_thread_id, sleep_status, last_active_at_ms,
-    last_hlc_key, deleted
+    last_hlc_key, deleted, slug, description, default_adapter, default_model, default_effort
     FROM bots WHERE deleted = 0";
 
 const TAKEOVERS: &str = "SELECT takeover_id, project_id, bot_id, role, autonomy_mode,
@@ -136,6 +136,69 @@ impl Storage {
             .prepare(&format!("{BOTS} ORDER BY name ASC, bot_id ASC"))?
             .query_and_then([], bot_row)?
             .collect()
+    }
+
+    pub fn bot_thread_host(&self, thread: &ThreadId) -> Result<Option<NodeId>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .db()?
+            .query_row(
+                "SELECT host_node_id FROM bots WHERE home_thread_id=? AND deleted=0",
+                [&thread.0],
+                |r| Ok(NodeId(r.get(0)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn bot_details(&self, id: Option<&BotId>) -> Result<Vec<BotDetails>> {
+        self.db()?
+            .prepare(&format!(
+                "{BOTS} AND (?1 IS NULL OR bot_id=?1) ORDER BY name, bot_id"
+            ))?
+            .query_and_then([id.map(|id| &id.0)], |row| {
+                Ok(BotDetails {
+                    record: bot_row(row)?,
+                    slug: row.get(12)?,
+                    description: row.get(13)?,
+                    default_adapter: row
+                        .get::<_, Option<String>>(14)?
+                        .map(crate::parse_adapter_slot)
+                        .transpose()?,
+                    default_model: row.get(15)?,
+                    default_effort: row.get(16)?,
+                })
+            })?
+            .collect()
+    }
+
+    pub fn save_bot_defaults(
+        tx: &rusqlite::Transaction<'_>,
+        bot: &BotDetails,
+        change_adapter: bool,
+    ) -> Result<()> {
+        let record = &bot.record;
+        let adapter = bot
+            .default_adapter
+            .as_ref()
+            .map(crate::adapter_slot)
+            .transpose()?;
+        if tx.execute("UPDATE bots SET slug=?1,description=?2,default_adapter=?3,default_model=?4,default_effort=?5
+            WHERE bot_id=?6 AND host_node_id=?7 AND deleted=0", params![
+            bot.slug, bot.description, adapter, bot.default_model, bot.default_effort, record.bot_id.0, record.host_node_id.0
+        ])? != 1 {
+            return Err(StorageError::BotNotFound);
+        }
+        if change_adapter && let (Some(thread), Some(slot)) = (&record.home_thread_id, adapter) {
+            let changed = tx.execute(
+                "UPDATE threads SET adapter_slot=?1 WHERE thread_id=?2 AND bot_id=?3
+                 AND thread_kind='bot_home' AND origin_node_id=?4",
+                params![slot, thread.0, record.bot_id.0, record.host_node_id.0],
+            )?;
+            if changed != 1 {
+                return Err(StorageError::ThreadNotFound);
+            }
+        }
+        Ok(())
     }
 
     pub fn delete_bot(&self, id: &BotId) -> Result<bool> {

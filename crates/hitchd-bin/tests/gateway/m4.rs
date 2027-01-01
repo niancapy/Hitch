@@ -589,10 +589,14 @@ async fn mcp_process_replies_and_releases_during_wait() {
     use hitchd_acp::process_cage::{ManagedChild, ManagedCommandSpec};
     use tokio::io::{AsyncBufReadExt, BufReader};
     let dir = fixture(false);
+    let ticket = uuid::Uuid::new_v4().to_string();
+    let grant = dir.path().join(format!("worker-mcp-{ticket}"));
+    std::fs::write(&grant, []).unwrap();
     let mut child = ManagedChild::spawn(
         ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
             .cwd(dir.path())
             .env("HITCH_HOME", dir.path())
+            .env("HITCH_WORKER_MCP_TICKET", ticket)
             .args(["worker-mcp"]),
     )
     .unwrap();
@@ -623,6 +627,7 @@ async fn mcp_process_replies_and_releases_during_wait() {
         "worker_spawn",
         json!({"prompt":"ask","adapter":{"slot":"codex"}})
     );
+    assert!(!grant.exists());
     let asking_id = &asking["run_id"];
     let question = call!(
         "worker_wait",

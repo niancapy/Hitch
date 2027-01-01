@@ -54,12 +54,17 @@ pub(super) fn mesh_call(call: RpcCall) -> RpcResult<RpcCall> {
     }
 }
 
+pub(super) fn room_step(value: Value) -> RpcResult<RpcCall> {
+    Ok(RpcCall::MeshHandoff(encode(Step::RoomV1(value))?))
+}
+
 pub(super) fn worker_step(value: Value) -> RpcResult<RpcCall> {
     Ok(RpcCall::MeshHandoff(encode(Step::WorkerV1(value))?))
 }
 
 #[derive(Serialize, Deserialize)]
 enum Step {
+    RoomV1(Value),
     WorkerV1(Value),
     GuardedMountWorker(Value),
     ParentV1(Value),
@@ -688,6 +693,7 @@ impl GatewayState {
             return Err(error(403, "Invalid handoff controller"));
         }
         match serde_json::from_value(value).map_err(|_| invalid())? {
+            Step::RoomV1(command) => self.room_control(peer, command).await,
             Step::ParentV1(command) => {
                 let call = serde_json::from_value(command).map_err(|_| invalid())?;
                 if !matches!(call, RpcCall::OrchestratorTasksList(_) | RpcCall::OrchestratorHoldSet(_) | RpcCall::OrchestratorGateResolve(_) | RpcCall::OrchestratorTaskCancel(_)) {

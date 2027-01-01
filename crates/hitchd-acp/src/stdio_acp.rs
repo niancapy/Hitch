@@ -516,6 +516,7 @@ impl StdioAcpEndpoint {
             None
         };
         spec.env_remove.extend_from_slice(&registry.env_remove);
+        spec = spec.agent();
         let name = command_name(std::path::Path::new(&spec.program));
         let mut child =
             ManagedChild::spawn(spec).map_err(|e| AcpError::Startup(format!("{name}: {e}")))?;

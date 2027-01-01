@@ -16,6 +16,7 @@ mod redaction;
 mod threads;
 mod workers;
 
+pub use groups::{GroupDelivery, GroupDeliveryPage};
 pub use hitchd_protocol::ThreadId;
 pub use lody::CapabilityCacheUpsertOutcome;
 pub use pty::{PtySessionRecord, PtySessionStatus, PtySessionType};
@@ -82,6 +83,12 @@ pub enum StorageError {
     WorkerQuestionConflict,
     #[error("mount lease epoch is negative")]
     InvalidLeaseEpoch,
+    #[error("version or request conflict")]
+    Conflict,
+    #[error("invalid planning parameters")]
+    InvalidPlan,
+    #[error("planning record not found")]
+    PlanNotFound,
     #[error("storage mutex poisoned")]
     Poisoned,
     #[error(transparent)]

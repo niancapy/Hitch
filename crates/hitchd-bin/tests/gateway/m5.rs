@@ -401,7 +401,7 @@ async fn remote_mount_chat_rechecks_authority_before_grant_and_cancel() {
 }
 
 // Terminate each test link separately so we can drop one snapshot without disconnecting.
-async fn paired_router(local: &Server, remote: &Server) -> Arc<hitchd_mesh::relay::MeshRouter> {
+pub(super) async fn paired_router(local: &Server, remote: &Server) -> Arc<hitchd_mesh::relay::MeshRouter> {
     use hitchd_mesh::{identity::NodeIdentity, peer_store::PeerTrustStore, relay::MeshRouter};
     let home = HitchHomePaths::new(local.dir.path());
     let identity = Arc::new(NodeIdentity::load_or_generate(&home).unwrap());
@@ -632,6 +632,17 @@ async fn remote_mount_chat_timeout_and_bad_list_are_isolated() {
     let mut forged = thread.clone();
     forged.thread_id = bad.clone();
     forged.origin_node_id = router.node_id().clone();
+    for field in ["thread_id", "origin_node_id"] {
+        send(&mut ws, "thread.set_model", json!({
+            "thread_id":bad,"adapter":{"slot":"codex"},"model":"model"
+        })).await;
+        let (request, reply) = next_request().await;
+        assert!(matches!(request, RpcCall::ThreadSetModel(_)));
+        let mut swapped = json!(forged);
+        swapped[field] = json!(thread)[field].clone();
+        reply.send(swapped).unwrap();
+        assert_eq!(next(&mut ws).await["error"]["code"], 403, "{field}");
+    }
     for page in [json!({"invalid":true}), json!([forged, thread])] {
         send(&mut ws, "thread.list", json!({})).await;
         let (request, reply) = next_request().await;
@@ -1052,6 +1063,11 @@ async fn cross_node_mounts_fencing_lease_and_stale_epoch_rejection() {
         fs::read_to_string(dst_dir.join("app.rs")).unwrap(),
         "pub fn v() -> u32 { 2 }\n"
     );
+    fs::write(src_dir.join("app.rs"), "pub fn v() -> u32 { 3 }\n").unwrap();
+    let synced = super::cli_workspace::cli(&a,&["workspace","sync","--node",&b.node,
+        "--source-mount","mnt-src-a","--target-mount","mnt-win-b","--epoch","2"]).await;
+    assert_eq!(synced["changed_paths"],json!(["app.rs"]));
+    assert_eq!(fs::read_to_string(dst_dir.join("app.rs")).unwrap(),"pub fn v() -> u32 { 3 }\n");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2953,7 +2969,64 @@ async fn pty_remove_and_thread_delete_reject_valid_bot_dispatch() {
         .unwrap();
     host.state.verify_incoming_bot_token(&token, None).unwrap();
     let node = NodeId(host.node.clone());
+    let rpc = |method: &str, params: Value| {
+        serde_json::from_value(json!({"method":method,"params":params})).unwrap()
+    };
     for call in [
+        rpc(
+            "node.settings_patch",
+            json!({"target_node_id":node,"expected_revision":1,"patch":{"display_name":"hijacked"}}),
+        ),
+        rpc(
+            "node.builtin_pi_providers_put",
+            json!({"target_node_id":node,"expected_revision":1,"providers":[],"api_keys":{}}),
+        ),
+        rpc(
+            "node.self_upgrade",
+            json!({"target_node_id":node,"source":"missing"}),
+        ),
+        rpc(
+            "pty.spawn",
+            json!({"target_node_id":node,"session_kind":{"kind":"plain_shell"},"initial_cols":80,"initial_rows":24,"create_new_worktree":false}),
+        ),
+        rpc("pty.kill", json!({"target_node_id":node,"pty_id":"target"})),
+        rpc(
+            "pty.export_excerpt",
+            json!({"target_node_id":node,"pty_id":"target"}),
+        ),
+        rpc(
+            "bot.create",
+            json!({"name":"illegal","target_node_id":node}),
+        ),
+        rpc("bot.update", json!({"bot":"bot","name":"illegal"})),
+        rpc("group.goal_get", json!({"group_id":"g"})),
+        rpc("group.task_list", json!({"group_id":"g"})),
+        rpc("bot.routine_list", json!({"bot":"bot"})),
+        rpc("bot.routine_get", json!({"bot":"bot","routine_id":"r"})),
+        rpc("group.goal_set", json!({"group_id":"g","goal_md":"x","expected_revision":0,"request_id":"illegal"})),
+        rpc("group.task_add", json!({"group_id":"g","title":"x","expected_revision":0,"request_id":"illegal"})),
+        rpc("bot.routine_run", json!({"bot":"bot","routine_id":"r","request_id":"illegal"})),
+        rpc("bot.routine_create", json!({"bot":"bot","name":"x","prompt":"x","schedule_kind":"every","schedule_expr":"60","request_id":"illegal"})),
+        rpc(
+            "bot.send",
+            json!({"bot":"bot","mode":"ask","text":"illegal"}),
+        ),
+        rpc("bot.memory_search", json!({"bot":"bot","query":"illegal"})),
+        rpc(
+            "bot.memory_forget",
+            json!({"bot":"bot","fact_or_topic":"illegal"}),
+        ),
+        rpc("hosts.relay_configure", json!({"enabled":false})),
+        rpc("hosts.advertise_link_create", json!({"bind_addr":""})),
+        rpc("hosts.ssh_scan_config", json!({})),
+        rpc(
+            "inbox.resolve_permission",
+            json!({"target_node_id":node,"request_id":"approval","decision":"allow_once"}),
+        ),
+        rpc(
+            "workspace.handoff",
+            json!({"source":{"kind":"chat","thread_id":"target"},"target_kind":"chat"}),
+        ),
         RpcCall::PtyRemove(PtyRemoveParams {
             pty_id: PtySessionId("target".into()),
             target_node_id: Some(node.clone()),
@@ -2971,6 +3044,7 @@ async fn pty_remove_and_thread_delete_reject_valid_bot_dispatch() {
             .await
             .unwrap_err();
         assert_eq!(rejected.code, 403, "{rejected:?}");
+        assert_eq!(rejected.message, "Method not allowed for bot_dispatch");
     }
 }
 
@@ -3125,4 +3199,94 @@ async fn pty_remove_retries_a_lost_hint_until_acknowledged() {
     })
     .await
     .expect("missing sync after acknowledgement");
+}
+
+#[tokio::test]
+async fn bot_dispatch_rejects_mixed_actions() {
+    use hitchd_mesh::transport::MeshFrame;
+
+    let (caller, host) = (bot_node().await, bot_node().await);
+    let router = paired_router(&caller, &host).await;
+    let response = call(
+        &mut caller.connect().await,
+        "bot.upsert",
+        json!({
+            "bot_id":"mixed","name":"Bot","host_node_id":caller.node,
+            "visible_nodes":[caller.node,host.node],"default_profile":"profile"
+        }),
+    )
+    .await;
+    assert_eq!(response["result"]["bot_id"], "mixed", "{response}");
+    let token = caller
+        .state
+        .issue_bot_token(&BotId("mixed".into()), None, 60_000)
+        .unwrap();
+    host.state.verify_incoming_bot_token(&token, None).unwrap();
+    let mut frames = router.subscribe();
+    router.route_binary_stream(&NodeId(host.node.clone()), MeshFrame::Event(json!({
+        "bot_dispatch":{"request_id":"mixed-request","bot_id":"mixed","token":token,
+        "bot_dm":{},"call":{"method":"node.agents_probe","params":{"target_node_id":host.node}}}
+    }))).unwrap();
+    let error = timeout(Duration::from_secs(4), async {
+        loop {
+            let (_, frame) = frames.recv().await.unwrap();
+            if let MeshFrame::Event(msg) = frame
+                && msg["bot_dispatch_reply"]["request_id"] == "mixed-request"
+            {
+                break msg["bot_dispatch_reply"]["error"].clone();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(error["code"], 403, "{error}");
+    assert_eq!(error["message"], "Ambiguous bot dispatch");
+}
+
+#[tokio::test]
+async fn cli_settled_write_failure_is_not_retryable_after_reconnect() {
+    use hitchd_acp::process_cage::{ManagedCommandSpec, spawn_and_capture};
+    let (caller, peer) = (node().await, node().await);
+    let mut ws = caller.connect().await;
+    let (thread, _) = mount_remote_chat(&caller, &mut ws, &peer).await;
+    let dir = peer.shutdown().await;
+    wait_until(|| async {
+        let hosts = call(&mut caller.connect().await, "hosts.list", json!({})).await;
+        hosts["result"]["servers"][0]["online"] == false
+    })
+    .await;
+    let attempt = async |key: &str| {
+        let command = ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+            .env("HITCH_HOME", caller.dir.path())
+            .args([
+                "thread",
+                "delete",
+                &thread.thread_id.0,
+                "--request-id",
+                key,
+                "--json",
+            ]);
+        let output = spawn_and_capture(command, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["request_id"], key);
+        assert_eq!(result["error"]["code"], "NODE_OFFLINE", "{result}");
+        result
+    };
+    let key = uuid::Uuid::new_v4().to_string();
+    let failure = attempt(&key).await;
+    let state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap();
+    let peer = Server::bind(dir, state).await;
+    pair(&mut ws, &peer).await;
+    assert_eq!(attempt(&key).await, failure);
+    assert!(
+        peer.hub
+            .storage
+            .get_thread(&thread.thread_id)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(failure["error"]["retryable"], false);
 }

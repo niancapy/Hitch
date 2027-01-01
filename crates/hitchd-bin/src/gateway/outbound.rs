@@ -6,12 +6,9 @@ use super::{
     tool_router::Target,
 };
 use async_trait::async_trait;
-use hitchd_orchestrator::{
-    channels::{
-        ChannelRegistry, DeliveryContext, DeliveryReceipt, OutboundChannelAdapter,
-        OutboundChannelKind as Channel, OutboundMessage, OutboundTarget,
-    },
-    group_chat::MAX_GROUP_BOT_CHAIN,
+use hitchd_orchestrator::channels::{
+    ChannelRegistry, DeliveryContext, DeliveryReceipt, OutboundChannelAdapter,
+    OutboundChannelKind as Channel, OutboundMessage, OutboundTarget,
 };
 use hitchd_protocol::*;
 use serde::{Deserialize, Serialize};
@@ -25,14 +22,38 @@ const MAX_TEXT_BYTES: usize = 16_384;
 #[serde(deny_unknown_fields)]
 pub(super) struct BotDm {
     recipient: BotId,
+    #[serde(default)]
+    message_kind: GroupMessageKind,
+    #[serde(default)]
+    root: Option<super::groups::Root>,
     text: String,
     chain_depth: u8,
+    delegation_chain: Vec<String>,
+}
+
+impl BotDm {
+    fn validate_chain(&self, sender: &BotId) -> RpcResult<()> {
+        let chain = &self.delegation_chain;
+        if self.chain_depth > 3
+            || chain.len() != usize::from(self.chain_depth)
+            || chain.last() != Some(&sender.0)
+            || chain.contains(&self.recipient.0)
+            || chain
+                .iter()
+                .enumerate()
+                .any(|(i, id)| id.is_empty() || chain[..i].contains(id))
+        {
+            return Err(error(403, "Invalid or recursive bot delegation"));
+        }
+        Ok(())
+    }
 }
 
 struct Builtin {
     state: Arc<GatewayState>,
     turn: TurnId,
     channel: Channel,
+    message_kind: GroupMessageKind,
 }
 
 #[async_trait]
@@ -55,33 +76,48 @@ impl OutboundChannelAdapter for Builtin {
         let sender = BotId(ctx.sender_bot_id.clone());
         let id = || target_id.unwrap().to_owned();
         let result = match self.channel {
-            Channel::UserDm => self
-                .state
-                .hub
-                .append(
-                    &thread,
-                    &self.turn,
-                    ThreadEventKind::AssistantDelta,
-                    &json!({"text":msg.text, "channel":"user_dm"}),
-                )
-                .map(|e| e.seq.to_string())
-                .map_err(internal),
+            Channel::UserDm => {
+                // An explicit message to the owner has its own public identity.
+                let turn = if super::groups::room_scope(&self.turn).is_some() {
+                    TurnId(Uuid::new_v4().to_string())
+                } else {
+                    self.turn.clone()
+                };
+                self.state
+                    .hub
+                    .append(
+                        &thread,
+                        &turn,
+                        ThreadEventKind::AssistantDelta,
+                        &json!({"text":msg.text, "channel":"user_dm"}),
+                    )
+                    .map(|e| e.seq.to_string())
+                    .map_err(internal)
+            }
             Channel::Group => self
                 .state
                 .post_group_message(
                     GroupPostMessageParams {
                         group_id: GroupId(id()),
                         message_id: None,
+                        request_id: None,
+                        message_kind: Some(self.message_kind),
                         body_md: msg.text.clone(),
                         mentions: Some(msg.mentions.clone()),
                         reply_to_id: msg.reply_to.clone().map(GroupMessageId),
                     },
                     Some((&sender, &self.turn)),
                 )
-                .map(|m| m.message_id.0),
+                .map(|m| m.message.message_id.0),
             Channel::BotDm => {
                 self.state
-                    .send_bot_dm(&sender, BotId(id()), &self.turn, &msg.text)
+                    .send_bot_dm(
+                        &sender,
+                        BotId(id()),
+                        &self.turn,
+                        &msg.text,
+                        self.message_kind,
+                    )
                     .await
             }
             Channel::External => unreachable!(),
@@ -111,7 +147,7 @@ impl GatewayState {
         turn: TurnId,
         targets: Vec<Target>,
         text: String,
-        mentions: Vec<String>,
+        (mentions, message_kind): (Vec<String>, GroupMessageKind),
     ) -> Result<Value, &'static str> {
         if targets.len() > hitchd_orchestrator::channels::MAX_DISPATCH_TARGETS
             || text.trim().is_empty()
@@ -140,6 +176,7 @@ impl GatewayState {
             registry.register(Arc::new(Builtin {
                 state: self.clone(),
                 turn: turn.clone(),
+                message_kind,
                 channel,
             }));
         }
@@ -181,17 +218,28 @@ impl GatewayState {
         recipient: BotId,
         turn: &TurnId,
         text: &str,
+        message_kind: GroupMessageKind,
     ) -> RpcResult<String> {
         let target = self
             .bots
             .get_bot(&recipient)
             .map_err(|_| invalid())?
             .ok_or_else(|| error(404, "Unknown bot"))?;
+        let (chain_depth, delegation_chain) = self.next_bot_hop(sender, turn)?;
         let dm = BotDm {
+            root: self
+                .group_turns
+                .lock()
+                .unwrap()
+                .get(turn)
+                .and_then(|t| t.root.clone()),
+            message_kind,
+            delegation_chain,
             recipient,
             text: text.into(),
-            chain_depth: self.next_bot_depth(turn)?,
+            chain_depth,
         };
+        dm.validate_chain(sender)?;
         let local = self.mesh.identity.node_id();
         let reply = if &target.host_node_id == local {
             self.receive_bot_dm(local, sender, dm)?
@@ -216,12 +264,10 @@ impl GatewayState {
         dm: BotDm,
     ) -> RpcResult<Value> {
         self.require_bots()?;
-        if dm.text.trim().is_empty()
-            || dm.text.len() > MAX_TEXT_BYTES
-            || !(1..=MAX_GROUP_BOT_CHAIN).contains(&dm.chain_depth)
-        {
+        if dm.text.trim().is_empty() || dm.text.len() > MAX_TEXT_BYTES {
             return Err(invalid());
         }
+        dm.validate_chain(sender)?;
         let denied = || error(403, "Invalid Bot DM scope");
         let source = self
             .bots
@@ -248,13 +294,59 @@ impl GatewayState {
         {
             return Err(denied());
         }
-        let turn = TurnId(Uuid::new_v4().to_string());
-        let event = self.hub.append(&thread_id,&turn,ThreadEventKind::UserMessage,
-            &json!({"channel":"bot_dm","sender_id":sender,"chain_depth":dm.chain_depth,"text":self.redactor.redact_str(&dm.text)}))
+        let turn = dm.root.as_ref().map_or_else(
+            || TurnId(Uuid::new_v4().to_string()),
+            |root| {
+                TurnId(format!(
+                    "room_dm-{}_{}",
+                    hex::encode(&root.group_id.0),
+                    Uuid::new_v4()
+                ))
+            },
+        );
+        let event_thread = self.hub.turn_thread(&thread, &turn).map_err(internal)?;
+        let event = self.hub.append(&event_thread,&turn,ThreadEventKind::UserMessage,
+            &json!({"channel":"bot_dm","message_kind":dm.message_kind,"sender_id":sender,"chain_depth":dm.chain_depth,"delegation_chain":dm.delegation_chain,"text":self.redactor.redact_str(&dm.text)}))
             .map_err(internal)?;
-        if dm.chain_depth < MAX_GROUP_BOT_CHAIN {
-            self.schedule_bot_wake(dm.recipient, BotWake::Direct(event, dm.chain_depth));
+        if dm.message_kind == GroupMessageKind::Status {
+            return Ok(json!(turn));
         }
+        self.schedule_bot_wake(
+            dm.recipient,
+            BotWake::Direct(
+                Box::new(event),
+                dm.chain_depth,
+                dm.delegation_chain,
+                dm.root,
+            ),
+        );
         Ok(json!(turn))
+    }
+}
+
+#[test]
+fn delegation_chain_has_exact_depth_and_authenticated_tail() {
+    let sender = BotId("c".into());
+    let check = |chain: &[&str], depth, target: &str| {
+        BotDm {
+            recipient: BotId(target.into()),
+            root: None,
+            message_kind: GroupMessageKind::Message,
+            text: "question".into(),
+            chain_depth: depth,
+            delegation_chain: chain.iter().map(|s| s.to_string()).collect(),
+        }
+        .validate_chain(&sender)
+    };
+    check(&["a", "b", "c"], 3, "d").unwrap();
+    for (chain, depth, target) in [
+        (&["x", "a", "b", "c"][..], 4, "d"),
+        (&["b", "c"], 3, "d"),
+        (&["b", "b", "c"], 3, "d"),
+        (&["a", "b", "c"], 3, "a"),
+        (&["a", "b"], 2, "d"),
+        (&[], 0, "d"),
+    ] {
+        assert_eq!(check(chain, depth, target).unwrap_err().code, 403);
     }
 }

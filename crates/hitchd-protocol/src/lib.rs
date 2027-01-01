@@ -2,6 +2,8 @@
 mod bots;
 mod ecosystem;
 mod groups;
+mod planning;
+pub use planning::*;
 pub mod inspect;
 mod lody;
 mod node;

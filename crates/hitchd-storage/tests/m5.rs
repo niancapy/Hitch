@@ -37,7 +37,7 @@ fn migration_0005_upgrades_v4_idempotently_and_preserves_legacy_bots() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        15
+        18
     );
     let idx_count: i64 = db
         .query_row(
@@ -391,7 +391,7 @@ fn v8_to_v9_idempotent_upgrade_and_bot_device_bindings_crud() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        15
+        18
     );
     let (primary_project_id, bot_kind): (Option<String>, String) = db
         .query_row(
@@ -473,4 +473,48 @@ fn v8_to_v9_idempotent_upgrade_and_bot_device_bindings_crud() {
     );
     storage.upsert_bot_device_binding(&dup).unwrap();
     assert!(storage.get_bot_device_binding(&dup.binding_id).unwrap().is_some());
+}
+
+#[test]
+fn v15_bot_upgrade_preserves_legacy_and_enforces_active_host_handles() {
+    let dir = tempdir().unwrap();
+    let db = Connection::open(dir.path().join("state.sqlite")).unwrap();
+    for sql in &migrations::MIGRATIONS[..15] {
+        db.execute_batch(sql).unwrap();
+    }
+    db.execute_batch("PRAGMA user_version=15;
+        INSERT INTO bots(bot_id,name,host_node_id,visible_nodes,default_profile,last_hlc_key,home_thread_id)
+        VALUES('legacy','Old','a','[]','p','stamp','home'),('next','New','a','[]','p','next',NULL)").unwrap();
+    for _ in 0..2 {
+        let storage = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+        let legacy = storage
+            .bot_details(Some(&BotId("legacy".into())))
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(legacy.record.home_thread_id, Some(ThreadId("home".into())));
+        assert_eq!(legacy.record.last_hlc_key, "stamp");
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+                .unwrap(),
+            18
+        );
+    }
+    assert!(
+        db.execute("UPDATE bots SET slug='Bad/slug' WHERE bot_id='legacy'", [])
+            .is_err()
+    );
+    db.execute("UPDATE bots SET slug='alpha' WHERE bot_id='legacy'", [])
+        .unwrap();
+    assert!(
+        db.execute("UPDATE bots SET slug='alpha' WHERE bot_id='next'", [])
+            .is_err()
+    );
+    db.execute("UPDATE bots SET deleted=1 WHERE bot_id='legacy'", [])
+        .unwrap();
+    assert_eq!(
+        db.execute("UPDATE bots SET slug='alpha' WHERE bot_id='next'", [])
+            .unwrap(),
+        1
+    );
 }

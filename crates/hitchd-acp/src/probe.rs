@@ -89,6 +89,7 @@ impl ProbeCommandRunner for DefaultProbeRunner {
         limit: Duration,
     ) -> io::Result<ProbeCommandOutput> {
         let mut spec = ManagedCommandSpec::new(program.path)
+            .agent()
             .args(args.iter().copied())
             .stdin(StdioMode::Null);
         if let Some(path_env) = program.path_env {

@@ -1082,3 +1082,40 @@ async fn handoff_refuses_custom_acp_without_tui() {
         Err(PtyError::Invalid(message)) if message.contains("TUI"))
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_tui_drops_inherited_control_credentials() {
+    use hitchd_acp::process_cage::{ManagedCommandSpec, spawn_and_capture};
+    if std::env::var_os("HITCH_TUI_FIXTURE").is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        // ManagedChild itself scrubs owner tokens. Inject only into the isolated launcher fixture.
+        let spec = ManagedCommandSpec::new("/usr/bin/env")
+            .env("HITCH_TUI_FIXTURE", "1")
+            .env("HOME", dir.path())
+            .env("HITCH_HOME", dir.path())
+            .args([
+                "HITCH_CLI_TOKEN=fixture",
+                "HITCH_WORKER_MCP_TICKET=fixture",
+                "HITCH_TOOL_BROKER_TOKEN=fixture",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "agent_tui_drops_inherited_control_credentials"]);
+        let report = spawn_and_capture(spec, Duration::from_secs(20))
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&report.stdout);
+        assert!(
+            report.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        return;
+    }
+    assert!(std::env::var_os("HITCH_CLI_TOKEN").is_some());
+    let f = Fixture::new(|_, _| {});
+    let req=f.request(r#"console.log("scope", ["HITCH_CLI_TOKEN","HITCH_WORKER_MCP_TICKET","HITCH_TOOL_BROKER_TOKEN"].some(k=>k in process.env), process.env.HITCH_AGENT_CONTEXT, "ready");setInterval(()=>{},1000)"#);
+    let id = f.manager.spawn(req, "A").await.unwrap().pty_id;
+    let output = f.until(&id, "ready").await;
+    f.manager.kill(&id).await.unwrap();
+    assert!(output.contains("scope false 1 ready"), "{output}");
+}

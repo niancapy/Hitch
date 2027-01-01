@@ -20,6 +20,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 fs.writeFileSync('started', String(process.pid));
 assert.equal(process.env.MOCK_API_TOKEN, 'fixture-only');
+assert.equal(process.env.HITCH_AGENT_CONTEXT, '1');
+assert.equal(process.env.HITCH_CLI_TOKEN, undefined);
+assert.equal(process.env.HITCH_WORKER_MCP_TICKET, undefined);
 const args = ['slot arg', 'session arg'];
 if (process.env.OMP_APPROVAL) {
     const dir = process.argv.at(-1);
@@ -350,6 +353,9 @@ fn fixture(
         args: vec!["slot arg".into()],
         extra_env: [
             ("MOCK_API_TOKEN".into(), "fixture-only".into()),
+            ("HITCH_CLI_TOKEN".into(), "fixture-only".into()),
+            ("HITCH_WORKER_MCP_TICKET".into(), "fixture-only".into()),
+            ("HITCH_AGENT_CONTEXT".into(), "0".into()),
             ("AUTO".into(), (mode == PermissionMode::Auto).to_string()),
             (
                 "AGY_FULL".into(),

@@ -198,6 +198,7 @@ impl GatewayState {
         if self.authorize_parent(parent).is_err() {
             return;
         }
+        self.linked_goals_changed(parent);
         let event = OrchestratorUpdatedNotification {
             parent_thread_id: parent.clone(),
             origin_node_id: self.mesh.identity.node_id().clone(),

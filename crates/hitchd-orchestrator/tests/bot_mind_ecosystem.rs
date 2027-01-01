@@ -322,3 +322,49 @@ fn progressive_context_enforces_individual_utf8_budgets() {
         "最新记录"
     );
 }
+
+#[test]
+fn forgotten_fact_cannot_return_via_replacement_or_topic() {
+    let (_dir, store, bot) = fixture();
+    let fact = "prefer green tea";
+    store.remember(&bot, fact, false).unwrap();
+    store.forget(&bot, "green", "obsolete").unwrap();
+    assert!(matches!(
+        store.put_mind_with_access(&bot, None, Some(fact), ReadWrite),
+        Err(BotMindError::ForgottenFactBlocked { .. })
+    ));
+    assert!(matches!(
+        store.write_topic_with_access(&bot, "drinks", fact, ReadWrite),
+        Err(BotMindError::ForgottenFactBlocked { .. })
+    ));
+}
+
+#[test]
+fn search_is_scoped_redacted_and_covers_topic_and_mistake_details() {
+    let (_dir, store, bot) = fixture();
+    store.write_topic(&bot, "testing", "Use toolkit").unwrap();
+    store.record_mistake(&bot, mistake("M-100")).unwrap();
+    let root = store.ensure_bot_dir(&bot).unwrap();
+    fs::write(
+        root.join("memory/testing.md"),
+        "Use toolkit sk-fixture123456",
+    )
+    .unwrap();
+    let hits = store.search(&bot, "TOOLKIT").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, "memory/testing.md");
+    assert!(!hits[0].snippet.contains("fixture"));
+    let hits = store.search(&bot, "编译失败").unwrap();
+    assert!(hits.iter().any(|h| h.path == "MISTAKES.md"));
+    let details = store.search(&bot, "第二行").unwrap();
+    assert!(details.iter().any(|h| h.path == "memory/mistakes/m-100.md"));
+    store.forget(&bot, "M-100", "obsolete").unwrap();
+    assert!(matches!(
+        store.record_mistake(&bot, mistake("M-101")),
+        Err(BotMindError::ForgottenFactBlocked { .. })
+    ));
+    store.write_topic(&bot, "testing", "Use toolkit").unwrap();
+    store.forget(&bot, "testing", "outdated").unwrap();
+    assert!(store.search(&bot, "toolkit").unwrap().is_empty());
+    assert!(store.write_topic(&bot, "new", "Use toolkit").is_err());
+}

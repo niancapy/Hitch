@@ -23,7 +23,7 @@ use tokio::{
 pub(super) const MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;
 const MAX_REQUEST_SIZE: usize = 4 * 1024 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
-const PAGE_SIZE: usize = 100;
+pub(super) const PAGE_SIZE: usize = 100;
 const BULK_THRESHOLD: usize = 128 * 1024;
 
 fn encode_frame(value: &impl serde::Serialize) -> Result<String, ()> {
@@ -39,6 +39,14 @@ fn outbound_limit_includes_json_encoding() {
     let text = "x".repeat(MAX_FRAME_SIZE - 2);
     assert_eq!(encode_frame(&text).unwrap().len(), MAX_FRAME_SIZE);
     assert!(encode_frame(&(text + "x")).is_err());
+}
+
+fn group_notification(event: Result<RpcEvent, broadcast::error::RecvError>) -> Result<Message, ()> {
+    notification(match event {
+        Ok(event) => event,
+        Err(broadcast::error::RecvError::Lagged(_)) => RpcEvent::GroupResync(GroupListParams {}),
+        Err(broadcast::error::RecvError::Closed) => return Err(()),
+    })
 }
 
 pub(super) fn notification(event: RpcEvent) -> Result<Message, ()> {
@@ -276,11 +284,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                     continue;
                 }
                 event = group_updates.recv() => {
-                    match event {
-                        Ok(event) => out.high_priority_tx.send(Some(notification(event)?)).await.map_err(|_| ())?,
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(broadcast::error::RecvError::Closed) => return Err(()),
-                    }
+                    out.high_priority_tx.send(Some(group_notification(event)?)).await.map_err(|_| ())?;
                     continue;
                 }
                 event = bot_updates.recv() => {
@@ -393,7 +397,19 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
             }
             let out = out.clone();
             let state = state.clone();
+            let keyed = (!notification && value.get("request_id").is_some()).then(|| value.clone());
             let call = rpc::parse(value, &state);
+            let receipt = if let Some(request) = keyed.filter(|_| call.is_ok()) {
+                match state.requests.begin(&request) {
+                    Ok(receipt) => Some(receipt),
+                    Err(reply) => {
+                        out.reply(id, reply).await?;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             if let Ok(rpc::Call::Unsubscribe(key)) = call {
                 if let Some(task) = subscriptions.remove(&key) {
                     task.abort();
@@ -446,6 +462,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                     .send(pty::Command::Rpc(
                         (!notification).then_some(id),
                         Box::new(call),
+                        receipt,
                     ))
                     .await
                     .map_err(|_| ())?;
@@ -473,6 +490,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                         Ok(rpc::Call::Unsubscribe(_)) => unreachable!(),
                         Err(e) => Err(e),
                     };
+                    super::requests::finish(receipt, &result);
                     if notification {
                         return Ok(());
                     }
@@ -507,6 +525,9 @@ pub(super) async fn history(
     thread: &ThreadId,
     cursor: u64,
 ) -> RpcResult<Vec<ThreadEvent>> {
+    if thread.0.starts_with("consult_") {
+        return state.consult_history(thread, cursor);
+    }
     let id = thread.clone();
     let hub = state.hub.clone();
     tokio::task::spawn_blocking(move || hub.history(&id, cursor, PAGE_SIZE))
@@ -526,6 +547,9 @@ async fn page(
         let more = events.len() == PAGE_SIZE;
         return Ok((events, more));
     };
+    if !thread.0.starts_with("chat_") {
+        state.require_bot_peer(owner)?;
+    }
     let call = RpcCall::ThreadSubscribe(ThreadSubscribeParams {
         thread_id: thread.clone(),
         after_seq: cursor,
@@ -549,11 +573,21 @@ async fn subscribe(
     params: ThreadSubscribeParams,
 ) -> Result<(), ()> {
     let thread = params.thread_id;
+    if let Err(e) = super::events::require_public_thread(&thread) {
+        return out.reply(id, Err(e)).await;
+    }
     let mut cursor = params.after_seq;
-    let owner = state.chat_owner(&thread);
+    let owner = match state.chat_owner(&thread) {
+        Some(node) => Some(node),
+        None => match state.remote_bot_thread(&thread) {
+            Ok(node) => node,
+            Err(e) => return out.reply(id, Err(e)).await,
+        },
+    };
     let mut changes = state.mesh.chat_changes.subscribe();
     let mut live = state.hub.subscribe(&thread);
     if owner.is_none()
+        && !thread.0.starts_with("consult_")
         && let Err(e) = state.thread(&thread)
     {
         return out.reply(id, Err(e)).await;
@@ -575,9 +609,15 @@ async fn subscribe(
         cursor = event.seq;
         initial.push(value);
     }
-    replay.drain(..initial.len());
     out.reply(id, Ok(Value::Array(initial))).await?;
     loop {
+        let consult_done = thread.0.starts_with("consult_")
+            && replay.last().is_some_and(|e| {
+                matches!(
+                    e.event_kind,
+                    ThreadEventKind::TurnCompleted | ThreadEventKind::TurnFailed
+                )
+            });
         for event in replay.drain(..) {
             if event.seq <= cursor {
                 continue;
@@ -590,6 +630,9 @@ async fn subscribe(
                 .await
                 .map_err(|_| ())?;
             cursor = seq;
+        }
+        if consult_done {
+            return Ok(());
         }
         if more {
             match page(&state, &thread, owner.as_ref(), cursor).await {
@@ -605,14 +648,31 @@ async fn subscribe(
                     state.thread_deleted(node, &thread);
                     return Ok(());
                 }
-                // The initial RPC has already replied. Retry from the same cursor on
-                // the next hint or poll without closing unrelated subscriptions.
+                Err(e) if e.code == 403 || thread.0.starts_with("consult_") && e.code == 404 => {
+                    // Lost access ends this subscription without invalidating other controllers.
+                    let end = ThreadDeletedNotification {
+                        origin_node_id: owner
+                            .unwrap_or_else(|| state.mesh.identity.node_id().clone()),
+                        thread_id: thread,
+                    };
+                    return out
+                        .high_priority_tx
+                        .send(Some(notification(RpcEvent::ThreadDeleted(end))?))
+                        .await
+                        .map_err(|_| ());
+                }
+                // Retry transient failures from the same cursor on the next hint or poll.
                 Err(e) if owner.is_some() => {
                     eprintln!("Remote chat replay unavailable ({})", e.code);
                     more = false;
                 }
                 Err(_) => return Err(()),
             }
+            continue;
+        }
+        if thread.0.starts_with("consult_") || (owner.is_some() && !thread.0.starts_with("chat_")) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            more = true;
             continue;
         }
         if let Some(owner) = &owner {
@@ -634,4 +694,21 @@ async fn subscribe(
             Err(broadcast::error::RecvError::Closed) => return Ok(()),
         }
     }
+}
+
+#[tokio::test]
+async fn rooms_slow_subscriber_is_told_to_resync() {
+    let (sender, mut pending) = broadcast::channel(1);
+    for _ in 0..2 {
+        sender.send(RpcEvent::GroupUpdated(serde_json::from_value(json!({
+            "group_id":"g","name":"G","description":"","deleted":false,"members":[],"created_at_ms":1,"last_hlc_key":"a"
+        })).unwrap())).unwrap();
+    }
+    let Message::Text(text) = group_notification(pending.recv().await).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["method"],
+        "event.group_resync"
+    );
 }

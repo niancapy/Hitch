@@ -1,7 +1,7 @@
 use super::*;
 use std::fs;
 
-async fn node_with_tui() -> Server {
+pub(super) async fn node_with_tui() -> Server {
     let dir = tempfile::tempdir().unwrap();
     let home = HitchHomePaths::new(dir.path());
     let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
@@ -19,7 +19,7 @@ async fn node_with_tui() -> Server {
     Server::bind(dir, state).await
 }
 
-async fn mount(node: &Server, id: &str) {
+pub(super) async fn mount(node: &Server, id: &str) {
     let root = node.dir.path().join(id);
     m5::init_git_repo(&root);
     register_mount(node, id, &root).await;

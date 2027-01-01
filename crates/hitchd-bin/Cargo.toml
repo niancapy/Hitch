@@ -1,5 +1,6 @@
 [package]
 name = "hitchd-bin"
+default-run = "hitchd"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +9,10 @@ license-file.workspace = true
 [[bin]]
 name = "hitchd"
 path = "src/main.rs"
+
+[[bin]]
+name = "hitch"
+path = "src/hitch_shim.rs"
 
 [dependencies]
 async-trait = "0.1"

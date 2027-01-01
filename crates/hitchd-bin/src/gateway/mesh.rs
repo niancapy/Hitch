@@ -251,6 +251,19 @@ impl GatewayState {
                 }
                 encode(result)
             }
+            RpcCall::ThreadSetModel(params) => {
+                let call = RpcCall::ThreadSetModel(params.clone());
+                let reply = self.mesh.request(target, id, call).await?;
+                let thread: ThreadSummary = serde_json::from_value(reply).map_err(internal)?;
+                let scope = chat::prefix(self.mesh.identity.node_id(), target);
+                if !chat::owned_by(&thread, &scope, target)
+                    || thread.thread_id != params.thread_id
+                    || thread.adapter != params.adapter
+                {
+                    return Err(error(403, "remote model response outside requested thread"));
+                }
+                encode(thread)
+            }
             RpcCall::ThreadCreate(params) => {
                 let call = RpcCall::ThreadCreate(params.clone());
                 let reply = self.mesh.request(target, id, call).await?;
@@ -321,7 +334,7 @@ impl GatewayState {
         {
             return Err(denied());
         }
-        self.dispatch_prompt(p, BotMindAccessMode::ReadOnly).await
+        self.dispatch_prompt(p, BotMindAccessMode::ReadOnly, None).await
     }
 
     pub(super) async fn incoming(
@@ -332,7 +345,21 @@ impl GatewayState {
     ) -> RpcResult<Value> {
         self.local(&route.target_node_id)?;
         self.check_bot_call(&call)?;
-        // Only a read-only, origin-scoped page may cross the group RPC boundary.
+        if super::bot_owner::handles(&call) || super::planning::room_id(&call).is_some() {
+            if !(route.is_direct() || route.is_origin_verified()) {
+                return Err(error(403, "Unverified bot controller"));
+            }
+            self.require_bot_peer(&route.origin_node_id)?;
+            if let Some(id) = super::planning::room_id(&call) {
+                return self
+                    .dispatch_goal(id.clone(), call, Some(&route.origin_node_id))
+                    .await;
+            }
+            return self
+                .dispatch_owner_bot(call, Some(&route.origin_node_id))
+                .await;
+        }
+        // Message sync is restricted to the authenticated origin.
         if let RpcCall::GroupSyncSince(p) = call {
             if !(route.is_direct() || route.is_origin_verified()) {
                 return Err(error(403, "Unverified group sync"));
@@ -390,27 +417,7 @@ impl GatewayState {
             }
             RpcCall::MountLeaseAcquire(_)
             | RpcCall::MountLeaseRenew(_)
-            | RpcCall::MountLeaseRelease(_) => {
-                self.dispatch_mount_lease(call, Some(&route)).await
-            }
-            // External / cross-subject requests may inspect mind documents & Git history,
-            // but are physically restricted to `BotMindAccessMode::ReadOnly` for any mutation.
-            RpcCall::BotMindGet(p) => {
-                encode(self.bots.get_mind(&p.bot_id).map_err(super::lody::lody_bot_error)?)
-            }
-            RpcCall::BotMindHistory(p) => encode(self.lody_bot_mind_history(p).await?),
-            RpcCall::BotMindPut(p) => {
-                encode(
-                    self.lody_bot_mind_put_with_access(p, BotMindAccessMode::ReadOnly)
-                        .await?,
-                )
-            }
-            RpcCall::BotMindRollback(p) => {
-                encode(
-                    self.lody_bot_mind_rollback_with_access(p, BotMindAccessMode::ReadOnly)
-                        .await?,
-                )
-            }
+            | RpcCall::MountLeaseRelease(_) => self.dispatch_mount_lease(call, Some(&route)).await,
             _ => self.dispatch(call).await,
         }
     }

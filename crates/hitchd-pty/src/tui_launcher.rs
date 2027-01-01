@@ -274,6 +274,17 @@ pub(super) fn launch(
                     _ => cmd.args(["--effort", effort]),
                 }
             }
+            // The TUI is an agent, even when its parent was launched from an owner shell.
+            cmd.env_remove("HITCH_CLI_TOKEN");
+            cmd.env_remove("HITCH_WORKER_MCP_TICKET");
+            for key in [
+                "HITCH_TOOL_BROKER_TOKEN",
+                "HITCH_TOOL_BROKER_URL", "HITCH_BROKER_TOKEN", "HITCH_BROKER_URL",
+                "HITCH_SESSION_TOKEN", "HITCH_WORKER_TOKEN", "HITCH_BOARD_TOKEN", "HITCH_BOT_TOKEN",
+            ] {
+                cmd.env_remove(key);
+            }
+            cmd.env("HITCH_AGENT_CONTEXT", "1");
             cmd.args(extra_args);
             (cmd, display_program)
         }

@@ -25,7 +25,7 @@ fn groups_migrate_and_reopen() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            15
+            18
         );
         assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE name IN
             ('bot_groups','bot_group_members','bot_group_messages','idx_group_messages_group_time')", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
@@ -88,4 +88,52 @@ fn group_messages_ignore_retries_and_use_a_scoped_composite_cursor() {
         )
         .unwrap();
     assert_eq!(count, 3);
+}
+
+#[test]
+fn group_delivery_roundtrips_legacy_and_multihop_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.sqlite");
+    let group = GroupId("g".into());
+    let mut msg:BotGroupMessage=serde_json::from_value(json!({
+        "message_id":"second","group_id":"g","sender_kind":"bot","sender_id":"beta","sender_name":"B",
+        "body_md":"question","mentions":["gamma"],"chain_depth":2,"origin_node_id":"source","created_at_ms":2
+    })).unwrap();
+    {
+        let store = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO bot_groups(group_id,name,created_at_ms) VALUES ('g','Team',0)",
+            )
+            .unwrap();
+        let mut first = msg.clone();
+        first.message_id = GroupMessageId("first".into());
+        first.created_at_ms = 1;
+        first.chain_depth = 1;
+        assert!(store.insert_group_message(&mut first).unwrap());
+        assert!(
+            store
+                .insert_group_delivery(&mut msg, &["alpha".into(), "beta".into()])
+                .unwrap()
+        );
+        assert!(
+            !store
+                .insert_group_delivery(&mut msg, &["other".into(), "beta".into()])
+                .unwrap()
+        );
+    }
+    let store = Storage::open(dir.path(), SecretRedactor::default()).unwrap();
+    let page = store
+        .group_deliveries_since(&group, None, 10, Some(&NodeId("source".into())))
+        .unwrap();
+    assert_eq!(page.messages[0].message.mentions, ["gamma"]);
+    assert_eq!(page.messages[1].delegation_chain, ["alpha", "beta"]);
+    assert_eq!(
+        store
+            .group_messages_since(&group, None, 10, None)
+            .unwrap()
+            .messages[1],
+        msg
+    );
 }

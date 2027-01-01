@@ -2,4 +2,4 @@
 import type { GroupId } from "./GroupId";
 import type { GroupMemberKind } from "./GroupMemberKind";
 
-export type GroupRemoveMemberParams = { group_id: GroupId, member_kind: GroupMemberKind, member_id: string, };
+export type GroupRemoveMemberParams = { group_id: GroupId, bot_id?: string, slug?: string, member_kind?: GroupMemberKind, member_id?: string, };

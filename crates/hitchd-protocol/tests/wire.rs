@@ -499,3 +499,98 @@ fn worker_gate_expiry_is_a_safe_integer_in_both_directions() {
         assert!(to_value(gate).is_err());
     }
 }
+
+#[test]
+fn owner_bot_routes_survive_wire_roundtrip() {
+    for (method, params) in [
+        ("bot.list", json!({"target_node_id":"B"})),
+        (
+            "bot.create",
+            json!({"name":"Code","target_node_id":"B","adapter":{"slot":"codex"},"offer":true}),
+        ),
+        ("bot.update", json!({"bot":"@code","description":"reviews"})),
+        (
+            "bot.send",
+            json!({"bot":"code","mode":"consult","text":"check","request_id":"r"}),
+        ),
+        ("bot.memory_search", json!({"bot":"b","query":"topic"})),
+        (
+            "bot.memory_forget",
+            json!({"bot":"b","fact_or_topic":"topic"}),
+        ),
+    ] {
+        let value = json!({"method":method,"params":params});
+        assert_eq!(
+            to_value(from_value::<RpcCall>(value.clone()).unwrap()).unwrap(),
+            value
+        );
+    }
+}
+
+#[test]
+fn rooms_legacy_params_and_safe_sequence() {
+    let member: GroupAddMemberParams =
+        from_value(json!({"group_id":"g","member_kind":"bot","member_id":"a"})).unwrap();
+    assert_eq!(member.member_id.as_deref(), Some("a"));
+    assert_eq!(member.slug, None);
+    let m = json!({"message_id":"m","group_id":"g","sender_kind":"human","sender_id":"owner","sender_name":"Owner","body_md":"hi","mentions":[],"chain_depth":0,"origin_node_id":"here","created_at_ms":1});
+    let mut row: RoomMessage = from_value(m).unwrap();
+    assert_eq!(row.message_kind, GroupMessageKind::Message);
+    for seq in [9_007_199_254_740_991u64, 9_007_199_254_740_992] {
+        let safe = seq == 9_007_199_254_740_991;
+        row.seq = seq;
+        assert_eq!(to_value(&row).is_ok(), safe);
+        let page = json!({"group_id":"g","since":seq});
+        assert_eq!(from_value::<GroupListMessagesParams>(page).is_ok(), safe);
+    }
+    assert!(
+        from_value::<GroupPostMessageParams>(
+            json!({"group_id":"g","body_md":"hi","message_kind":"system"})
+        )
+        .is_err()
+    );
+    assert!(
+        from_value::<GroupPostMessageParams>(
+            json!({"group_id":"g","body_md":"hi","root_id":"fake"})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn planning_versions_and_utc_times_are_safe_in_both_directions() {
+    for (method, params) in [
+        (
+            "group.goal_clear",
+            json!({"group_id":"g","request_id":"id"}),
+        ),
+        (
+            "bot.routine_run",
+            json!({"bot":"b","routine_id":"r","request_id":"id"}),
+        ),
+    ] {
+        let mut request = json!({"method":method,"params":params});
+        request["params"]["expected_revision"] = json!(MAX_SAFE_INTEGER + 1);
+        assert!(from_value::<RpcCall>(request.clone()).is_err());
+        request["params"]["expected_revision"] = json!(MAX_SAFE_INTEGER);
+        let mut call = from_value::<RpcCall>(request).unwrap();
+        match &mut call {
+            RpcCall::GroupGoalClear(p) => p.expected_revision += 1,
+            RpcCall::BotRoutineRun(p) => p.expected_revision = Some(MAX_SAFE_INTEGER + 1),
+            _ => unreachable!(),
+        }
+        assert!(to_value(call).is_err());
+    }
+    let mut goal = RoomGoal {
+        group_id: GroupId("g".into()),
+        goal_md: String::new(),
+        revision: 0,
+        updated_by: None,
+        updated_at_ms: 0,
+    };
+    let mut value = to_value(&goal).unwrap();
+    value["updated_at_ms"] = json!(i64::MIN);
+    assert!(from_value::<RoomGoal>(value).is_err());
+    goal.updated_at_ms = i64::MAX;
+    assert!(to_value(goal).is_err());
+}

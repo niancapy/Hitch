@@ -277,6 +277,8 @@ async fn cross_node_remote_self_upgrade_rolls_back_crash_and_promotes_healthy_bi
     assert_eq!(promote_res.outcome, SelfUpgradeOutcomeKind::Promoted);
     assert_eq!(promote_res.previous_version, "1.0.0");
     assert_eq!(promote_res.active_version, "2.0.0");
+    let after = super::cli_workspace::cli(&b, &["hosts", "show", "local"]).await;
+    assert_eq!(after["node_id"], b.node);
     assert!(promote_res.observed_ms >= 500, "{promote_res:?}");
     assert_eq!(promote_res.rollback_reason, None);
     assert_eq!(

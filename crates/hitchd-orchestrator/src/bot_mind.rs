@@ -13,8 +13,8 @@ use crate::context_firewall::bounded;
 use crate::{OrchestratorError, Result};
 use git2::{ConfigLevel, Index, IndexEntry, IndexTime, Oid, Repository, Signature, Sort};
 use hitchd_protocol::{
-    BotId, BotMindAccessMode, BotMindCommitSummary, MountId, MountRole, NodeId, ProjectId,
-    ProjectMount, WorkspaceStrategyKind,
+    BotId, BotMemoryHit, BotMindAccessMode, BotMindCommitSummary, MountId, MountRole, NodeId,
+    ProjectId, ProjectMount, WorkspaceStrategyKind,
 };
 use hitchd_storage::SecretRedactor;
 use serde::{Deserialize, Serialize};
@@ -505,6 +505,7 @@ impl BotMindStore {
         let mut names = Vec::new();
         for (name, content) in [(SOUL_FILE, soul_md), (MEMORY_FILE, memory_md)] {
             if let Some(content) = content {
+                self.check_forgotten(bot_id, content)?;
                 let clean = redact_document(&self.redactor, content);
                 documents.insert(name.to_owned(), Some(clean.into_bytes()));
                 names.push(name);
@@ -640,8 +641,16 @@ impl BotMindStore {
         key: &str,
         override_forgotten: bool,
     ) -> MindResult<String> {
-        let words = tokens(key);
         let tombstones = self.read_document(bot_id, TOMBSTONES_FILE)?;
+        Self::check_tombstones(&tombstones, key, override_forgotten)
+    }
+
+    fn check_tombstones(
+        tombstones: &str,
+        key: &str,
+        override_forgotten: bool,
+    ) -> MindResult<String> {
+        let words = tokens(key);
         let mut message = "mind: remember".to_owned();
         for line in tombstones.lines().rev() {
             let tombstone: Tombstone = serde_json::from_str(line)?;
@@ -804,6 +813,9 @@ impl BotMindStore {
         let _guard = lock
             .lock()
             .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
+        for field in [symptom, root_cause, rule, detail.unwrap_or_default()] {
+            self.check_forgotten(bot_id, field)?;
+        }
         let previous = self.read_document(bot_id, MISTAKES_FILE)?;
         self.reject_secrets(&previous)?;
         let mut seen = 0;
@@ -844,6 +856,70 @@ impl BotMindStore {
         Ok(())
     }
 
+    fn check_forgotten(&self, bot: &BotId, text: &str) -> MindResult<()> {
+        let log = self.read_document(bot, TOMBSTONES_FILE)?;
+        if !log.is_empty() {
+            for line in text.lines() {
+                Self::check_tombstones(&log, &normalize(line), false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn memory_paths(&self, bot: &BotId, details: bool) -> MindResult<Vec<String>> {
+        let mut paths = vec![MEMORY_FILE.to_owned(), MISTAKES_FILE.to_owned()];
+        let dir = self.checked_path_mind(&[BOTS_DIR, &bot.0, TOPICS_DIR])?;
+        for name in list_topic_files(&dir).map_err(orchestrator_err_to_mind)? {
+            paths.push(format!("{TOPICS_DIR}/{name}.md"));
+        }
+        if details {
+            for name in list_topic_files(&dir.join("mistakes")).map_err(orchestrator_err_to_mind)? {
+                paths.push(format!("{DETAILS_DIR}/{name}.md"));
+            }
+        }
+        Ok(paths)
+    }
+
+    pub fn search(&self, bot: &BotId, query: &str) -> MindResult<Vec<BotMemoryHit>> {
+        validate_safe_segment_mind(&bot.0, "invalid bot_id")?;
+        self.reject_secrets(query)?;
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return Err(BotMindError::Invalid("empty search query"));
+        }
+        let lock = self.lock_for_bot(bot)?;
+        let _guard = lock
+            .lock()
+            .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
+        let mut hits = Vec::new();
+        let mut paths = self.memory_paths(bot, true)?;
+        paths.push(SOUL_FILE.into());
+        for path in paths {
+            if self.reject_secrets(&path).is_err() {
+                continue;
+            }
+            let content = redact_document(&self.redactor, &self.read_document(bot, &path)?);
+            for line in content.lines() {
+                if let Some(offset) = line.to_lowercase().find(&query) {
+                    let mut start = offset.saturating_sub(96).min(line.len());
+                    while !line.is_char_boundary(start) {
+                        start -= 1;
+                    }
+                    let mut snippet = line[start..].to_owned();
+                    truncate_utf8(&mut snippet, 512);
+                    hits.push(BotMemoryHit {
+                        path: path.clone(),
+                        snippet,
+                    });
+                    if hits.len() == 50 {
+                        return Ok(hits);
+                    }
+                }
+            }
+        }
+        Ok(hits)
+    }
+
     pub fn forget(&self, bot_id: &BotId, pattern_or_id: &str, reason: &str) -> MindResult<()> {
         validate_safe_segment_mind(&bot_id.0, "invalid bot_id")?;
         self.reject_secrets(pattern_or_id)?;
@@ -869,8 +945,12 @@ impl BotMindStore {
         if !log.is_empty() && !log.ends_with('\n') {
             log.push('\n');
         }
-        let memory = self.read_document(bot_id, MEMORY_FILE)?;
-        for (name, original) in [(MEMORY_FILE, memory), (MISTAKES_FILE, mistakes)] {
+        for name in self.memory_paths(bot_id, false)? {
+            let original = self.read_document(bot_id, &name)?;
+            let topic = name
+                .strip_prefix("memory/")
+                .and_then(|n| n.strip_suffix(".md"));
+            let whole_topic = !by_id && topic.is_some_and(|t| t.eq_ignore_ascii_case(&pattern));
             let mut kept = String::new();
             for line in original.split_inclusive('\n') {
                 let item = if name == MISTAKES_FILE {
@@ -881,7 +961,7 @@ impl BotMindStore {
                 let matched = if by_id {
                     item.is_some_and(|(_, id, _, _)| id.eq_ignore_ascii_case(&pattern))
                 } else {
-                    line.to_lowercase().contains(&pattern)
+                    whole_topic || line.to_lowercase().contains(&pattern)
                 };
                 if !matched {
                     kept.push_str(line);
@@ -908,9 +988,11 @@ impl BotMindStore {
                 log.push_str(&serde_json::to_string(&tombstone)?);
                 log.push('\n');
             }
-            if kept != original {
+            if whole_topic {
+                changes.insert(name, None);
+            } else if kept != original {
                 self.reject_secrets(&kept)?;
-                changes.insert(name.to_owned(), Some(kept.into_bytes()));
+                changes.insert(name, Some(kept.into_bytes()));
             }
         }
         if changes.is_empty() {
@@ -966,6 +1048,7 @@ impl BotMindStore {
             .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
 
         let (bot_dir, repo) = self.ensure_bot_dir_and_repo_unlocked(bot_id)?;
+        self.check_forgotten(bot_id, content)?;
         let rel_path = format!("{TOPICS_DIR}/{topic}.md");
         let message = format!("mind: update {rel_path}");
         let documents = [(rel_path, Some(content.as_bytes().to_vec()))].into();

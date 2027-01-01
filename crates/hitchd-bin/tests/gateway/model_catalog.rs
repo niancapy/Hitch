@@ -720,7 +720,7 @@ async fn daemon_warms_pi_before_manual_refresh_without_host_writes() {
             .await
             .starts_with("HTTP/1.1 200")
     );
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+    let (mut ws, _) = tokio_tungstenite::connect_async(super::super::web_request(addr))
         .await
         .unwrap();
     let early = call(

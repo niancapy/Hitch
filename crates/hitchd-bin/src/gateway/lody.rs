@@ -845,7 +845,8 @@ impl GatewayState {
                 continue;
             }
             // Active in-memory session cannot be an interrupted leftover from a prior process.
-            if self.is_session_busy(&thread) {
+            let seat = super::events::is_room_seat(&thread.thread_id);
+            if !seat && self.is_session_busy(&thread) {
                 continue;
             }
             if thread.updated_at_ms < cutoff_ms {
@@ -858,6 +859,9 @@ impl GatewayState {
                 continue;
             }
 
+            // Seats share the Home lock. A turn must not unregister between the
+            // event snapshot and the interruption decision.
+            let live = seat.then(|| self.group_turns.lock().unwrap());
             let events = self
                 .hub
                 .storage
@@ -866,7 +870,11 @@ impl GatewayState {
             let Some((interrupted_turn_id, last_event_ms)) = find_unterminated_turn(&events) else {
                 continue;
             };
-            if last_event_ms < cutoff_ms {
+            if last_event_ms < cutoff_ms
+                || live
+                    .as_ref()
+                    .is_some_and(|turns| turns.contains_key(&interrupted_turn_id))
+            {
                 continue;
             }
 
@@ -885,6 +893,13 @@ impl GatewayState {
                 )
                 .map_err(internal)?;
 
+            drop(live);
+            // Home recovery cannot re-authorize Room turns or replay a claimed routine.
+            if super::groups::room_scope(&interrupted_turn_id).is_some()
+                || self.routine_name_for_turn(&interrupted_turn_id)?.is_some()
+            {
+                continue;
+            }
             let record = self
                 .hub
                 .storage
@@ -1487,6 +1502,10 @@ pub(super) fn lody_bot_error(err: OrchestratorError) -> JsonRpcError {
         }
         OrchestratorError::BotMind(BotMindError::CommitNotFound(oid)) => {
             error(404, &format!("Unknown bot mind commit: {oid}"))
+        }
+        OrchestratorError::BotMind(BotMindError::SecretDetected) => error(-32602, "SecretDetected"),
+        OrchestratorError::BotMind(BotMindError::ForgottenFactBlocked { .. }) => {
+            error(409, "ForgottenFactBlocked")
         }
         OrchestratorError::BotMind(BotMindError::Invalid(msg)) => error(-32602, msg),
         OrchestratorError::Invalid(msg) if msg.contains("not found") || msg.contains("unknown") => {

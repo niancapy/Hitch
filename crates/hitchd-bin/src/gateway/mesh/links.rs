@@ -363,6 +363,14 @@ impl Mesh {
                             }
                             continue;
                         }
+                        if let Some(event) = value.get("planning_changed") {
+                            let Some(state) = owner.upgrade() else { break };
+                            if (route.is_direct() || route.is_origin_verified())
+                                && let Ok(change) = serde_json::from_value(event.clone()) {
+                                state.receive_planning_change(&route.origin_node_id, change);
+                            }
+                            continue;
+                        }
                         if let Some(id) = value.get("orchestrator_updated").and_then(Value::as_str) {
                             let Some(state) = owner.upgrade() else { break };
                             let parent_thread_id = ThreadId(id.to_owned());
@@ -788,9 +796,11 @@ impl GatewayState {
                             .iter()
                             .filter_map(|op| match op.entity_kind.as_str() {
                                 "bot_group" => Some(GroupId(op.entity_id.clone())),
-                                "bot_group_member" => op.payload_json["group_id"]
-                                    .as_str()
-                                    .map(|id| GroupId(id.into())),
+                                "bot_group_member" | "bot_group_mute" => {
+                                    op.payload_json["group_id"]
+                                        .as_str()
+                                        .map(|id| GroupId(id.into()))
+                                }
                                 _ => None,
                             })
                             .collect();

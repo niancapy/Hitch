@@ -82,6 +82,7 @@ impl Prompt {
         self,
         state: &GatewayState,
         thread: &ThreadSummary,
+        history: &ThreadId,
         turn: &TurnId,
     ) -> RpcResult<(String, bool)> {
         let storage = &state.hub.storage;
@@ -98,10 +99,14 @@ impl Prompt {
             }
         };
         // A prior turn may have finished between thread lookup and the session lock.
-        let last_seq = state.thread(&thread.thread_id)?.last_seq;
+        let last_seq = storage
+            .get_thread(history)
+            .map_err(internal)?
+            .ok_or_else(|| error(404, "Unknown thread"))?
+            .last_seq;
         let has_checkpoint = match ShadowCheckpointManager::new(storage).capture_turn_checkpoint(
             path,
-            &thread.thread_id,
+            history,
             turn,
             last_seq,
             now_ms(),
@@ -166,6 +171,7 @@ impl WorkspaceService for GitWorkspace {
     async fn diff(&self, params: ThreadTurnParams) -> RpcResult<Vec<DiffFile>> {
         let gateway = self.gateway()?;
         let storage = gateway.hub.storage.clone();
+        super::events::require_public_thread(&params.thread_id)?;
         let thread = storage
             .get_thread(&params.thread_id)
             .map_err(|err| gateway.diagnostic("Workspace diff", err))?;
