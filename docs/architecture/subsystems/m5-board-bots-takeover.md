@@ -90,10 +90,10 @@ applies_to:
 
 ## 主人例程
 
-`hitch bot routine` 与 `hitch bot routines` 共用 `list/show/create/update/pause/resume/run/delete`，对应 `bot.routine_*`，其中 show 调用 get。由 Bot 宿主保存计划，修改时可用 `--expected-revision` 检查配置版本。删除为软删除。暂停阻止手动和自动启动，恢复按当前时间重算。
+`hitch bot routine` 与 `hitch bot routines` 共用 `list/show/create/update/pause/resume/run/delete`，对应 `bot.routine_*`，其中 show 调用 get。由 Bot 宿主保存计划，修改时可用 `--expected-revision` 检查配置版本。CLI 更新必须提供至少一个配置字段或提示正文。删除为软删除。暂停阻止手动和自动启动，恢复按当前时间重算。
 
 - [时刻计算](../../../crates/hitchd-bin/src/gateway/planning/schedule.rs) 接受未来 UTC 毫秒时间戳 `at`、正整数秒 `every` 和五字段 `cron`。省略时区使用 UTC，也接受 Z 和 ±HH:MM 固定偏移，最大 ±14:00。其他名称或非法偏移返回 `-32602`。例如 `hitch bot routine create @scout --name Check --kind cron --expr '0 9 * * MON-FRI' --timezone +08:00 --file -`。
-- [调度循环](../../../crates/hitchd-bin/src/gateway/planning/routines.rs) 只在启用时启动。每半秒最多处理 32 项，正常轮询允许小于一秒的延迟。重启前的时隙或跨过多个时隙时，默认 skip 直接前移，coalesce_latest 至多认领最近一次。下一时刻与唯一时隙认领同事务落盘。一次性任务到期后下一时刻为空。
+- [调度循环](../../../crates/hitchd-bin/src/gateway/planning/routines.rs) 只在启用时启动。每半秒最多处理 32 项，取得写锁后计算延迟。同一时隙内，`at` 和 `cron` 允许延迟不足 60 秒，`every` 允许延迟不足一个周期且小于 60 秒。1 秒周期仍须在 1 秒内认领。重启前的时隙、跨槽或超出宽限时，默认 `skip` 直接前移，`coalesce_latest` 至多认领最近一次。下一时刻与唯一时隙认领同事务落盘。一次性任务到期后下一时刻为空。
 - 例程的暂停由 `bot.routine_pause` 控制，`bot.sleep` 阻止该 Bot 的全部例程。Direct Hold 属于父线程，Room Hold 属于群席位，两者均不跨作用域暂停 BotHome。触发前复核控制者配对、BotHome、睡眠、暂停、引擎、配额和节点日预算。派发前预留轮次 ID，复用主人发送和 ACP。回执表示接受，终态以持久化轮次事件为准。重启时中断的例程只记失败，结果不明的认领保留 unknown，不通过 Home 续跑。
 - 已保存的例程文案如命中新登记的密钥，禁止运行，允许暂停、停用和删除。读取及重放回执按当前密钥脱敏。
 - [请求去重](../../../crates/hitchd-bin/src/gateway/planning.rs) 复用宿主 `bot_send_requests`，写方法在 params 内携带 UUID `request_id`。按来源节点和 ID 查重，摘要绑定方法与规范参数。相同请求复用已提交结果，异参或结果未定返回 409。手动运行独立于定时时隙，先提交执行意图再派发。客户端收到 `event.group_goal_updated` 或 `event.bot_routine_updated` 后按标识重读，断线或 `event.group_resync` 后刷新快照。通知不携带正文和 prompt。

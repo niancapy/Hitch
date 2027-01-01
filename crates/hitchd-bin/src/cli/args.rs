@@ -189,7 +189,13 @@ impl Args {
             "bot routine create" => {
                 n + usize::from(file) == 2 && a.has("name") && a.has("kind") && a.has("expr")
             }
-            "bot routine update" => (2..=3).contains(&(n + usize::from(file))) && n >= 2,
+            "bot routine update" => match (n, file) {
+                (3, false) | (2, true) => true,
+                (2, false) => ["name", "kind", "expr", "timezone", "missed-policy", "enabled"]
+                    .iter()
+                    .any(|key| a.has(key)),
+                _ => false,
+            },
             path if path.starts_with("bot routine ") => n == 2,
             "room list" => n == 0,
             "room create" => n == 0 && a.has("name"),

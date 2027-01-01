@@ -15,6 +15,7 @@ import {
   collectDesktopBundles,
   normalizeArch,
   normalizePlatform,
+  resolveWindowsShim,
 } from "./package-release.mjs";
 
 function resolveRustTarget(platform, arch) {
@@ -89,16 +90,17 @@ export function buildLocalDesktop({
 
   const sidecarDir = path.join(resolvedRoot, "packages", "desktop", "src-tauri", "binaries");
   const stagedSidecar = path.join(sidecarDir, `hitchd-${target}${binExt}`);
+  const shim = platform === "windows" ? resolveWindowsShim(builtHitchd) : null;
+  const stagedShim = path.join(sidecarDir, `hitch-${target}.exe`);
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "hitch-desktop-local-"));
   const overlayPath = path.join(tempDir, "tauri-release-overlay.json");
 
   fs.mkdirSync(sidecarDir, { recursive: true });
-  fs.copyFileSync(builtHitchd, stagedSidecar);
-  if (platform !== "windows") {
-    fs.chmodSync(stagedSidecar, 0o755);
-  }
-
   try {
+    fs.copyFileSync(builtHitchd, stagedSidecar);
+    if (shim) fs.copyFileSync(shim, stagedShim);
+    else fs.chmodSync(stagedSidecar, 0o755);
+
     const overlay = buildTauriConfigOverlay({
       rootDir: resolvedRoot,
       platform,
@@ -160,6 +162,7 @@ export function buildLocalDesktop({
     return collected;
   } finally {
     fs.rmSync(stagedSidecar, { force: true });
+    if (shim) fs.rmSync(stagedShim, { force: true });
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 }

@@ -79,9 +79,11 @@ Windows 在用户交互会话内复用通过探测的服务。仅在连接失败
 
 ## hitch 命令行分发
 
-[发布脚本](../../../scripts/package-release.mjs) 在每个 daemon 包只放一份可执行文件。macOS 和 Linux 解压后可直接运行 `./hitch --help`，其中 `hitch` 是指向同目录 `hitchd` 的相对软链。也可以用 `sh install-hitch [目录]` 将入口链接到 PATH 目录，缺省为 `$HOME/.local/bin`。桌面包附带同一个辅助脚本，macOS 位于应用包的 `Contents/Resources`，Linux 在应用资源目录。请使用持久安装目录，AppImage 临时挂载点在退出后会失效。原位升级保留链接。迁移目录或卸载前，核对 `readlink` 结果后移除自己创建的链接。
+[发布脚本](../../../scripts/package-release.mjs) 在每个 daemon 包只放一份 `hitchd`。macOS 和 Linux 解压后可直接运行 `./hitch --help`，其中 `hitch` 是指向同目录 `hitchd` 的相对软链。也可以用 `sh install-hitch [目录]` 将入口链接到 PATH 目录，缺省为 `$HOME/.local/bin`。桌面包附带同一个辅助脚本，macOS 位于应用包的 `Contents/Resources`，Linux 在应用资源目录。请使用持久安装目录，AppImage 临时挂载点在退出后会失效。原位升级保留链接。迁移目录或卸载前，核对 `readlink` 结果后移除自己创建的链接。
 
-Windows daemon 包的 `hitch.cmd` 在同目录调用 `hitchd.exe`。桌面包使用安装目录下的 `cli/hitch.cmd` 调用上级目录的 sidecar，将 `cli` 目录加入 PATH 可避开同名桌面程序。转发器只在局部设置调用名，沿用标准流、参数和退出码。脚本不修改全局 PATH。卸载后清理用户自行添加的 PATH 项。
+Windows 的 daemon 归档和桌面安装包都提供 `hitch.exe` 与 `hitchd.exe`。将包含这两个文件的目录加入 PATH 后即可运行 `hitch --help`。卸载后清理自行添加的 PATH 项。[原生转发器](../../../crates/hitchd-bin/src/hitch_shim.rs) 从自身所在目录或上一级定位守护程序，检查规范路径以拒绝递归，直接启动进程并传递原始参数、标准流和退出码。仅向子进程设置 `HITCH_CLI_AS_HITCH=1`。转发器收到该标记时拒绝再次转发，避免两个入口互相调用。
+
+打包默认取守护程序同目录的 `hitch.exe`，可用 `--shim <路径>` 指定。转发器须为单独的非空文件，小于守护程序且不超过 2 MiB。Windows 桌面包将两者作为独立的 Tauri sidecar 暂存。
 
 ## 验证入口
 

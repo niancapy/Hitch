@@ -462,9 +462,34 @@ function createTarGzArchive(stageDir, fileNames, archivePath) {
   });
 }
 
+export function resolveWindowsShim(daemon, shimBinary) {
+  const file = path.resolve(shimBinary ?? path.join(path.dirname(daemon), "hitch.exe"));
+  const shim = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!shim?.isFile()) throw new Error(`Required hitch.exe shim not found: ${file}`);
+  const binary = fs.statSync(daemon, { bigint: true });
+  if (shim.dev === binary.dev && shim.ino === binary.ino) {
+    throw new Error("hitch.exe and hitchd.exe resolve to the same file");
+  }
+  if (shim.size === 0n || shim.size >= binary.size) {
+    throw new Error("hitch.exe must be nonempty and smaller than hitchd.exe");
+  }
+  if (shim.size > 2n * 1024n * 1024n) throw new Error("hitch.exe is too large (maximum 2 MiB)");
+  return file;
+}
+
+function stageExecutable(source, dest) {
+  fs.copyFileSync(source, dest);
+  try {
+    fs.chmodSync(dest, 0o755);
+  } catch (err) {
+    if (process.platform !== "win32") throw err;
+  }
+}
+
 export function packageHitchd({
   rootDir = DEFAULT_ROOT,
   binaryPath,
+  shimBinary,
   platform = process.platform,
   arch = process.arch,
   outDir,
@@ -518,27 +543,21 @@ export function packageHitchd({
   try {
     const stagedBinName = normPlatform === "windows" ? "hitchd.exe" : "hitchd";
     const stagedFiles = [stagedBinName, "LICENSE", "hitchd-guard.ts"];
-    fs.copyFileSync(resolvedBinary, path.join(stageDir, stagedBinName));
-    if (normPlatform !== "windows") {
-      try {
-        fs.chmodSync(path.join(stageDir, stagedBinName), 0o755);
-      } catch {
-        // Ignore chmod errors when cross-staging on Windows.
-      }
-    }
+    const stagedBin = path.join(stageDir, stagedBinName);
+    if (ext === "zip") fs.copyFileSync(resolvedBinary, stagedBin);
+    else stageExecutable(resolvedBinary, stagedBin);
     fs.copyFileSync(resolvedLicense, path.join(stageDir, "LICENSE"));
     fs.copyFileSync(resolvedGuard, path.join(stageDir, "hitchd-guard.ts"));
 
-    const cli = path.join(DEFAULT_ROOT, "packages/desktop/src-tauri/cli");
     if (ext === "zip") {
-      const wrapper = fs.readFileSync(path.join(cli, "hitch.cmd"), "utf8")
-        .replace("%~dp0..\\", "%~dp0").replace(/\r?\n/g, "\r\n");
-      fs.writeFileSync(path.join(stageDir, "hitch.cmd"), wrapper);
-      stagedFiles.push("hitch.cmd");
+      const shim = resolveWindowsShim(resolvedBinary, shimBinary);
+      fs.copyFileSync(shim, path.join(stageDir, "hitch.exe"));
+      stagedFiles.push("hitch.exe");
       createZipArchive(stageDir, stagedFiles, archivePath);
     } else {
       fs.symlinkSync("hitchd", path.join(stageDir, "hitch"));
-      fs.copyFileSync(path.join(cli, "install-hitch"), path.join(stageDir, "install-hitch"));
+      const helper = path.join(resolvedRoot, "packages/desktop/src-tauri/cli/install-hitch");
+      stageExecutable(helper, path.join(stageDir, "install-hitch"));
       stagedFiles.push("hitch", "install-hitch");
       createTarGzArchive(stageDir, stagedFiles, archivePath);
     }
@@ -635,11 +654,12 @@ export function buildTauriConfigOverlay({
   version = null,
   sidecar = false,
   sidecarPath = "binaries/hitchd",
+  hitchSidecarPath = "binaries/hitch",
   updaterPubkey = null,
   updaterEndpoints = null,
 } = {}) {
   const resolvedRoot = path.resolve(rootDir);
-  normalizePlatform(platform);
+  const windows = normalizePlatform(platform) === "windows";
   const resolvedVersion = version ?? checkVersions({ rootDir: resolvedRoot }).version;
   if (typeof resolvedVersion !== "string" || !SEMVER_RE.test(resolvedVersion)) {
     throw new Error(`Invalid semantic version: ${String(resolvedVersion)}`);
@@ -647,13 +667,12 @@ export function buildTauriConfigOverlay({
 
   const bundle = {};
   if (sidecar) {
-    if (typeof sidecarPath !== "string" || !sidecarPath.trim()) {
-      throw new Error(`Invalid sidecar path: ${String(sidecarPath)}`);
-    }
-    bundle.externalBin = [sidecarPath.trim()];
-    bundle.resources = normalizePlatform(platform) === "windows"
-      ? { "cli/hitch.cmd": "cli/hitch.cmd" }
-      : { "cli/install-hitch": "install-hitch" };
+    const paths = windows ? [sidecarPath, hitchSidecarPath] : [sidecarPath];
+    bundle.externalBin = paths.map((p) => {
+      if (typeof p !== "string" || !p.trim()) throw new Error(`Invalid sidecar path: ${String(p)}`);
+      return p.trim();
+    });
+    if (!windows) bundle.resources = { "cli/install-hitch": "install-hitch" };
   }
 
   const overlay = { bundle };
@@ -931,6 +950,7 @@ function parseArgs(argv) {
     tag: null,
     root: DEFAULT_ROOT,
     binary: null,
+    shim: null,
     bundleDir: null,
     expectedBundles: null,
     platform: process.platform,
@@ -975,6 +995,9 @@ function parseArgs(argv) {
         break;
       case "--binary":
         opts.binary = next();
+        break;
+      case "--shim":
+        opts.shim = next();
         break;
       case "--bundle-dir":
         opts.bundleDir = next();
@@ -1033,7 +1056,7 @@ function parseArgs(argv) {
 
 const USAGE = `Usage:
   node scripts/package-release.mjs --check-version [--tag v<ver>] [--root <dir>]
-  node scripts/package-release.mjs --kind hitchd --binary <path> --out-dir <dir> [--platform <os>] [--arch <arch>] [--version <ver>]
+  node scripts/package-release.mjs --kind hitchd --binary <path> [--shim <path>] --out-dir <dir> [--platform <os>] [--arch <arch>] [--version <ver>]
   node scripts/package-release.mjs --kind desktop --bundle-dir <dir> --out-dir <dir> [--platform <os>] [--arch <arch>] [--version <ver>] [--expected-bundles <csv>]
   node scripts/package-release.mjs --kind tauri-config [--platform <os>] [--version <ver>] [--sidecar] [--updater-pubkey <key>] [--updater-endpoint <url>] [--output <file>]
   node scripts/package-release.mjs --kind checksums --dir <dir> [--output <file>] [--version <ver>]
@@ -1059,6 +1082,7 @@ export function main(argv = process.argv.slice(2)) {
     const res = packageHitchd({
       rootDir: opts.root,
       binaryPath: opts.binary,
+      shimBinary: opts.shim,
       platform: opts.platform,
       arch: opts.arch,
       outDir: opts.outDir,

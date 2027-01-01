@@ -420,8 +420,8 @@ impl GatewayState {
     }
 
     fn due_routines(self: &Arc<Self>, started: i64) -> DbResult<()> {
-        let now = now_ms();
         let due = self.hub.storage.transaction(|tx| {
+            let now = now_ms();
             let rows = tx
                 .prepare(&format!("{SELECT} WHERE enabled=1 AND paused=0 AND deleted=0 AND host_node_id=? AND next_run_at_utc_ms<=?
                  AND EXISTS(SELECT 1 FROM bots WHERE bot_id=bot_routines.bot_id AND host_node_id=bot_routines.host_node_id AND deleted=0)

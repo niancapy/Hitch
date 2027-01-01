@@ -45,7 +45,9 @@ function writeFixtureRepo(root, versions = {}) {
     ...versions,
   };
 
-  fs.mkdirSync(path.join(root, "packages/desktop/src-tauri"), { recursive: true });
+  const helper = "packages/desktop/src-tauri/cli/install-hitch";
+  fs.mkdirSync(path.dirname(path.join(root, helper)), { recursive: true });
+  fs.writeFileSync(path.join(root, helper), fs.readFileSync(path.join(DEFAULT_ROOT, helper), "utf8") + "\n# fixture\n", { mode: 0o644 });
   fs.mkdirSync(path.join(root, "packages/web"), { recursive: true });
   fs.mkdirSync(path.join(root, "runtime-assets/pi-extensions"), { recursive: true });
 
@@ -217,38 +219,49 @@ describe("version consistency check", () => {
 });
 
 describe("hitchd packaging, desktop collection, and SHA256SUMS aggregation", () => {
+  function supportsLinks(root) {
+    if (process.platform !== "win32") return true;
+    const link = path.join(root, "probe-link");
+    try {
+      fs.symlinkSync("LICENSE", link, "file");
+      fs.unlinkSync(link);
+      return true;
+    } catch (error) {
+      if (error.code !== "EPERM") throw error;
+      return false;
+    }
+  }
+
   for (const platform of ["linux", "macos", "windows"]) {
     it(`ships a single daemon and a working CLI entry for ${platform}`, () => {
       withTempDir((root) => {
         writeFixtureRepo(root);
         const binaryPath = path.join(root, "daemon");
         fs.writeFileSync(binaryPath, '#!/bin/sh\nprintf "%s\\n" "${0##*/}" "$@"\nexit 23\n');
-        const { archivePath } = packageHitchd({ rootDir: root, binaryPath, platform, arch: "x64", outDir: root });
+        const pack = () => packageHitchd({ rootDir: root, binaryPath, platform, arch: "x64", outDir: root });
+        if (platform === "windows") fs.writeFileSync(path.join(root, "hitch.exe"), "MZ-shim");
+        else if (!supportsLinks(root)) {
+          assert.throws(pack, { code: "EPERM" });
+          return;
+        }
+        const { archivePath } = pack();
         const dir = path.join(root, "with spaces");
         fs.mkdirSync(dir);
-        if (platform === "windows" && process.platform !== "win32") {
-          execFileSync("unzip", ["-q", archivePath, "-d", dir]);
-        } else {
-          execFileSync("tar", ["-xf", archivePath, "-C", dir]);
-        }
         if (platform === "windows") {
-          assert.deepEqual(fs.readdirSync(dir).sort(), ["LICENSE", "hitch.cmd", "hitchd-guard.ts", "hitchd.exe"]);
-          const cmd = fs.readFileSync(path.join(dir, "hitch.cmd"), "utf8");
-          assert.match(cmd, /set "HITCH_CLI_AS_HITCH=1"/i);
-          assert.match(cmd, /"%~dp0hitchd\.exe" %\*\r?\nexit \/b %errorlevel%/i);
-          assert.ok(cmd.length < 256);
-          if (process.platform === "win32") {
-            fs.copyFileSync(process.execPath, path.join(dir, "hitchd.exe"));
-            fs.writeFileSync(path.join(dir, "check.cjs"), "console.log(JSON.stringify(process.argv.slice(2)));process.exit(23)");
-            const result = spawnSync("cmd.exe", ["/d", "/c", 'hitch.cmd check.cjs --help "two words"'], { cwd: dir, encoding: "utf8" });
-            assert.equal(result.status, 23);
-            assert.deepEqual(JSON.parse(result.stdout), ["--help", "two words"]);
-          }
-        } else {
+          if (process.platform === "win32") execFileSync("tar", ["-xf", archivePath, "-C", dir]);
+          else execFileSync("unzip", ["-q", archivePath, "-d", dir]);
+          assert.deepEqual(fs.readdirSync(dir).sort(), ["LICENSE", "hitch.exe", "hitchd-guard.ts", "hitchd.exe"]);
+          assert.equal(fs.readFileSync(path.join(dir, "hitch.exe"), "utf8"), "MZ-shim");
+          assert.deepEqual(fs.readFileSync(path.join(dir, "hitchd.exe")), fs.readFileSync(binaryPath));
+        } else if (process.platform !== "win32") {
+          execFileSync("tar", ["-xf", archivePath, "-C", dir]);
           assert.equal(fs.readlinkSync(path.join(dir, "hitch")), "hitchd");
+          const helper = path.join(dir, "install-hitch");
+          assert.equal(fs.statSync(helper).mode & 0o777, 0o755);
+          assert.match(fs.readFileSync(helper, "utf8"), /# fixture/);
           const bin = path.join(dir, "bin");
-          execFileSync("sh", [path.join(dir, "install-hitch"), bin]);
-          execFileSync("sh", [path.join(dir, "install-hitch"), bin]);
+          execFileSync(helper, [bin]);
+          execFileSync("sh", [helper, bin]);
           assert.equal(fs.realpathSync(path.join(bin, "hitch")), fs.realpathSync(path.join(dir, "hitchd")));
           const result = spawnSync("hitch", ["--help", "two words"], { env: { ...process.env, PATH: bin }, encoding: "utf8" });
           assert.equal(result.status, 23);
@@ -257,6 +270,31 @@ describe("hitchd packaging, desktop collection, and SHA256SUMS aggregation", () 
       });
     });
   }
+
+  it("rejects missing, duplicate and oversized Windows shims and accepts --shim", () => {
+    withTempDir((root) => {
+      writeFixtureRepo(root);
+      const binaryPath = path.join(root, "hitchd.exe");
+      const shim = path.join(root, "native shim.exe");
+      fs.writeFileSync(binaryPath, "daemon bytes");
+      const pack = (shimBinary) => packageHitchd({ rootDir: root, binaryPath, shimBinary, platform: "windows", outDir: root });
+      assert.throws(() => pack(), /hitch\.exe.*not found/i);
+      assert.throws(() => pack(binaryPath), /same file/i);
+      fs.linkSync(binaryPath, shim);
+      assert.throws(() => pack(shim), /same file/i);
+      fs.unlinkSync(shim);
+      fs.copyFileSync(binaryPath, shim);
+      assert.throws(() => pack(shim), /smaller/i);
+      fs.truncateSync(binaryPath, 16 * 1024 * 1024);
+      fs.truncateSync(shim, 3 * 1024 * 1024);
+      assert.throws(() => pack(shim), /too large/i);
+      fs.writeFileSync(binaryPath, "daemon bytes");
+      fs.writeFileSync(shim, "MZ");
+      assert.equal(main(["--kind", "hitchd", "--root", root, "--platform", "windows", "--binary", binaryPath,
+        "--shim", shim, "--out-dir", root]), 0);
+    });
+  });
+
   it("packages hitchd for windows (.zip) and linux (.tar.gz) with exact SHA-256", () => {
     withTempDir((root) => {
       writeFixtureRepo(root);
@@ -265,6 +303,7 @@ describe("hitchd packaging, desktop collection, and SHA256SUMS aggregation", () 
       fs.mkdirSync(binDir, { recursive: true });
       const winBin = path.join(binDir, "hitchd.exe");
       const linuxBin = path.join(binDir, "hitchd");
+      fs.writeFileSync(path.join(binDir, "hitch.exe"), "MZ-shim");
       fs.writeFileSync(winBin, "fake-windows-binary", "utf8");
       fs.writeFileSync(linuxBin, "fake-linux-binary", "utf8");
 
@@ -278,19 +317,25 @@ describe("hitchd packaging, desktop collection, and SHA256SUMS aggregation", () 
       assert.equal(winPkg.fileName, "hitchd-2.0.0-alpha.1-windows-x64.zip");
       assert.ok(fs.existsSync(winPkg.archivePath));
 
-      const linuxPkg = packageHitchd({
+      const expectedWinHash = createHash("sha256").update(fs.readFileSync(winPkg.archivePath)).digest("hex");
+      assert.equal(winPkg.sha256, expectedWinHash);
+      const packLinux = () => packageHitchd({
         rootDir: root,
         binaryPath: linuxBin,
         platform: "linux",
         arch: "aarch64",
         outDir,
       });
+      if (!supportsLinks(root)) {
+        assert.throws(packLinux, { code: "EPERM" });
+        assert.equal(verifyChecksums(winPkg.manifestPath).verified.length, 1);
+        return;
+      }
+      const linuxPkg = packLinux();
       assert.equal(linuxPkg.fileName, "hitchd-2.0.0-alpha.1-linux-arm64.tar.gz");
       assert.ok(fs.existsSync(linuxPkg.archivePath));
 
-      const expectedWinHash = createHash("sha256").update(fs.readFileSync(winPkg.archivePath)).digest("hex");
       const expectedLinuxHash = createHash("sha256").update(fs.readFileSync(linuxPkg.archivePath)).digest("hex");
-      assert.equal(winPkg.sha256, expectedWinHash);
       assert.equal(linuxPkg.sha256, expectedLinuxHash);
 
       const verified = verifyChecksums(path.join(outDir, "SHA256SUMS.txt"));
@@ -681,8 +726,7 @@ describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2 / P1
     });
     assert.deepEqual(winPrereleaseOverlay, {
       bundle: {
-        resources: { "cli/hitch.cmd": "cli/hitch.cmd" },
-        externalBin: ["binaries/hitchd"],
+        externalBin: ["binaries/hitchd", "binaries/hitch"],
       },
     });
 
@@ -693,8 +737,7 @@ describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2 / P1
     });
     assert.deepEqual(winStableOverlay, {
       bundle: {
-        resources: { "cli/hitch.cmd": "cli/hitch.cmd" },
-        externalBin: ["binaries/hitchd"],
+        externalBin: ["binaries/hitchd", "binaries/hitch"],
       },
     });
 
@@ -797,8 +840,7 @@ describe("Windows WiX version mapping and Tauri config overlay (P0-1 / P0-2 / P1
     });
     assert.deepEqual(signedOverlay, {
       bundle: {
-        resources: { "cli/hitch.cmd": "cli/hitch.cmd" },
-        externalBin: ["binaries/hitchd"],
+        externalBin: ["binaries/hitchd", "binaries/hitch"],
         createUpdaterArtifacts: true,
       },
       plugins: {
@@ -894,6 +936,14 @@ describe("GitHub Actions workflow quoting and shell regression guards (P1-2)", (
     assert.match(publish, /if: github\.ref_type == 'tag' && needs\.preflight\.outputs\.dry_run == 'false'/);
     assert.ok(publish.includes('set -- --prerelease'));
     assert.ok(publish.includes('"$@"'));
+  });
+
+  it("stages both native Windows binaries for the desktop bundle", () => {
+    const yaml = fs.readFileSync(path.join(DEFAULT_ROOT, ".github/workflows/release.yml"), "utf8");
+    const step = extractWorkflowStep(yaml, "Stage hitchd sidecar binary (Windows)");
+    assert.ok(step.includes("'hitchd.exe'"));
+    assert.ok(step.includes("'hitch.exe'"));
+    assert.ok(step.includes('hitch-${{ matrix.target }}.exe'));
   });
 
   it("pins release.yml Build Tauri v2 desktop installers to shell: bash with quoted arguments", () => {

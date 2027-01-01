@@ -183,7 +183,11 @@ impl Schedule {
             }
             Self::Cron(c) => (c.slot(now, false).unwrap_or(due), c.slot(now, true)),
         };
-        let on_time = !restart && latest == due && now - due < 1000;
+        let grace = match self {
+            Self::Every(interval) => (*interval).min(MINUTE),
+            Self::At(_) | Self::Cron(_) => MINUTE,
+        };
+        let on_time = !restart && latest == due && now - due < grace;
         (
             (on_time || missed == MissedPolicy::CoalesceLatest).then_some(latest),
             next,
@@ -194,6 +198,35 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn late_poll_keeps_one_slot_but_never_catches_up_after_restart() {
+        let due = 1_704_067_200_000;
+        for schedule in [
+            Schedule::At(due),
+            Schedule::Every(30_000),
+            Schedule::parse(ScheduleKind::Cron, "* * * * *", "UTC").unwrap(),
+        ] {
+            let slot = |late, restart| {
+                schedule
+                    .advance(due, due + late, MissedPolicy::Skip, restart)
+                    .0
+            };
+            assert_eq!(slot(1250, false), Some(due));
+            assert_eq!(slot(1250, true), None);
+            assert_eq!(slot(60_000, false), None);
+        }
+        for interval in [1000, 25000] {
+            let schedule = Schedule::Every(interval);
+            let slot = |late| {
+                schedule
+                    .advance(due, due + late, MissedPolicy::Skip, false)
+                    .0
+            };
+            assert_eq!(slot(interval - 1), Some(due));
+            assert_eq!(slot(interval), None);
+        }
+    }
+
     #[test]
     fn fixed_offset_cron_and_missed_slots() {
         let cron =

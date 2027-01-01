@@ -1884,3 +1884,43 @@ async fn p4_cli_edits_replay_across_reopen_and_delete() {
         json!([])
     );
 }
+
+#[tokio::test]
+async fn routine_update_requires_a_change_before_sending() {
+    use hitchd_acp::process_cage::{ManagedCommandSpec, spawn_and_capture};
+    let a = node("alpha", &Recorder::default()).await;
+    let mut ws = a.connect().await;
+    let params = json!({"bot":"alpha","name":"Check","prompt":"check","schedule_kind":"every","schedule_expr":"60","request_id":request()});
+    let r = rpc(&mut ws, "bot.routine_create", params).await;
+    let id = r["routine_id"].as_str().unwrap();
+    for alias in ["routine", "routines"] {
+        let status = spawn_and_capture(
+            ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+                .cwd(a.dir.path())
+                .env("HITCH_HOME", a.dir.path())
+                .args([
+                    "bot",
+                    alias,
+                    "update",
+                    "alpha",
+                    id,
+                    "--expected-revision",
+                    "1",
+                    "--json",
+                ]),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.status.code(), Some(2));
+        let error: Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(error["error"]["code"], "USAGE");
+    }
+    let current = rpc(
+        &mut ws,
+        "bot.routine_get",
+        json!({"bot":"alpha","routine_id":id}),
+    )
+    .await;
+    assert_eq!(current, r);
+}

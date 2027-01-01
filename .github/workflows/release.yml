@@ -322,6 +322,11 @@ jobs:
           $dest = Join-Path $destDir "hitchd-${{ matrix.target }}.exe"
           Copy-Item -Path $src -Destination $dest -Force
           if (-not (Test-Path $dest)) { throw "Failed to stage sidecar at $dest" }
+          $shim = Join-Path $extractDir 'hitch.exe'
+          if (-not (Test-Path $shim -PathType Leaf)) { throw "Missing hitch.exe inside $archive" }
+          $shimDest = Join-Path $destDir "hitch-${{ matrix.target }}.exe"
+          Copy-Item -LiteralPath $shim -Destination $shimDest -Force
+          if (-not (Test-Path $shimDest -PathType Leaf)) { throw "Failed to stage CLI at $shimDest" }
 
       - name: Stage hitchd sidecar binary (Linux)
         if: matrix.platform == 'linux'
