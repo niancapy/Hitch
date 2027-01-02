@@ -262,7 +262,7 @@ impl GatewayState {
     pub(super) async fn bot_action(
         self: &Arc<Self>,
         sender: &BotRecord,
-        request: BotAction,
+        mut request: BotAction,
     ) -> RpcResult<Value> {
         self.require_bots()?;
         let dest = if request.action == "bot_consult" {
@@ -289,6 +289,7 @@ impl GatewayState {
             self.check_goal_member(sender, id)?;
             self.goal_host(id)?
         };
+        request.payload = self.redactor.redact_json(&request.payload);
         if !self.remote(&dest) {
             return self
                 .receive_bot_action(&sender.host_node_id, &sender.bot_id, request)
@@ -300,8 +301,6 @@ impl GatewayState {
         if !token.visible_nodes.contains(&dest) {
             return Err(error(403, "Destination not visible"));
         }
-        let mut request = request;
-        request.payload = self.redactor.redact_json(&request.payload);
         self.dispatch_bot_frame(
             &dest,
             json!({"bot_id":sender.bot_id,"token":token,"collaboration":request}),

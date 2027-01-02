@@ -9,6 +9,11 @@ use nix::{
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
 
+#[cfg(all(test, unix))]
+thread_local! {
+    pub(super) static MKDIR_PATHS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub(super) struct Dir {
     path: PathBuf,
     #[cfg(unix)]
@@ -48,6 +53,8 @@ impl Dir {
         let path = self.path.join(name);
         let mut fresh = false;
         if create {
+            #[cfg(all(test, unix))]
+            MKDIR_PATHS.with_borrow_mut(|paths| paths.push(path.clone()));
             #[cfg(unix)]
             let created = mkdirat(
                 Some(self.file.as_raw_fd()),

@@ -107,6 +107,7 @@ impl GatewayState {
                     created_at_ms: now_ms(),
                 });
             };
+            let text = state.redactor.redact_str(&text);
             let prompt = format!(
                 "Read-only consultation. Answer only. Do not use tools, edit files, send messages or save memories.\n{context}\n{text}"
             );

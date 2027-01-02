@@ -624,3 +624,27 @@ fn skill_routes_are_typed_bounded_and_reject_paths() {
         assert!(from_value::<NodeSkillsChangeParams>(json!({"targets":[target]})).is_err());
     }
 }
+
+#[test]
+fn skill_result_revision_is_an_unsigned_safe_integer() {
+    let mut result = NodeSkillsResult {
+        node_id: NodeId("lab".into()),
+        config_revision: 0,
+        targets: vec![],
+    };
+    for valid in [0, 9_007_199_254_740_991] {
+        result.config_revision = valid;
+        let wire = to_value(&result).unwrap();
+        assert_eq!(wire["config_revision"], valid);
+        assert_eq!(from_value::<NodeSkillsResult>(wire).unwrap(), result);
+    }
+    let mut wire = to_value(&result).unwrap();
+    for invalid in [json!(-1), json!(9_007_199_254_740_992_u64), json!(u64::MAX)] {
+        wire["config_revision"] = invalid;
+        assert!(from_value::<NodeSkillsResult>(wire.clone()).is_err());
+    }
+    for invalid in [9_007_199_254_740_992, u64::MAX] {
+        result.config_revision = invalid;
+        assert!(to_value(&result).is_err());
+    }
+}

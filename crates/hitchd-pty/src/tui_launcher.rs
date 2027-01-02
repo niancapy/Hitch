@@ -163,49 +163,57 @@ pub(super) fn guide(
         "Hitch guides in {}: read hitch-{{orchestration,bots,rooms,cli}}/SKILL.md as needed. Restricted Agent: use only granted tools.",
         guide_root.display()
     );
+    let args = command.get_argv_mut();
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let pos = (args.len() - extra.len()).min(end);
     match adapter {
         AdapterKind::CustomAcp { .. } => return,
         AdapterKind::BuiltinPi | AdapterKind::SystemPi | AdapterKind::Omp => {
-            let pos = command.get_argv().len() - extra.len();
-            command
-                .get_argv_mut()
-                .splice(pos..pos, ["--skill".into(), dir.as_os_str().to_owned()]);
+            args.splice(pos..pos, ["--skill".into(), dir.as_os_str().to_owned()]);
         }
         AdapterKind::Claude => {
-            command.arg("--plugin-dir");
-            command.arg(dir);
-            command.arg("--append-system-prompt");
-            command.arg(catalog);
+            args.splice(
+                pos..pos,
+                [
+                    "--plugin-dir".into(),
+                    dir.as_os_str().to_owned(),
+                    "--append-system-prompt".into(),
+                    catalog.into(),
+                ],
+            );
         }
         AdapterKind::Codex | AdapterKind::Antigravity => {
             let prompt =
                 handoff.map_or_else(|| catalog.clone(), |text| format!("{catalog} {text}"));
-            let args = command.get_argv_mut();
             if *adapter == AdapterKind::Antigravity {
-                if let Some(value) = args.iter_mut().find(|a| {
-                    a.to_str()
-                        .is_some_and(|s| s.starts_with("-i=") || s.starts_with("--interactive="))
-                }) {
-                    value.push(" ");
-                    value.push(prompt);
-                    return;
-                }
-                if let Some(index) = args.iter().position(|a| a == "-i" || a == "--interactive") {
-                    if let Some(value) = args.get_mut(index + 1) {
-                        value.push(" ");
-                        value.push(prompt);
+                for i in 1..end {
+                    let Some(arg) = args[i].to_str() else {
+                        continue;
+                    };
+                    let (flag, inline) =
+                        arg.split_once('=').map_or((arg, false), |(f, _)| (f, true));
+                    if !matches!(flag, "-i" | "--initial-prompt" | "--interactive") {
+                        continue;
+                    }
+                    let index = if inline { i } else { i + 1 };
+                    if index == end {
+                        args.insert(end, prompt.into());
                     } else {
-                        command.arg(prompt);
+                        args[index].push(" ");
+                        args[index].push(prompt);
                     }
                     return;
                 }
-                command.arg("-i");
+                args.splice(pos..pos, ["-i".into(), prompt.into()]);
             } else if let Some(index) = positional_prompt(args) {
                 args[index].push(" ");
                 args[index].push(prompt);
-                return;
+            } else {
+                command.arg(prompt);
             }
-            command.arg(prompt);
             return;
         }
     }
@@ -416,6 +424,78 @@ pub(super) fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn guided(adapter: AdapterKind, extra: &[&str]) -> Vec<String> {
+        let mut command = CommandBuilder::new("agent");
+        command.args(["--model", "default"]);
+        let extra = extra.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        command.args(&extra);
+        guide(
+            &mut command,
+            &adapter,
+            Path::new("guides"),
+            Some(Path::new("handoff.md")),
+            &extra,
+        );
+        command.get_argv()[3..]
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn claude_plugin_options_precede_extra_args_and_separator() {
+        for extra in [&["--", "prior"][..], &["prior"]] {
+            let args = guided(AdapterKind::Claude, extra);
+            assert_eq!(
+                args[..3],
+                ["--plugin-dir", "guides", "--append-system-prompt"]
+            );
+            assert!(args[3].contains("hitch-"));
+            assert_eq!(args.len(), 4 + extra.len());
+            if extra.len() == 2 {
+                assert_eq!(args[4], "--");
+            }
+            let prompt = args.last().unwrap();
+            assert!(prompt.starts_with("prior ") && prompt.contains("handoff.md"));
+        }
+    }
+
+    #[test]
+    fn antigravity_preserves_literal_arguments_after_separator() {
+        for extra in [
+            &["--", "-i", "literal"][..],
+            &["--", "--initial-prompt=literal"],
+            &["prior"],
+        ] {
+            let args = guided(AdapterKind::Antigravity, extra);
+            assert_eq!(args[0], "-i");
+            assert!(args[1].contains("guides") && args[1].contains("handoff.md"));
+            assert_eq!(&args[2..], extra);
+        }
+    }
+
+    #[test]
+    fn antigravity_merges_only_the_option_before_separator() {
+        for option in ["-i", "--initial-prompt", "--interactive"] {
+            let args = guided(
+                AdapterKind::Antigravity,
+                &[option, "prior", "--", "-i=literal"],
+            );
+            assert_eq!(args[0], option);
+            assert!(args[1].starts_with("prior ") && args[1].contains("handoff.md"));
+            assert_eq!(args[2..], ["--", "-i=literal"]);
+        }
+        let args = guided(
+            AdapterKind::Antigravity,
+            &["--initial-prompt=prior", "--", "-i"],
+        );
+        assert!(args[0].starts_with("--initial-prompt=prior ") && args[0].contains("guides"));
+        assert_eq!(args[1..], ["--", "-i"]);
+        let args = guided(AdapterKind::Antigravity, &["-i", "--", "literal"]);
+        assert!(args[1].contains("guides"));
+        assert_eq!(args[2..], ["--", "literal"]);
+    }
+
     #[test]
     fn handoff_extends_an_existing_native_prompt_after_flags() {
         for adapter in [

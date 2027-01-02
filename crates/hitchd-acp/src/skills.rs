@@ -117,22 +117,34 @@ pub fn session(home: &HitchHomePaths, id: Uuid, plugin: bool) -> io::Result<Temp
 }
 
 pub fn sweep(home: &HitchHomePaths) -> io::Result<()> {
-    let root = match session_root(home, false) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        r => r?,
-    };
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        if Uuid::parse_str(&entry.file_name().to_string_lossy()).is_ok()
-            && entry
-                .metadata()?
-                .modified()?
-                .elapsed()
-                .is_ok_and(|d| d >= Duration::from_secs(86400))
-            && checked_dir(&entry.path(), false).is_ok()
+    match session_root(home, false).and_then(fs::read_dir) {
+        Ok(entries) => sweep_entries(entries),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn sweep_entries(entries: impl IntoIterator<Item = io::Result<fs::DirEntry>>) -> io::Result<()> {
+    for entry in entries {
+        if let Err(e) = entry.and_then(sweep_entry)
+            && e.kind() != io::ErrorKind::NotFound
         {
-            fs::remove_dir_all(entry.path())?;
+            return Err(e);
         }
+    }
+    Ok(())
+}
+
+fn sweep_entry(entry: fs::DirEntry) -> io::Result<()> {
+    if Uuid::parse_str(&entry.file_name().to_string_lossy()).is_ok()
+        && entry
+            .metadata()?
+            .modified()?
+            .elapsed()
+            .is_ok_and(|d| d >= Duration::from_secs(86400))
+        && checked_dir(&entry.path(), false).is_ok()
+    {
+        fs::remove_dir_all(entry.path())?;
     }
     Ok(())
 }
@@ -140,6 +152,34 @@ pub fn sweep(home: &HitchHomePaths) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_continues_after_entries_disappear() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap();
+        let vanished = root.join(Uuid::new_v4().to_string());
+        private_dir(&vanished).unwrap();
+        let stale = fs::read_dir(&root).unwrap().next().unwrap();
+        fs::remove_dir(&vanished).unwrap();
+        let expired = root.join(Uuid::new_v4().to_string());
+        private_dir(&expired).unwrap();
+        fs::File::open(&expired)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(86400))
+            .unwrap();
+        let entries = [stale, Err(io::ErrorKind::NotFound.into())]
+            .into_iter()
+            .chain(fs::read_dir(&root).unwrap());
+        sweep_entries(entries).unwrap();
+        assert!(!expired.exists());
+        assert_eq!(
+            sweep_entries([Err(io::ErrorKind::PermissionDenied.into())])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 
     #[test]
     fn private_sessions_are_exclusive_and_sweep_only_expired_directories() {

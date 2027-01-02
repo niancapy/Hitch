@@ -158,7 +158,14 @@ fn resolve(label: &str, codex: Option<PathBuf>, create: bool) -> Result<Dir, Sta
         let Component::Normal(name) = part else {
             return Err(State::Conflict);
         };
-        dir = dir.child(Path::new(name), create).map_err(failure)?.0;
+        let name = Path::new(name);
+        // Read-only volumes may reject mkdirat even for an existing ancestor.
+        dir = match dir.child(name, false) {
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => dir.child(name, true),
+            result => result,
+        }
+        .map_err(failure)?
+        .0;
     }
     Ok(dir)
 }
@@ -214,6 +221,35 @@ fn sync_skill(root: &Dir, s: &Skill, op: SkillOperation) -> io::Result<(State, O
 mod tests {
     use super::*;
     use SkillOperation::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_home_outside_home_traverses_read_only_ancestors() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let parent = base.path().canonicalize().unwrap().join("read-only");
+        let codex = parent.join("codex");
+        fs::create_dir_all(&codex).unwrap();
+        let skill = get("hitch-cli").unwrap();
+        let file = codex.join("skills/hitch-cli/SKILL.md");
+        let sync = |op| {
+            resolve("$CODEX_HOME/skills", Some(codex.clone()), op == Install)
+                .and_then(|root| sync_skill(&root, skill, op).map_err(failure))
+                .map(|(state, _)| state)
+        };
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+        dir::MKDIR_PATHS.take();
+        let installed = sync(Install);
+        let content = fs::read_to_string(&file);
+        let removed = sync(Uninstall);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(installed, Ok(State::Installed));
+        assert_eq!(content.unwrap(), skill.content);
+        assert_eq!(removed, Ok(State::Absent));
+        // Some filesystems return EEXIST even for mkdirat on a read-only volume.
+        assert!(dir::MKDIR_PATHS.take() == [codex.join("skills"), codex.join("skills/hitch-cli")]);
+        assert!(!file.exists());
+    }
 
     #[test]
     fn rejects_codex_redirects_before_creating_directories() {
