@@ -608,6 +608,16 @@ impl EndpointSpawner for Mock {
     }
 }
 
+// Scripted endpoints select behavior by exact business input. Preserve the raw wire in capture tests.
+fn business_input(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix("<hitch_skills>") else {
+        return text;
+    };
+    let (catalog, body) = rest.split_once("</hitch_skills>\n").unwrap();
+    assert!(catalog.contains("hitch-cli") && !body.starts_with("<hitch_skills>"));
+    body
+}
+
 #[async_trait]
 impl AcpEndpoint for Engine {
     fn adapter(&self) -> &AdapterKind {
@@ -621,6 +631,7 @@ impl AcpEndpoint for Engine {
         text: &str,
         tx: Option<mpsc::UnboundedSender<AcpTurnEvent>>,
     ) -> Result<AcpTurnResult, AcpError> {
+        let text = business_input(text);
         if text == "stream credentials" {
             let root = self.edit_root.as_ref().unwrap();
             std::fs::write(root.join(".env.local"), "TOKEN=workspace-密钥-42").unwrap();
@@ -1049,7 +1060,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
         case 'initialize': return send({id,result:{protocolVersion:1}});
         case 'session/new': return send({id,result:{sessionId}});
         case 'session/prompt':
-            if (params.prompt[0].text === 'next') {
+            if (params.prompt[0].text.replace(/^<hitch_skills>.*<\/hitch_skills>\n/, '') === 'next') {
                 const previous = Number(fs.readFileSync('cancelled', 'utf8'));
                 assert.throws(() => process.kill(previous, 0), {code:'ESRCH'});
                 return send({id,result:{stopReason:'end_turn'}});

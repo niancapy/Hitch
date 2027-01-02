@@ -304,6 +304,8 @@ async fn missing_script_interpreter_reports_executable_failure_after_resolution(
     });
     let err = f.manager.spawn(f.request(""), "A").await.unwrap_err();
     let message = err.launch_diagnostic().unwrap();
+    let sessions = f.dir.path().join("runtimes/session-skills");
+    assert_eq!(fs::read_dir(sessions).unwrap().count(), 0);
     assert!(message.contains("codex") && message.contains("解释器"));
     assert!(!message.contains("private-"));
     assert!(matches!(err, PtyError::Io(cause) if cause.kind() == std::io::ErrorKind::NotFound));
@@ -454,7 +456,16 @@ async fn builtin_pi_edits_an_isolated_worktree_and_only_metadata_is_stored() {
     assert_eq!(Path::new(dir), f.home.builtin_pi_agent_dir());
     assert_eq!(
         args,
-        "slot-arg\n--model\ntest-model\n--thinking\nmedium\nrequest-arg"
+        format!(
+            "slot-arg\n--model\ntest-model\n--thinking\nmedium\n--skill\n{}\nrequest-arg",
+            f.dir
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("runtimes/session-skills")
+                .join(&id.0)
+                .display()
+        )
     );
     assert_eq!(
         fs::read_to_string(source.join("file.txt")).unwrap(),
@@ -912,7 +923,18 @@ async fn omp_native_tui_uses_thinking_and_round_trips_the_stored_slot() {
     let (_, args) = output.split_once("argv=").unwrap();
     assert_eq!(
         args.split_once('!').unwrap().0,
-        r#"["--no-session","--model","lab/model","--thinking","high","end"]"#
+        format!(
+            r#"["--no-session","--model","lab/model","--thinking","high","--skill","{}","end"]"#,
+            f.dir
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("runtimes/session-skills")
+                .join(&id.0)
+                .display()
+                .to_string()
+                .replace('\\', r"\\")
+        )
     );
     assert_eq!(
         f.storage
@@ -1025,6 +1047,24 @@ async fn handoff_private_brief_lives_only_with_the_tui() {
         );
     }
     let out = f.until(&session.pty_id, ".md").await;
+    let skills = f
+        .dir
+        .path()
+        .join("runtimes/session-skills")
+        .join(&session.pty_id.0);
+    for name in [
+        "hitch-cli",
+        "hitch-bots",
+        "hitch-rooms",
+        "hitch-orchestration",
+    ] {
+        assert!(
+            fs::read_to_string(skills.join(name).join("SKILL.md"))
+                .unwrap()
+                .contains(&format!("name: {name}"))
+        );
+    }
+    assert!(out.contains("session-skills"));
     assert!(!out.contains("approved brief"));
     assert_eq!(session.session_kind, request.session_kind);
     assert_eq!(
@@ -1036,6 +1076,7 @@ async fn handoff_private_brief_lives_only_with_the_tui() {
         "node"
     );
     f.manager.kill(&session.pty_id).await.unwrap();
+    assert!(!skills.exists());
     assert!(!path.exists());
     request.cwd = Some(f.dir.path().to_string_lossy().into());
     assert!(

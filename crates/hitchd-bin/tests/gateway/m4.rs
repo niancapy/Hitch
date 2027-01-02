@@ -28,7 +28,7 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
         send({type:"response",id,command:type,success:true,data:{sessionId:"pi"}});
         if (type === "prompt") {
             const paid = {role:"assistant", provider:"lab", usage:{input:17, output:4, cost:{total:1.5}},content:[{type:"text",text:"paid"}]};
-            send({type:"agent_end", messages: JSON.parse(line).message === "batch" ? [paid, paid] : [paid]});
+            send({type:"agent_end", messages: JSON.parse(line).message.replace(/^<hitch_skills>.*<\/hitch_skills>\n/, "") === "batch" ? [paid, paid] : [paid]});
         }
         return;
     }
@@ -47,9 +47,13 @@ require("node:readline").createInterface({input: process.stdin}).on("line", line
     if (method === "session/new") result = {sessionId:"s"};
     if (method === "session/set_model") model = params.modelId;
     if (method === "session/prompt") {
-        const text = params.prompt[0].text;
+        const wire = params.prompt[0].text;
+        const text = wire.replace(/^<hitch_skills>.*<\/hitch_skills>\n/, "");
+        if (text.startsWith("<handoff_context>")) {
+            fs.appendFileSync(__dirname + "/handoffs.jsonl", JSON.stringify({model,wire}) + "\n");
+        }
         if (text.endsWith("wire check")) {
-            fs.appendFileSync(__dirname + "/prompts.jsonl", JSON.stringify({pid:process.pid,text}) + "\n");
+            fs.appendFileSync(__dirname + "/prompts.jsonl", JSON.stringify({pid:process.pid,text,wire}) + "\n");
             const stop = text.match(/(cancelled|error) wire check$/);
             if (stop) {
                 send({jsonrpc:"2.0",id,result:{stopReason:stop[1]}});
@@ -304,7 +308,7 @@ async fn retry_cold_bot_turn(reason: &str, terminal: ThreadEventKind) {
     let retry = log[2]["text"].as_str().unwrap();
     assert!(retry.starts_with("<bot_mind"), "{retry}");
     assert!(retry.contains("steady soul") && retry.contains("after failure"));
-    assert!(retry.contains("</bot_mind>\n<history>") && retry.contains("prior wire check"));
+    assert!(retry.contains("</hitch_skills>\n<history>") && retry.contains("prior wire check"));
     assert!(!retry.contains(&text));
     assert!(retry.ends_with("</history>\nagain wire check"));
 }
@@ -337,7 +341,10 @@ async fn bot_mind_wire_prefix_freezes_until_rebind_or_rebuild_and_excludes_child
     let log = wire_prompts(&server);
     let first = log[0]["text"].as_str().unwrap();
     assert!(first.starts_with("<bot_mind"), "{first}");
-    assert!(first.ends_with("</bot_mind>\nfirst wire check"));
+    assert!(
+        first.contains("</bot_mind>\n<hitch_skills>BotHome:")
+            && first.ends_with("</hitch_skills>\nfirst wire check")
+    );
     assert!(first.contains("steady soul") && first.contains("memory-v1 [REDACTED]"));
     assert!(!first.contains("fixture-private-42") && !first.contains("private topic body"));
     assert!(first.find("alpha").unwrap() < first.find("zulu").unwrap());
@@ -388,7 +395,7 @@ async fn bot_mind_wire_prefix_freezes_until_rebind_or_rebuild_and_excludes_child
         fourth.split_once("</bot_mind>").unwrap().0,
         third.split_once("</bot_mind>").unwrap().0
     );
-    assert!(fourth.contains("</bot_mind>\n<history>"));
+    assert!(fourth.contains("</hitch_skills>\n<history>"));
     assert!(fourth.ends_with("</history>\nfourth wire check"));
     assert_eq!(fourth.matches("<bot_mind").count(), 1);
 
@@ -413,7 +420,7 @@ async fn bot_mind_wire_prefix_freezes_until_rebind_or_rebuild_and_excludes_child
         .worker_wait(&scope, &[child.run_id], 5000)
         .await
         .unwrap();
-    assert_eq!(wire_prompts(&server)[4]["text"], "child wire check");
+    assert_eq!(wire_prompts(&server)[4]["wire"], "child wire check");
 
     mesh::pair(&mut ws, &peer).await;
     server.state.reap_idle_sessions_at(
@@ -434,6 +441,7 @@ async fn bot_mind_wire_prefix_freezes_until_rebind_or_rebuild_and_excludes_child
         let text = entry["text"].as_str().unwrap();
         assert!(text.starts_with("<bot_mind") && text.contains("memory-v2"));
         assert!(text.contains("</bot_mind>\n<history>"));
+        assert!(!text.contains("<hitch_skills>"));
         assert_eq!(text.matches("<bot_mind").count(), 1);
     }
 }
@@ -1023,6 +1031,25 @@ async fn check_handoff_retry(remote: bool) {
         .find(|e| e.event_kind == ThreadEventKind::ModelChanged)
         .unwrap();
     assert_eq!(changed.payload["model"], "alternate");
+    if !remote {
+        let log = fs::read_to_string(target.dir.path().join("handoffs.jsonl")).unwrap();
+        let attempts: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(attempts.len(), 2);
+        for attempt in attempts {
+            assert_eq!(
+                attempt["wire"]
+                    .as_str()
+                    .unwrap()
+                    .matches("<hitch_skills>")
+                    .count(),
+                1
+            );
+        }
+        assert!(!json!(&history).to_string().contains("<hitch_skills>"));
+    }
     assert_eq!(changed.payload["origin_node_id"], target.node);
     if remote {
         assert!(

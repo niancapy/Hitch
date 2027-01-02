@@ -574,7 +574,7 @@ async fn bot_tools_bind_cold_start_mind_and_signed_worker_to_home_scope() {
     assert!(a.state.bots().has_frozen_session(&lead));
 }
 
-async fn wait_for_turns(ws: &mut Client, id: &ThreadId, count: usize) {
+pub(super) async fn wait_for_turns(ws: &mut Client, id: &ThreadId, count: usize) {
     timeout(Duration::from_secs(6), async {
         while subscribe(ws, id, 0)
             .await

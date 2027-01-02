@@ -225,6 +225,7 @@ fn conflict_replacement_and_failed_persist_preserve_consistency() {
     let path = home.node_local_toml();
     let original = fs::read(&path).unwrap();
     let patch = NodeSettingsPatch {
+        external_skill_sync: None,
         display_name: Some("node B".into()),
         worktree_root: Some("other".into()),
         daily_api_cap_usd: Some(2.5),
@@ -850,4 +851,43 @@ async fn default_runner_executes_local_fixture_without_a_shell() {
         )
         .await;
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+}
+
+#[test]
+fn legacy_skill_defaults_patch_omission_and_restart() {
+    use hitchd_protocol::{ExternalSkillSync, ExternalSkillTarget::*};
+    let tmp = tempdir().unwrap();
+    let home = HitchHomePaths::new(tmp.path());
+    let config = example();
+    let revision = config.config_revision;
+    assert!(!config.external_skill_sync.enabled);
+    assert_eq!(config.external_skill_sync.targets, [Shared]);
+    let registry = NodeAgentRegistry::new(home.clone(), config);
+    let sync = ExternalSkillSync {
+        enabled: true,
+        targets: vec![Codex, Omp, Claude, Antigravity],
+    };
+    registry
+        .patch_settings(request(
+            revision,
+            NodeSettingsPatch {
+                external_skill_sync: Some(sync.clone()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    registry
+        .patch_settings(request(revision + 1, Default::default()))
+        .unwrap();
+    assert!(matches!(
+        registry.patch_settings(request(revision, Default::default())),
+        Err(ConfigError::RevisionConflict { .. })
+    ));
+    assert_eq!(registry.config().external_skill_sync, sync);
+    assert_eq!(
+        NodeLocalConfig::load_or_default(&home)
+            .unwrap()
+            .external_skill_sync,
+        sync
+    );
 }

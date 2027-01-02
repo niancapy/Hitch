@@ -33,7 +33,7 @@ pub struct NodeAgentRegistry {
     pub(crate) env_remove: Vec<std::ffi::OsString>,
     filter: Option<fn(&mut NodeAgentSlotConfig)>,
     current: Arc<ArcSwap<NodeLocalConfig>>,
-    writer: Mutex<()>,
+    pub(crate) writer: Mutex<()>,
     active: Arc<()>,
 }
 
@@ -179,6 +179,7 @@ impl NodeAgentRegistry {
             os_arch: os_arch.into(),
             daemon_version: daemon_version.into(),
             config_revision: config.config_revision,
+            external_skill_sync: config.external_skill_sync.clone(),
             worktree_root: config.worktree_root.clone(),
             daily_api_cap_usd: safety.daily_api_cap_usd,
             today_api_spent_usd,

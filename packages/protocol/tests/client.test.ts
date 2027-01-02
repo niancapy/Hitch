@@ -1192,3 +1192,14 @@ it("sends versioned room and routine requests and forwards update events", async
   expect(onBotRoutineUpdated).toHaveBeenCalledWith({ bot_id: "a", routine_id: "r" });
   client.disconnect();
 });
+
+it("routes skill operations to the owner node and preserves revisions", async () => {
+  const { client, first } = setup();
+  const change = { target_node_id: "lab", expected_revision: 3, targets: ["shared" as const] };
+  const replies = [client.nodeSkillsStatus(), client.nodeSkillsInstall(change), client.nodeSkillsUninstall(change)];
+  expect(first.sent.map(({ method, params }) => [method, params])).toEqual([
+    ["node.skills_status", {}], ["node.skills_install", change], ["node.skills_uninstall", change],
+  ]);
+  for (const { id } of first.sent) first.receive({ id, result: { config_revision: 3, targets: [] } });
+  expect((await Promise.all(replies)).map(r => r.config_revision)).toEqual([3, 3, 3]);
+});

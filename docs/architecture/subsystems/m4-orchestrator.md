@@ -100,3 +100,9 @@ thread.handoff 提取源工作区差异，HandoffEngine 校验目标与降级链
 - 客户端应在首次发送前生成 `handoff_id`，不传时由网关生成并返回。请求超时或关联写入未确认时，向原控制端用相同 ID 和原参数重试。目标以控制端和 ID 独占登记，重复请求核对摘要并返回原对象键，参数冲突或崩溃后启动结果未明时返回 409。源、目标和控制端在各自 `HITCH_HOME/handoff-links/` 保存关联键、请求摘要和必要的展示元数据。重试补记缺失的关联，不保存预览和简报正文。对象已删除时不重建。
 
 [网关回归](../../../crates/hitchd-bin/tests/gateway/handoff.rs) 在同机、控制端到对端、对端到控制端和两台远端之间分别执行四条路径。
+
+## Direct 根线程的协作工具
+
+[同一会话 Broker](../../../crates/hitchd-bin/src/gateway/collaboration.rs) 为 depth 0 提供 `skill_read` 和 `hosts_list`。设备摘要只投影节点、别名、在线状态、启用的引擎及挂载摘要，排除 SSH 与 Relay 连接参数。关闭 `bots_enabled` 保留这两个工具和原有 Worker 工具，拒绝 Bot、群聊和目标操作。depth 1 仍只可调用 `worker_ask` 与 `worker_done`。
+
+开启 Bot 后可用 `bot_list` 查找对象、`bot_consult` 等待隔离只读答复、`bot_ask` 获取异步回执。`bot_offer` 强制进入主人 Inbox 审批。`room_list` 与 `room_messages` 用于查群和分页读取消息，每页最多 50 条。`room_post` 以主人身份写入，正文标注 Direct 线程，重试须复用请求 UUID。`room_goal_get/set/clear` 沿用共享目标的版本及请求 ID 检查。响应脱敏后按 JSON 编码限制为 128 KiB，截断时返回 `truncated`。

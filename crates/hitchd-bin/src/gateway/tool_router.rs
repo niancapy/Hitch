@@ -266,6 +266,29 @@ impl BotToolRouter {
                     return Err(INVALID);
                 }
                 match (pack.as_str(), action.as_str()) {
+                    ("skills", "skill_read") => {
+                        super::collaboration::read(&payload).map_err(|_| INVALID)
+                    }
+                    ("room_goal", "goal_get" | "goal_set" | "goal_clear")
+                    | ("bot_consult", "bot_consult") => {
+                        if matches!(action.as_str(), "goal_set" | "goal_clear")
+                            && scope.mind_access_mode == BotMindAccessMode::ReadOnly
+                        {
+                            return Err("ReadOnly");
+                        }
+                        let consult = pack == "bot_consult";
+                        state
+                            .bot_action(&bot, super::collaboration::BotAction { action, payload })
+                            .await
+                            .map_err(|e| match e.code {
+                                409 => "revision_conflict",
+                                -32602 => INVALID,
+                                403 if consult => "consult_forbidden",
+                                403 if e.message == "not_room_member" => "not_room_member",
+                                403 => DENIED,
+                                _ => "collaboration_failed",
+                            })
+                    }
                     ("bot_factory", "hosts_summary") if payload == json!({}) => {
                         let entries = state
                             .orchestrator()
@@ -531,6 +554,21 @@ impl BotToolRouter {
             })
         };
         let guide = match pack {
+            "skills" => {
+                actions["skill_read"] = super::collaboration::skill_schema();
+                "Read a built-in guide by name."
+            }
+            "room_goal" => {
+                for action in ["goal_get", "goal_set", "goal_clear"] {
+                    actions[action] = super::collaboration::goal_schema(action);
+                }
+                "Members only. Read the current revision and use a request UUID for each write."
+            }
+            "bot_consult" => {
+                actions["bot_consult"] =
+                    object(json!({"bot":string,"text":string}), &["bot", "text"]);
+                "Ask a mutually visible Bot by ID for an isolated read-only answer. No self or recursive requests."
+            }
             "bot_factory" => {
                 actions = json!({"hosts_summary":empty,"bots_summary":empty});
                 let binding = object(
@@ -692,7 +730,7 @@ impl BotToolHandler for BotToolRouter {
             }
             Err(code) => json!({"error":code}),
         };
-        state.redactor.redact_json(&result)
+        super::collaboration::bounded(state.redactor.redact_json(&result))
     }
 }
 

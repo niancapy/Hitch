@@ -58,3 +58,9 @@ TUI 批注通过 `pty.write_input` 发送 `{ pty_id, data }`，按当前连接�
 宿主在环形缓冲锁内只复制末尾至多 128 KiB。窗口失去开头时丢弃首个不完整行，无法安全解码时返回空摘录及 `truncated: true`，允许手填。去除控制序列、规范换行、按工作区密钥及凭据规则脱敏后截取尾部。默认 4000 字符，上限 8000 字符和 8192 UTF-8 字节。只读 Git 状态按真实工作区范围提取，跳过敏感路径和链接，至多 128 个文件及 4096 字节状态文字。预览不写事件、日志或文件，取消时客户端丢弃。交接请求独立提交确认稿。
 
 目标 TUI 使用 `HITCH_HOME/handoff-briefs/` 下独占创建的随机 Markdown 文件。拒绝目录重定向和工作区内落盘。Unix 目录权限 0700、文件权限 0600。内置引擎通过独立参数收到短引导和目标机文件位置，Antigravity 使用 `-i`。正文不进参数、环境或会话摘要。自定义 ACP 必须配置 `tui_command`，启动后以 `requires_manual_copy: true` 提示用户手动引用。返回的 `brief_path` 相对目标 HITCH_HOME。进程退出或启动失败时释放文件，启动守护进程和写新稿时清扫超过 24 小时的遗留稿。
+
+## TUI 会话技能
+
+目标节点为每个 Agent TUI 在 `HITCH_HOME/runtimes/session-skills/<pty-id>/` 独占创建四份内置技能。PlainShell 不参与。Unix 目录 0700、文件 0600，拒绝重定向。启动失败或子进程退出时释放目录，管理器启动时清理 24 小时前遗留的 UUID 目录。保留 `HITCH_AGENT_CONTEXT=1`，剥离主人、Worker 和工具 Broker 凭据。
+
+[引导参数](../../../crates/hitchd-pty/src/tui_launcher.rs) 对 OMP 与两种 Pi 使用 `--skill`，保留各自目录和会话策略。Claude 通过 `--plugin-dir` 加载会话内的 `skills/`，追加系统引导。Codex 与 Antigravity 将技能目录和可选交接路径合入一个位置参数或一次 `-i`。CustomAcp 不追加未知参数。会话引导独立于主人选择的持久化安装。

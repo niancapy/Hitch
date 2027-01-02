@@ -85,6 +85,8 @@ pub enum QuotaHealthState {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct NodeSettingsSnapshot {
+    #[serde(default)]
+    pub external_skill_sync: ExternalSkillSync,
     pub node_id: NodeId,
     pub display_name: String,
     pub os_arch: String,
@@ -153,6 +155,9 @@ pub struct NodeAgentSlotPatch {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct NodeSettingsPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub external_skill_sync: Option<ExternalSkillSync>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub display_name: Option<String>,
@@ -352,4 +357,92 @@ pub enum RelayStatus {
     Reconnecting,
     Rejected,
     CredentialsRequired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalSkillTarget {
+    Shared,
+    Codex,
+    Claude,
+    Omp,
+    Antigravity,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExternalSkillSync {
+    pub enabled: bool,
+    pub targets: Vec<ExternalSkillTarget>,
+}
+
+impl Default for ExternalSkillSync {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            targets: vec![ExternalSkillTarget::Shared],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct NodeSkillsStatusParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct NodeSkillsChangeParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+    #[serde(
+        default,
+        with = "crate::safe_int",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional, type = "number")]
+    pub expected_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub targets: Option<Vec<ExternalSkillTarget>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalSkillState {
+    Absent,
+    Installed,
+    Outdated,
+    Modified,
+    Conflict,
+    Unsupported,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ExternalSkillStatus {
+    pub name: String,
+    pub status: ExternalSkillState,
+    pub managed_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ExternalSkillTargetStatus {
+    pub target: ExternalSkillTarget,
+    pub path: String,
+    pub status: ExternalSkillState,
+    pub skills: Vec<ExternalSkillStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct NodeSkillsResult {
+    pub node_id: NodeId,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub config_revision: u64,
+    pub targets: Vec<ExternalSkillTargetStatus>,
 }

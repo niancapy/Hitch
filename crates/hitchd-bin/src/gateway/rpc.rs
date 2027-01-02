@@ -24,6 +24,10 @@ pub(super) fn response(id: JsonRpcId, result: RpcResult<Value>) -> JsonRpcRespon
 pub(super) fn target(call: &RpcCall) -> RpcResult<Option<&NodeId>> {
     Ok(match call {
         RpcCall::NodeSettingsGet(p) | RpcCall::NodeAgentsProbe(p) => Some(&p.target_node_id),
+        RpcCall::NodeSkillsStatus(p) => p.target_node_id.as_ref(),
+        RpcCall::NodeSkillsInstall(p) | RpcCall::NodeSkillsUninstall(p) => {
+            p.target_node_id.as_ref()
+        }
         RpcCall::NodeSettingsPatch(p) => Some(&p.target_node_id),
         RpcCall::NodeBuiltinPiProvidersGet(p) => Some(&p.target_node_id),
         RpcCall::NodeBuiltinPiProvidersPut(p) => Some(&p.target_node_id),
@@ -378,6 +382,14 @@ impl GatewayState {
             }
             RpcCall::ThreadList(params) => encode(self.list_chats(params).await?),
             RpcCall::InboxResolvePermission(params) => self.resolve_permission(params, None),
+            RpcCall::NodeSkillsStatus(_)
+            | RpcCall::NodeSkillsInstall(_)
+            | RpcCall::NodeSkillsUninstall(_) => {
+                let state = self.clone();
+                tokio::task::spawn_blocking(move || state.skills(call))
+                    .await
+                    .map_err(internal)?
+            }
             RpcCall::NodeSettingsGet(p) => {
                 self.local(&p.target_node_id)?;
                 encode(self.settings(None)?)

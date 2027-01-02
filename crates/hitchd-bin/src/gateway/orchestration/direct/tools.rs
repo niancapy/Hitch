@@ -146,6 +146,9 @@ impl GatewayState {
         self.redactor
             .load_workspace_env_files(workspace::root(&t)?)
             .map_err(internal)?;
+        if !name.starts_with("worker_") {
+            return self.collaboration_call(&t, name, args).await;
+        }
         let mut visible = vec![t.origin_node_id.clone()];
         if let Some(project) = &t.project_id {
             for m in self
@@ -288,6 +291,9 @@ impl BotToolHandler for Root {
         cancel["name"] = json!("worker_cancel");
         tools.push(cancel);
         tools.push(json!({"name":"worker_list","description":"List this parent's tasks and runs.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}));
+        tools.extend(crate::gateway::collaboration::tools(
+            self.0.upgrade().is_some_and(|s| s.bots_enabled),
+        ));
         json!({"tools":list})
     }
 
@@ -301,6 +307,6 @@ impl BotToolHandler for Root {
                 json!({"error":if e.code == -32602 {"invalid_request"}else{&e.message},"code":e.code,"data":e.data})
             }
         };
-        state.redactor.redact_json(&result)
+        crate::gateway::collaboration::bounded(state.redactor.redact_json(&result))
     }
 }
