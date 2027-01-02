@@ -164,19 +164,15 @@ pub(super) fn guide(
         guide_root.display()
     );
     let args = command.get_argv_mut();
-    let end = args
-        .iter()
-        .position(|arg| arg == "--")
-        .unwrap_or(args.len());
-    let pos = (args.len() - extra.len()).min(end);
+    let base = args.len() - extra.len();
     match adapter {
         AdapterKind::CustomAcp { .. } => return,
         AdapterKind::BuiltinPi | AdapterKind::SystemPi | AdapterKind::Omp => {
-            args.splice(pos..pos, ["--skill".into(), dir.as_os_str().to_owned()]);
+            args.splice(base..base, ["--skill".into(), dir.as_os_str().to_owned()]);
         }
         AdapterKind::Claude => {
             args.splice(
-                pos..pos,
+                base..base,
                 [
                     "--plugin-dir".into(),
                     dir.as_os_str().to_owned(),
@@ -189,7 +185,12 @@ pub(super) fn guide(
             let prompt =
                 handoff.map_or_else(|| catalog.clone(), |text| format!("{catalog} {text}"));
             if *adapter == AdapterKind::Antigravity {
-                for i in 1..end {
+                let start = args[..base]
+                    .iter()
+                    .rposition(|a| a == "--")
+                    .map_or(1, |i| i + 1);
+                let end = base + extra.iter().position(|a| a == "--").unwrap_or(extra.len());
+                for i in start..end {
                     let Some(arg) = args[i].to_str() else {
                         continue;
                     };
@@ -207,7 +208,7 @@ pub(super) fn guide(
                     }
                     return;
                 }
-                args.splice(pos..pos, ["-i".into(), prompt.into()]);
+                args.splice(base..base, ["-i".into(), prompt.into()]);
             } else if let Some(index) = positional_prompt(args) {
                 args[index].push(" ");
                 args[index].push(prompt);
@@ -440,6 +441,26 @@ mod tests {
             .iter()
             .map(|v| v.to_str().unwrap().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn guide_flags_follow_wrapper_and_precede_request_separator() {
+        let extra = ["--".to_owned(), "prior".to_owned()];
+        for (adapter, flag) in [
+            (AdapterKind::BuiltinPi, "--skill"),
+            (AdapterKind::SystemPi, "--skill"),
+            (AdapterKind::Omp, "--skill"),
+            (AdapterKind::Claude, "--plugin-dir"),
+            (AdapterKind::Antigravity, "-i"),
+        ] {
+            let mut cmd = CommandBuilder::new("node");
+            cmd.args(["-e", "...", "--"]);
+            cmd.args(&extra);
+            guide(&mut cmd, &adapter, Path::new("guides"), None, &extra);
+            let args = cmd.get_argv();
+            assert_eq!(args[1..5], ["-e", "...", "--", flag]);
+            assert_eq!(args[args.len() - 2..], ["--", "prior"]);
+        }
     }
 
     #[test]

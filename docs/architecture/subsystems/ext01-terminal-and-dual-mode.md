@@ -64,3 +64,5 @@ TUI 批注通过 `pty.write_input` 发送 `{ pty_id, data }`，按当前连接�
 目标节点为每个 Agent TUI 在 `HITCH_HOME/runtimes/session-skills/<pty-id>/` 独占创建四份内置技能。PlainShell 不参与。Unix 目录 0700、文件 0600，拒绝重定向。启动失败或子进程退出时释放目录，管理器启动时清理 24 小时前遗留的 UUID 目录。保留 `HITCH_AGENT_CONTEXT=1`，剥离主人、Worker 和工具 Broker 凭据。
 
 [引导参数](../../../crates/hitchd-pty/src/tui_launcher.rs) 对 OMP 与两种 Pi 使用 `--skill`，保留各自目录和会话策略。Claude 通过 `--plugin-dir` 加载会话内的 `skills/`，追加系统引导。Codex 与 Antigravity 将技能目录和可选交接路径合入一个位置参数或一次 `-i`。CustomAcp 不追加未知参数。会话引导独立于主人选择的持久化安装。
+
+新增的 `--skill`、`--plugin-dir` 和 `-i` 位于槽位 `tui_extra_args` 与引擎默认参数之后、请求 `extra_args` 之前。Antigravity 查找已有提示选项时跳过包装命令最后一个 `--` 及之前的参数，遇到请求中的第一个 `--` 即停止。
