@@ -55,6 +55,7 @@ export function readActor(values: FormData, gateway: Gateway, room?: RoomRecord)
 }
 
 export function TicketFields({ ticket }: { ticket?: TicketRecord }) {
+  const [count, setCount] = useState(ticket?.verify_commands.length ?? 0);
   return <>
     <label>标题<Input name="title" required pattern=".*\S.*" defaultValue={ticket?.title} /></label>
     <label>说明<Textarea rows={3} name="description" defaultValue={ticket?.description_md} /></label>
@@ -62,22 +63,33 @@ export function TicketFields({ ticket }: { ticket?: TicketRecord }) {
     <label>优先级<select name="priority" defaultValue={ticket?.priority ?? "p2"}>
       {["p0", "p1", "p2", "p3"].map(p => <option key={p} value={p}>{p.toUpperCase()}</option>)}
     </select></label>
-    <label>验证命令<Textarea rows={2} name="verify" placeholder="每行一条命令" defaultValue={ticket?.verify_commands.join("\n")} /></label>
+    {ticket ? <>
+      {Array.from({ length: count }, (_, i) => <label key={i}>验证命令 {i + 1}
+        <Textarea rows={2} name="verify" placeholder="清空可移除此命令" defaultValue={ticket.verify_commands[i]} />
+      </label>)}
+      <Button onClick={() => setCount(count + 1)}>添加验证命令</Button>
+    </> : <label>验证命令<Textarea rows={2} name="verify" placeholder="每行一条命令" /></label>}
     <label className="row"><input type="checkbox" name="heterogeneous"
       defaultChecked={ticket?.require_heterogeneous_review ?? true} />异构盲审</label>
   </>;
 }
 
-export function ticketFields(values: FormData) {
+export function ticketFields(values: FormData, original?: TicketRecord) {
+  // Textareas normalize CRLF, and a single shell command can span multiple lines.
+  const unchanged = (value: string, before?: string) => before?.replace(/\r\n?/g, "\n") === value ? before : value;
+  const title = String(values.get("title"));
   return {
-    title: String(values.get("title")).trim(), description_md: String(values.get("description")),
-    acceptance_md: String(values.get("acceptance")), priority: values.get("priority") as TicketPriority,
-    verify_commands: String(values.get("verify")).split("\n").map(c => c.trim()).filter(Boolean),
+    title: title === original?.title.replace(/[\r\n]/g, "") ? original.title : title.trim(),
+    description_md: unchanged(String(values.get("description")), original?.description_md),
+    acceptance_md: unchanged(String(values.get("acceptance")), original?.acceptance_md),
+    priority: values.get("priority") as TicketPriority,
+    verify_commands: original ? values.getAll("verify").map((v, i) => unchanged(String(v), original.verify_commands[i])).filter(v => v.trim())
+      : String(values.get("verify")).split("\n").map(c => c.trim()).filter(Boolean),
     require_heterogeneous_review: values.has("heterogeneous"),
   };
 }
 
-export function useTicketRequest() {
+function useTicketRequest() {
   const last = useRef<{ key: string; id: string }>(undefined);
   return (method: string, params: object) => {
     const key = JSON.stringify([method, params]);

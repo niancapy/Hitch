@@ -4,9 +4,10 @@ import { Button, Input, ProposalCard, Sheet, Textarea } from "@hitch/ui-core";
 import type { Gateway } from "./Bots";
 import { SubtaskPanel } from "./SubtaskPanel";
 import {
-  inTicketInbox, readActor, statusNames, TicketActor, TicketFields, ticketFields, ticketScope, useTicketRequest,
+  inTicketInbox, readActor, statusNames, TicketActor, TicketFields, ticketFields, ticketScope,
 } from "./Tickets";
 import { ticketPage } from "./useGateway";
+import { requestId } from "./uuid";
 
 type Context = { ticket: TicketRecord; gateway: Gateway };
 type Write = Extract<RpcContract, { result: TicketRecord; params: { expected_revision: number } }>;
@@ -73,14 +74,16 @@ function TicketLinks({ ticket, gateway }: Context) {
     let current = true;
     setError("");
     setArtifact(undefined);
-    void client.meshListArtifacts({ target_node_id: host_node_id, issue_id: ticket_id }).then(rows => {
+    void client.meshListArtifacts({ target_node_id: host_node_id, issue_id: ticket_id,
+      thread_id: linked_parent_thread_id ?? undefined }).then(rows => {
       if (!current) return;
-      const match = rows.find(row => row.artifact_id === latest_artifact_id && row.issue_id === ticket_id);
+      const match = rows.find(row => row.artifact_id === latest_artifact_id && row.issue_id === ticket_id &&
+        (!linked_parent_thread_id || row.thread_id === linked_parent_thread_id));
       if (!match) throw new Error("宿主未返回关联产物。");
       setArtifact(match);
     }).catch(cause => { if (current) setError(String(cause)); });
     return () => { current = false; };
-  }, [client, reconnectEpoch, view, latest_artifact_id, ticket_id, host_node_id]);
+  }, [client, reconnectEpoch, view, latest_artifact_id, ticket_id, host_node_id, linked_parent_thread_id]);
   const run = linked_run_id && linked_parent_thread_id;
   if (!linked_run_id && !latest_artifact_id) return null;
   return <section>
@@ -104,13 +107,13 @@ export function TicketDrawer({ gateway, ticket, rooms, onClose }: Context & { ro
   const { ticket_id, host_node_id, status, active_proposal_id, linked_run_id, block_kind } = ticket;
   const [trigger] = useState(() => document.activeElement as HTMLElement);
   const [detail, setDetail] = useState<TicketGetResult>();
-  const [draft, setDraft] = useState<{ action: Action; original: TicketRecord; revision: number }>();
+  const [draft, setDraft] = useState<{ action: Action; original: TicketRecord; revision: number; reviewId?: string }>();
+  const unconfirmed = useRef<{ intent: string; expected_revision: number; request_id: string }>(undefined);
   const [error, setError] = useState("");
   const [readError, setReadError] = useState("");
   const [conflict, setConflict] = useState(false);
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(true);
-  const idFor = useTicketRequest();
   const version = useRef(0);
   const online = gateway.ticketOnline(host_node_id);
   const root = gateway.tickets.find(t => t.ticket_id === ticket.root_ticket_id);
@@ -121,7 +124,11 @@ export function TicketDrawer({ gateway, ticket, rooms, onClose }: Context & { ro
   const held = paused || roomHold;
   const receipt = ticket.latest_verify_receipt;
   const proposal = gateway.ticketProposals.find(p => p.kind === "decision_gate" && p.proposal_id === active_proposal_id);
-  const stale = conflict || (draft && draft.revision !== ticket.revision);
+  const reviewId = detail?.reviews.find(r => r.verdict === "pending")?.review_id;
+  const differentReview = draft?.action === "打回返工" &&
+    (reviewId !== draft.reviewId || !inTicketInbox(ticket, local?.node_id) || status !== "in_review" ||
+     ticket.rework_count !== draft.original.rework_count);
+  const stale = conflict || differentReview || (draft && draft.revision !== ticket.revision);
   const locked = !online || loading || saving || !!readError || !!stale;
   const ended = status === "done" || status === "cancelled";
   const executor = ticket.assignee_kind === "human" && ticket.assignee_id === local?.node_id && ticket.assignee_node_id === local.node_id;
@@ -162,19 +169,27 @@ export function TicketDrawer({ gateway, ticket, rooms, onClose }: Context & { ro
   async function write({ method, fields }: Mutation) {
     if (locked || client.state !== "connected" ||
       (held && method !== "ticket.cancel" && (method !== "ticket.hold_set" || roomHold))) return;
-    const params = { ...ticketScope(ticket), ...fields };
-    const request_id = idFor(method, params);
+    const intent = JSON.stringify([method, fields]);
+    // A push may have advanced the revision before a lost RPC receipt. Replay the original CAS.
+    const attempt = unconfirmed.current?.intent === intent ? unconfirmed.current :
+      { intent, expected_revision: ticket.revision, request_id: requestId() };
     setSaving(true);
     setError("");
     try {
       await gateway.requireTicketHost(host_node_id);
-      const next = await client.call(method, { ...params, request_id });
+      unconfirmed.current = attempt;
+      const next = await client.call(method, { host_node_id, ticket_id, ...fields,
+        expected_revision: attempt.expected_revision, request_id: attempt.request_id });
       if (next.ticket_id !== ticket_id || next.host_node_id !== host_node_id) throw new Error("工单回执归属不匹配");
+      unconfirmed.current = undefined;
       gateway.applyTicket(next);
       setDraft(undefined);
     } catch (cause) {
-      if ((cause as { code?: number }).code === 409) setConflict(true);
-      else setError(String(cause));
+      if ((cause as { code?: number }).code === 409) {
+        unconfirmed.current = undefined;
+        setConflict(true);
+      }
+      setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setSaving(false);
     }
@@ -185,8 +200,8 @@ export function TicketDrawer({ gateway, ticket, rooms, onClose }: Context & { ro
     const note = String(data.get("note") ?? "").trim();
     switch (draft.action) {
       case "编辑工单": {
-        const values = ticketFields(data);
         const original = draft.original;
+        const values = ticketFields(data, original);
         // A conflict refresh must not overwrite concurrent changes to untouched fields.
         const fields = Object.fromEntries(Object.entries(values).filter(([key, value]) =>
           JSON.stringify(original[key as keyof typeof values]) !== JSON.stringify(value)));
@@ -220,7 +235,7 @@ export function TicketDrawer({ gateway, ticket, rooms, onClose }: Context & { ro
   function begin(action: Action) {
     return <Button disabled={locked || held} onClick={() => {
       setError("");
-      setDraft({ action, original: ticket, revision: ticket.revision });
+      setDraft({ action, original: ticket, revision: ticket.revision, reviewId });
     }}>{action}</Button>;
   }
 
@@ -264,7 +279,9 @@ export function TicketDrawer({ gateway, ticket, rooms, onClose }: Context & { ro
       {!online && ticketsReady && !error && !readError && !stale &&
         <Button disabled={loading} onClick={() => refresh(true)}>刷新同步</Button>}
       {(readError || error || stale) && <div role="alert" className="row flex-wrap">
-        {stale && "版本冲突，草稿已保留。请刷新后核对修改。"}{readError || error}
+        {differentReview ? "验收轮次或验收人已变化。请保留需要的意见，返回后重新审阅。" :
+          stale && (draft ? "版本冲突或宿主未放行，草稿已保留。请刷新后核对修改。" : "版本冲突或宿主未放行，请刷新后重试。")}
+        {readError || error}
         <Button disabled={saving || loading || !ticketsReady} onClick={() => refresh(true)}>刷新同步</Button>
       </div>}
       {draft ? <form className="ticket-form" onSubmit={e => { e.preventDefault(); void submit(new FormData(e.currentTarget)); }}>

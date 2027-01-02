@@ -11,11 +11,12 @@ const status = {
   blocked: "阻塞", ready: "就绪", dispatched: "执行中", succeeded: "已完成", failed: "失败", cancelled: "已取消",
 };
 
-function asTask(t: TicketRecord, group_id: string): RoomGoalTask {
+function asTask(t: TicketRecord, group_id: string, worker?: RoomGoalTask): RoomGoalTask {
   const state = t.status === "blocked" ? (t.block_kind === "failure" ? "failed" : "blocked") :
     t.status === "open" ? "ready" : t.status === "done" ? "succeeded" : t.status === "cancelled" ? "cancelled" : "dispatched";
   return { ...t, group_id, task_id: t.ticket_id, description: t.description_md, status: state,
-    linked_task_id: t.linked_orch_task_id, artifact_id: t.latest_artifact_id, gate_pending: !!t.active_proposal_id,
+    linked_task_id: t.linked_orch_task_id, artifact_id: worker?.artifact_id ?? t.latest_artifact_id,
+    gate_pending: !!t.active_proposal_id || !!worker?.gate_pending,
     assignee_bot_id: t.assignee_kind === "bot" ? t.assignee_id : null };
 }
 
@@ -37,7 +38,14 @@ export function RoomGoals({ gateway, room, onOpenTicket }: {
     const rows = page.status === "fulfilled" ? page.value.rows : undefined;
     if (board.status === "rejected" && !(rows?.length && [404, 408].includes(board.reason?.code))) throw board.reason;
     const goal = board.status === "fulfilled" ? board.value : undefined;
-    const tasks = rows ? rows.map(row => asTask(row, group_id)) : await client.groupTaskList({ group_id });
+    // Only the compatibility projection includes pending Worker questions and live deliveries.
+    const linked = rows?.some(t => t.linked_run_id && gateway.ticketOnline(t.host_node_id));
+    const projection = !rows || (linked && goal) ? await client.groupTaskList({ group_id }) : [];
+    const workers = new Map(projection.filter(t => t.linked_run_id && t.group_id === group_id).map(t => [t.task_id, t]));
+    const tasks = rows ? rows.map(row => {
+      const worker = workers.get(row.ticket_id);
+      return asTask(row, group_id, worker?.linked_run_id === row.linked_run_id ? worker : undefined);
+    }) : projection;
     if ((goal && goal.group_id !== group_id) || tasks.some(t => t.group_id !== group_id)) throw new Error("群目标或任务归属不匹配");
     return { goal, tasks, tickets: new Map(rows?.map(t => [t.ticket_id, t])) };
   }, revision);

@@ -5553,7 +5553,7 @@ it("Tickets scopes Worker decisions and late feedback to content_id and opens Ru
   let fail!: (error: Error) => void;
   const { calls, push, replies } = await openTicket(row, { "orchestrator.tasks_list": panelData({ ...task, delivery, pending_gate: gate }),
     "orchestrator.gate_resolve": new Promise(resolve => { fail = resolve; }),
-    "mesh.list_artifacts": [{ artifact_id: "art", issue_id: "tk", file_name: "bundle.patch" }] });
+    "mesh.list_artifacts": [{ artifact_id: "art", issue_id: "tk", thread_id: "t", file_name: "bundle.patch", byte_size: 48 }] });
   typeIn("答复", "旧答案");
   await click("提交答复");
   replies["orchestrator.tasks_list"] = panelData({ ...task, delivery, pending_gate: { ...gate, content_id: "second" } });
@@ -5656,4 +5656,90 @@ it("Tickets preserves paged audit history and asks for the next sequence after a
   await click("加载更多事件");
   expect(screen.getByText("后续记录")).toBeTruthy();
   expect(calls).toContainEqual({ method: "ticket.events", params: { ticket_id: "tk", host_node_id: "local", after_seq: 1, limit: 30 } });
+});
+
+it("Tickets keeps the host verification diagnosis and reviewer after a 409", async () => {
+  await openTicket({ ...myTicket, status: "in_progress", mount_id: "mnt" }, { ...remoteReplies,
+    "ticket.submit_review": new Error("Verification exited 1: test failed") });
+  await click("提交验收");
+  typeIn("验收人", "human:remote");
+  await click("确认提交");
+  expect(screen.getByRole("alert").textContent).toContain("Verification exited 1: test failed");
+  await click("刷新同步");
+  expect(screen.getByLabelText<HTMLSelectElement>("验收人").value).toBe("human:remote");
+});
+
+it("Tickets requests remote artifacts with the authorized parent and rejects unrelated metadata", async () => {
+  const row = { ...ticket, host_node_id: "remote", linked_parent_thread_id: "parent", linked_run_id: "run",
+    latest_artifact_id: "art" };
+  const { calls } = await openTicket(row, { ...remoteReplies, "mesh.list_artifacts": [
+    { artifact_id: "art", issue_id: "tk", thread_id: "unrelated", file_name: "wrong.patch" },
+    { artifact_id: "art", issue_id: "tk", thread_id: "parent", file_name: "right.patch", byte_size: 198 },
+  ] });
+  await click("Artifact");
+  expect(calls).toContainEqual({ method: "mesh.list_artifacts",
+    params: { target_node_id: "remote", thread_id: "parent", issue_id: "tk" } });
+  expect(screen.queryByText(/wrong.patch/)).toBeNull();
+  expect(screen.getByText(/right.patch/).textContent).toContain("198 B");
+});
+
+it("Tickets preserves linked Worker gate and artifact metadata in the native Room projection", async () => {
+  const row = { ...ticket, group_id: "r", ticket_id: "check", linked_parent_thread_id: "t", status: "in_progress",
+    linked_run_id: "run", linked_orch_task_id: "worker" } as const;
+  const { replies, push } = await mountRooms({ ...ticketData(row), "group.goal_get": goal, "group.task_list": [checklist] });
+  await click("打开群聊 校对组");
+  await click("目标");
+  const item = () => screen.getByRole("article", { name: "发布校验" });
+  expect(item().textContent).toMatch(/产物 · bundle.*待审批/);
+  replies["group.task_list"] = [{ ...checklist, linked_run_id: "another" }];
+  await act(async () => push("event.group_goal_updated", { group_id: "r" }));
+  expect(item().textContent).not.toMatch(/bundle|待审批/);
+});
+
+it("Tickets never rewrites a multiline verification command or untouched CRLF body when rebasing a title", async () => {
+  const original = { ...ticket, description_md: "first\r\nsecond", verify_commands: ["export CHECK_SCOPE=all\nnode verify.js", "  pnpm test  "] };
+  const { calls, replies } = await openTicket(original, { "ticket.update": new Error("conflict") });
+  await click("编辑工单");
+  typeIn("标题", "修正标题");
+  await click("保存修改");
+  replies["ticket.get"] = ticketDetail({ ...original, revision: 8, verify_commands: ["pnpm lint"] });
+  await click("刷新同步");
+  await click("保存修改");
+  expect(calls.filter(c => c.method === "ticket.update").map(c => c.params)).toEqual([
+    { ...ticketBase, title: "修正标题" }, { ...ticketBase, expected_revision: 8, title: "修正标题" }]);
+});
+
+it("Tickets replays the original revision and UUID when the committed comment arrives before a lost receipt", async () => {
+  let timeout!: (error: Error) => void;
+  const { calls, push, replies } = await openTicket(ticket, { "ticket.comment": new Promise(resolve => { timeout = resolve; }) });
+  await click("评论");
+  typeIn("评论内容", "只发一次");
+  await click("发送评论");
+  const snapshot = { ...ticket, revision: 8, host_seq: 10 };
+  replies["ticket.get"] = ticketDetail(snapshot);
+  await act(async () => push("event.ticket_updated", { ...snapshot, snapshot, event: {} }));
+  await act(async () => timeout(Object.assign(new Error("timeout"), { code: 408 })));
+  await click("刷新同步");
+  replies["ticket.comment"] = snapshot;
+  await click("发送评论");
+  const comments = calls.filter(c => c.method === "ticket.comment").map(c => c.params);
+  expect(comments).toEqual([{ ...ticketBase, body_md: "只发一次" }, comments[0]]);
+});
+
+it("Tickets never applies review findings to a different pending review after sync", async () => {
+  const review = { review_id: "first", verdict: "pending", round: 1, reviewer_id: "local", reviewer_node_id: "local" };
+  const { calls, replies, push } = await openTicket(reviewTicket, { "ticket.get": { ...ticketDetail(reviewTicket), reviews: [review] } });
+  await click("打回返工");
+  typeIn("返工意见", "第一轮不符");
+  const snapshot = { ...reviewTicket, revision: 10, host_seq: 15, rework_count: 2 };
+  replies["ticket.get"] = { ...ticketDetail(snapshot), reviews: [{ ...review, review_id: "second", round: 2 }] };
+  await act(async () => push("event.ticket_updated", { ...snapshot, snapshot, event: {} }));
+  await click("刷新同步");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("返工意见").value).toBe("第一轮不符");
+  await click("确认打回");
+  expect(calls.map(c => c.method)).not.toContain("ticket.review");
+  expect(screen.getByRole("alert").textContent).toContain("验收轮次");
+  await click("返回");
+  await click("打回返工");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("返工意见").value).toBe("");
 });
