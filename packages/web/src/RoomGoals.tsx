@@ -1,8 +1,9 @@
 import { useState } from "react";
-import type { RoomGoal, RoomGoalTask, RoomRecord } from "@hitch/protocol";
+import type { RoomGoal, RoomGoalTask, RoomRecord, TicketRecord } from "@hitch/protocol";
 import { Button, Input, Textarea } from "@hitch/ui-core";
 import type { Gateway } from "./Bots";
 import { roomMembers } from "./RoomDialog";
+import { readTickets } from "./useGateway";
 import { usePlanning } from "./Planning";
 import { requestId } from "./uuid";
 
@@ -10,7 +11,17 @@ const status = {
   blocked: "阻塞", ready: "就绪", dispatched: "执行中", succeeded: "已完成", failed: "失败", cancelled: "已取消",
 };
 
-export function RoomGoals({ gateway, room }: { gateway: Gateway; room: RoomRecord }) {
+function asTask(t: TicketRecord, group_id: string): RoomGoalTask {
+  const state = t.status === "blocked" ? (t.block_kind === "failure" ? "failed" : "blocked") :
+    t.status === "open" ? "ready" : t.status === "done" ? "succeeded" : t.status === "cancelled" ? "cancelled" : "dispatched";
+  return { ...t, group_id, task_id: t.ticket_id, description: t.description_md, status: state,
+    linked_task_id: t.linked_orch_task_id, artifact_id: t.latest_artifact_id, gate_pending: !!t.active_proposal_id,
+    assignee_bot_id: t.assignee_kind === "bot" ? t.assignee_id : null };
+}
+
+export function RoomGoals({ gateway, room, onOpenTicket }: {
+  gateway: Gateway; room: RoomRecord; onOpenTicket: (ticket: TicketRecord) => void;
+}) {
   const { client } = gateway;
   const { group_id } = room;
   const members = roomMembers(gateway, room).members.filter(m => !m.human && m.host);
@@ -18,17 +29,26 @@ export function RoomGoals({ gateway, room }: { gateway: Gateway; room: RoomRecor
   const [clearing, setClearing] = useState<number>();
   const [editing, setEditing] = useState<RoomGoalTask | "new">();
   const [limit, setLimit] = useState(30);
-  const { data, disabled, saving, write, feedback, idFor } = usePlanning(gateway, !room.deleted, room, async () => {
-    const [goal, tasks] = await Promise.all([client.groupGoalGet({ group_id }), client.groupTaskList({ group_id })]);
-    if (goal.group_id !== group_id || tasks.some(t => t.group_id !== group_id)) throw new Error("群目标或任务归属不匹配");
-    return { goal, tasks };
-  });
+  const roomTickets = gateway.tickets.filter(t => t.group_id === group_id);
+  const revision = JSON.stringify([gateway.ticketSync, ...roomTickets.map(t => [t.ticket_id, t.revision])]);
+  const { data, disabled, saving, write, feedback, idFor, reload } = usePlanning(gateway, !room.deleted, room, async () => {
+    const [board, page] = await Promise.allSettled([client.groupGoalGet({ group_id }), readTickets(client, { group_id })]);
+    if (page.status === "rejected" && page.reason?.code !== -32601) throw page.reason;
+    const rows = page.status === "fulfilled" ? page.value.rows : undefined;
+    if (board.status === "rejected" && !(rows?.length && [404, 408].includes(board.reason?.code))) throw board.reason;
+    const goal = board.status === "fulfilled" ? board.value : undefined;
+    const tasks = rows ? rows.map(row => asTask(row, group_id)) : await client.groupTaskList({ group_id });
+    if ((goal && goal.group_id !== group_id) || tasks.some(t => t.group_id !== group_id)) throw new Error("群目标或任务归属不匹配");
+    return { goal, tasks, tickets: new Map(rows?.map(t => [t.ticket_id, t])) };
+  }, revision);
   const { goal, tasks = [] } = data ?? {};
   const byId = new Map(tasks.map(t => [t.task_id, t]));
   const task = editing === "new" ? undefined : editing;
   const stale = (draft && draft.revision !== goal?.revision) || (clearing !== undefined && clearing !== goal?.revision)
     || (task && task.revision !== byId.get(task.task_id)?.revision);
-  const locked = disabled || !!stale;
+  const host = data?.tickets.values().next().value?.host_node_id ?? roomTickets[0]?.host_node_id;
+  const offline = host !== undefined && (!goal || !gateway.ticketOnline(host));
+  const locked = disabled || !!stale || offline;
   const tasksLocked = locked || !!draft || clearing !== undefined;
   const reset = () => { setDraft(undefined); setClearing(undefined); setEditing(undefined); };
 
@@ -63,6 +83,8 @@ export function RoomGoals({ gateway, room }: { gateway: Gateway; room: RoomRecor
 
   return <>
     {feedback(reset, stale)}
+    {offline && <div className="row"><small>宿主离线 · 只读镜像</small>
+      <Button onClick={() => reload()}>刷新任务</Button></div>}
     {editing ? <form className="bot-form" onSubmit={e => { e.preventDefault(); saveTask(e.currentTarget); }}>
       <h3>{task ? "更新任务" : "新建任务"}</h3>
       <fieldset disabled={saving}>
@@ -113,12 +135,14 @@ export function RoomGoals({ gateway, room }: { gateway: Gateway; room: RoomRecor
       </div>
       <div className="planning-list" role="region" aria-label="群任务">
         {tasks.slice(0, limit).map(row => {
+          const ticket = data?.tickets.get(row.task_id);
           const owner = members.find(m => m.id === row.assignee_bot_id && m.host === row.assignee_node_id);
           const params = { group_id, task_id: row.task_id, expected_revision: row.revision };
           return <article key={row.task_id} aria-label={row.title}>
-            <div className="row"><strong className="grow">{row.title}</strong><small>{status[row.status]}</small></div>
+            <div className="row"><strong className="grow">{ticket ?
+              <button className="ticket-link" onClick={() => onOpenTicket(ticket)}>{row.title}</button> : row.title}</strong><small>{status[row.status]}</small></div>
             {row.description && <p>{row.description}</p>}
-            <small>{owner ? owner.name + " · " + owner.hostLabel : row.assignee_bot_id ?
+            <small>{ticket?.assignee_kind === "human" ? "主人 · " + ticket.assignee_id : owner ? owner.name + " · " + owner.hostLabel : row.assignee_bot_id ?
               [row.assignee_bot_id, row.assignee_node_id].join(" · ") : "未指派"}</small>
             {!!row.deps.length && <small>依赖 · {row.deps.map(id => byId.get(id)?.title ?? id).join("、")}</small>}
             {row.artifact_id && <small>产物 · {row.artifact_id}</small>}

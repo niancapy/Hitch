@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import type { InboxResolvePermissionParams, PermissionRequest, ThreadSummary, ThreadTurnParams } from "@hitch/protocol";
+import { TicketInbox, type TicketInboxProps } from "../Inbox";
 import { adapterDisplayName } from "../adapter";
 import { Button, Textarea } from "../primitives";
 import { ProposalCard, type ProposalItem, type ResolveProposal } from "./ProposalCard";
@@ -9,7 +10,7 @@ export type ApprovalReceipt = Pick<PermissionRequest, "request_id" | "thread_id"
   decision: InboxResolvePermissionParams["decision"];
 };
 
-type Props = Pick<ThreadApprovalBarProps, "requests" | "drafts" | "onDraft" | "onResolve" | "pendingRequestIds" | "busy"> & {
+type Props = TicketInboxProps & Pick<ThreadApprovalBarProps, "requests" | "drafts" | "onDraft" | "onResolve" | "pendingRequestIds" | "busy"> & {
   error: ReactNode;
   proposals?: ProposalItem[];
   onResolveProposal?: ResolveProposal;
@@ -25,12 +26,12 @@ const decisions = {
 };
 
 export function SidebarApprovalPanel({ requests, threads, drafts, receipts, error, busy, pendingRequestIds,
-  proposals = [], onResolveProposal, onDraft, onResolve, onJumpToThread, onCancel }: Props) {
+  proposals = [], tickets = [], onOpenTicket, onResolveProposal, onDraft, onResolve, onJumpToThread, onCancel }: Props) {
   const [all, setAll] = useState(false);
   const rows = all ? [...requests, ...receipts.filter(r => !requests.some(p => p.request_id === r.request_id))] : requests;
   return <section className="sidebar-approvals" aria-label="跨会话审批">
     <div className="orca-section-bar">
-      <strong>审批待办 · {requests.length + proposals.length}</strong>
+      <strong>审批待办 · {requests.length + proposals.length + tickets.length}</strong>
       <div role="group" aria-label="审批筛选">
         <Button aria-pressed={!all} onClick={() => setAll(false)}>待处理</Button>
         <Button aria-pressed={all} onClick={() => setAll(true)}>全部</Button>
@@ -38,8 +39,9 @@ export function SidebarApprovalPanel({ requests, threads, drafts, receipts, erro
     </div>
     {error}
     <div className="orca-projects-scroll">
+      <TicketInbox tickets={tickets} onOpenTicket={onOpenTicket} />
       {proposals.map(item => <ProposalCard key={item.proposal_id} item={item} onResolve={onResolveProposal} busy={busy} />)}
-      {!proposals.length && !rows.length && <p className="meta">当前没有待处理的权限请求</p>}
+      {!tickets.length && !proposals.length && !rows.length && <p className="meta">当前没有待处理的权限请求</p>}
       {rows.map(row => {
         const { request_id, node_id, thread_id } = row;
         const request = "options" in row ? row : undefined;

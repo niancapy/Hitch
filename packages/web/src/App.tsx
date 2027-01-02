@@ -3,14 +3,14 @@ import { Files, GitBranch, History, ListChecks } from "lucide-react";
 import { WorkspaceFiles, WorkspaceHistory } from "./WorkspaceInspector";
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import type {
-  ClientOptions, DiffFile, HitchRpcClient, HostsListResult, InboxResolvePermissionParams, PermissionMode, PermissionRequest, ProjectMount, ProjectSummary, PtyRemovedNotification, ThreadDeletedNotification, PtySessionKind, PtySessionSummary,
+  ClientOptions, DiffFile, HitchRpcClient, TicketRecord, HostsListResult, InboxResolvePermissionParams, PermissionMode, PermissionRequest, ProjectMount, ProjectSummary, PtyRemovedNotification, ThreadDeletedNotification, PtySessionKind, PtySessionSummary,
   NodeSettingsSnapshot, QueuedMessageConfig, ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams, ThreadHandoffResult,
 } from "@hitch/protocol";
 import {
   chatFontSizeForShortcut, readChatDisplayPreferences, writeChatDisplayPreferences, type ChatDisplayPreferences,
   adapterDisplayName, adapterKey, adapterSlotDisplayName, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, Button, CommandPalette, type CommandItem,
   Composer, type ComposerDirectoryOption, ContextMenu, type ContextMenuEntry, type ContextMenuState, CreateWorkspaceDialog, eventText, formatControlShortcut, formatMenuShortcut, formatShortcut, IconChevronLeft, IconAlertTriangle, IconArrowDown, IconBell, IconChat, IconChevronDown, IconChevronRight, IconClipboard, IconClose, IconCopy, IconDiff, IconEraser, IconEyeOff, IconFolderGit,
-  IconAdapterMark, IconCpu, IconHandoff, IconInbox, IconLayoutSingle, IconMessages, IconMoon, IconPencil, IconPin, IconPlus, IconSearch, IconServer, IconSettings,
+  IconAdapterMark, IconCpu, IconHandoff, IconInbox, IconTicket, IconLayoutSingle, IconMessages, IconMoon, IconPencil, IconPin, IconPlus, IconSearch, IconServer, IconSettings,
   IconSidebarToggle, IconStop, IconSun, IconTerminal, IconTrash, SidebarApprovalPanel, type ApprovalReceipt, ProjectWorkspaceManagerModal, Input, isTerminalTurnEvent, type Message, OrcaSidebar, type OrcaSidebarPreferences, type ReviewDraft,
   HandoffDialog, HandoffSummary, QuotaPanel, sanitizeOrcaSidebarPreferences, shouldIgnoreContextMenuEvent,
   type SettingsSection, type SidebarProjectGroup, type SidebarThreadItem, type SidebarWorkspaceItem, TAB_COLOR_SWATCHES, ThreadApprovalBar, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
@@ -23,6 +23,8 @@ import { handoffLink, handoffSource, matches, useHandoffLinks, type Endpoint, ty
 import { threadStorageNodeId } from "./threadStorage";
 import { useBotViews } from "./Bots";
 import { useRoomViews } from "./Rooms";
+import { Tickets, needsOwner, inTicketInbox } from "./Tickets";
+import { TicketDrawer } from "./TicketDrawer";
 import { SubtaskPanel } from "./SubtaskPanel";
 import { isWorkspaceThread, useGateway } from "./useGateway";
 import { useTheme } from "./theme";
@@ -232,6 +234,7 @@ function BackgroundChat({ client, id, events, turnStartedAtMs, turnWaitState, on
 const navigation = [
   ["studio", "工作区", IconMessages],
   ["inbox", "审批", IconInbox],
+  ["tickets", "工单", IconTicket],
   ["hosts", "网格主机", IconServer],
   ["settings", "设备设置", IconSettings],
 ] as const;
@@ -4382,7 +4385,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
     void gateway.selectSettings(id);
   }
 
-  const inboxUnreadCount = requests.length + gateway.inboxAlerts.length;
+  const [openTicket, setOpenTicket] = useState<TicketRecord>();
+  const ticketInbox = gateway.tickets.filter(t => inTicketInbox(t, local?.node_id));
+  const ticketCount = gateway.tickets.filter(t => needsOwner(t, local?.node_id)).length;
+  const inboxUnreadCount = requests.length + gateway.inboxAlerts.length + ticketInbox.length;
 
   function syncProbingNodes() {
     if (!mountedRef.current) return;
@@ -4508,6 +4514,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       aria-pressed={currentDestination === key} className={"rail-" + key}
       onClick={() => navigate(key)}>
       <Icon size={18} />
+      {key === "tickets" && ticketCount > 0 && <span className="count">{ticketCount}</span>}
       {key === "inbox" && inboxUnreadCount > 0 && <span className="count">{inboxUnreadCount}</span>}
     </Button>)}
     <Button className="rail-theme" aria-label={dark ? "切换浅色" : "切换深色"}
@@ -5606,13 +5613,14 @@ export function App({ socketFactory, onBackgroundPermission }: {
   const roomViews = useRoomViews(gateway, page === "room", open => {
     setApprovalsOpen(false);
     navigatePage(open ? "room" : "studio");
-  }, openMenuAt);
+  }, openMenuAt, setOpenTicket);
   const standaloneChat = page === "bot" || page === "room";
   const menuAction = () => {
     if (contextMenu?.returnFocusTo?.closest(".sheet.left")) setSidebarCollapsed(true);
   };
   const sidebar = approvalsOpen ? (
-    <SidebarApprovalPanel proposals={gateway.inboxAlerts} onResolveProposal={gateway.resolveProposal}
+    <SidebarApprovalPanel tickets={ticketInbox} onOpenTicket={setOpenTicket}
+      proposals={gateway.inboxAlerts} onResolveProposal={gateway.resolveProposal}
       error={approvalSheetOpen && error} requests={requests} threads={threads} receipts={receipts} busy={busy}
       pendingRequestIds={new Set([...gateway.pendingApprovalIds, ...shiftedRequests])}
       drafts={drafts} onDraft={(key, value) => setDrafts(prev => ownSet(prev, key, value))}
@@ -6686,6 +6694,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
         {!approvalSheetOpen && workspaceError}
       </>
     )}
+    {page === "tickets" && <Tickets gateway={gateway} rooms={roomViews?.groups ?? []} onOpen={setOpenTicket} />}
+    {openTicket && <TicketDrawer key={openTicket.ticket_id} gateway={gateway} rooms={roomViews?.groups ?? []}
+      ticket={gateway.tickets.find(t => t.ticket_id === openTicket.ticket_id && t.revision >= openTicket.revision) ?? openTicket}
+      onClose={() => setOpenTicket(undefined)} />}
     {page === "hosts" && (hosts ? <RemoteHosts client={client} hosts={hosts} busy={busy} run={run}
       bootstrap={gateway.bootstrap} connect={gateway.connect}
       refresh={async () => { await gateway.refreshHosts(); }} onManage={manage}

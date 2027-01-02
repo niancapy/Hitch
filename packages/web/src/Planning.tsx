@@ -14,7 +14,7 @@ function failure(cause: unknown) {
 }
 
 export function usePlanning<T>(gateway: Gateway, online: boolean, target: GroupGetParams | BotDetails,
-  read: () => Promise<T>) {
+  read: () => Promise<T>, revision?: string) {
   const { client, botsReady, planningEvents, reconnectEpoch } = gateway;
   const ready = botsReady && online;
   const group = "group_id" in target ? target.group_id : undefined;
@@ -54,7 +54,6 @@ export function usePlanning<T>(gateway: Gateway, online: boolean, target: GroupG
       onBotRoutineUpdated: change => { if (bot && change.bot_id === bot) void refresh(); },
       onGroupResync: refresh,
     };
-    void refresh();
     return () => {
       session.current++;
       setSaving(false);
@@ -62,6 +61,10 @@ export function usePlanning<T>(gateway: Gateway, online: boolean, target: GroupG
       planningEvents.current = {};
     };
   }, [client, ready, reconnectEpoch, group, bot, host, planningEvents]);
+
+  useLayoutEffect(() => {
+    if (ready) void refresh();
+  }, [client, ready, reconnectEpoch, group, bot, host, revision]);
 
   const busy = !ready || loading || saving;
   const disabled = busy || !data || !!readError || conflict;

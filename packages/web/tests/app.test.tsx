@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import type { BotRoutine, RoomGoal, RoomGoalTask, TicketRecord } from "@hitch/protocol";
+import type { BotRoutine, RoomGoal, RoomGoalTask, TicketRecord, TicketListParams } from "@hitch/protocol";
 import type { OrchestrationTask, OrchestratorSnapshot, WorkerDelivery, WorkerGate, DiffFile, NodeAgentSlotConfig, NodeSettingsSnapshot, PermissionRequest, ReviewBatchSubmission } from "@hitch/protocol";
 import { App } from "../src/App";
 import { openTabHandoff, openNewChatDraft, openThreadInWorkspace } from "./testHelpers";
@@ -5380,10 +5380,13 @@ it("Tickets pages over 200 rows, switches lanes and combines ownership, status, 
   const many = Array.from({ length: 205 }, (_, i) => ({ ...ticket, ticket_id: "list" + i, display_seq: i, title: "修复 " + i }));
   const rows = [...many, { ...myTicket, group_id: "r", project_id: "p", status: "claimed" },
     { ...reviewTicket, ticket_id: "review", title: "校对" }, { ...ticket, ticket_id: "end", status: "done", title: "完毕" }];
-  const { calls } = await mountRooms({ "ticket.list": ({ offset = 0, limit = 30 }) => rows.slice(offset, offset + limit),
+  const { calls } = await mountRooms({ "ticket.list": ({ offset = 0, limit = 30, status, assignee_id }: TicketListParams) =>
+      rows.filter(t => (!status || status === t.status) && (!assignee_id || assignee_id === t.assignee_id)).slice(offset, offset + limit),
     "project.list": [{ project_id: "p", name: "示例工程" }] });
   await click("工单");
   for (const name of ["待处理", "执行中", "待验收", "已结束"]) expect(screen.getByRole("region", { name })).toBeTruthy();
+  expect(calls).not.toContainEqual({ method: "ticket.list", params: { offset: 30, limit: 30 } });
+  expect(screen.getByRole("button", { name: "工单" }).textContent).toBe("2");
   const lane = within(screen.getByRole("region", { name: "待处理" }));
   expect(lane.getAllByRole("button", { name: /^#/ })).toHaveLength(30);
   await act(async () => fireEvent.click(lane.getByText("加载更多")));
@@ -5443,7 +5446,7 @@ it("Tickets protects edit revision and draft on 409, refreshes and retries ident
   const writes = calls.filter(c => c.method === "ticket.update").map(c => c.params);
   expect(writes).toEqual([{ ...ticketBase, title: "我的草稿" },
     { ...ticketBase, expected_revision: 8, title: "我的草稿" }, writes[1]]);
-  expect(writes[1]).not.toEqual(expect.objectContaining({ request_id: (writes[0] as TicketRecord & {request_id: string}).request_id }));
+  expect(writes[1]).not.toEqual(expect.objectContaining({ request_id: (writes[0] as { request_id: string }).request_id }));
 });
 
 it.each([
@@ -5455,7 +5458,7 @@ it.each([
   [ticket, "暂停自动流转", "hold_set", { paused: true }],
   [ticket, "恢复自动流转", "hold_set", { paused: false }],
   [reviewTicket, "验收通过", "review", { verdict: "approved" }],
-] as const)("Tickets submits a revisioned %s / %s", async (row, label, method, fields) => {
+] as const)("Tickets submits a revisioned action %#", async (row, label, method, fields) => {
   const { calls } = await openTicket(row, { "ticket.get": ticketDetail(row, label === "恢复自动流转"),
     ["ticket." + method]: { ...row, revision: 8 } });
   await click(label);
@@ -5471,7 +5474,7 @@ it.each([
     { assignee_kind: "human", assignee_id: "remote", assignee_node_id: "remote" }],
   [{ ...myTicket, status: "in_progress" }, "提交验收", "验收人", "human:remote", "确认提交", "submit_review",
     { reviewer_kind: "human", reviewer_id: "remote", reviewer_node_id: "remote" }],
-] as const)("Tickets sends %s / %s payload", async (row, label, field, value, confirm, method, fields) => {
+] as const)("Tickets sends form payload %#", async (row, label, field, value, confirm, method, fields) => {
   const { calls } = await openTicket(row, { ...remoteReplies, ["ticket." + method]: { ...row, revision: 8 } });
   await click(label);
   typeIn(field, value);
@@ -5569,4 +5572,88 @@ it("Tickets scopes Worker decisions and late feedback to content_id and opens Ru
   expect(screen.getByText(/tree-one/)).toBeTruthy();
   await click("Artifact");
   expect(screen.getByText(/bundle.patch/)).toBeTruthy();
+});
+
+it("Tickets keeps the same creation UUID across transport loss and binds Room, mount and Bot", async () => {
+  const row = { ...ticket, group_id: "r", project_id: "p", mount_id: "mnt" };
+  const { replies, calls } = await mountRooms({ ...ticketData(row),
+    "project.list": [{ project_id: "p", name: "发行" }],
+    "mount.list": [{ mount_id: "mnt", label: "主挂载", project_id: "p", node_id: "local", local_path: "/work" }],
+    "ticket.create": Object.assign(new Error("timeout"), { code: 408 }), "ticket.assign": row });
+  await click("工单");
+  await click("新建工单");
+  typeIn("标题", "发布校验");
+  typeIn("关联 Room", "r");
+  typeIn("关联项目", "p");
+  typeIn("关联挂载", "mnt");
+  typeIn("指派对象", "bot:bot-1");
+  await click("创建工单");
+  replies["ticket.create"] = row;
+  await click("创建工单");
+  const creates = calls.filter(c => c.method === "ticket.create").map(c => c.params);
+  expect(creates).toEqual([expect.objectContaining({ title: "发布校验", request_id: uuid, group_id: "r", project_id: "p", mount_id: "mnt" }),
+    creates[0]]);
+  expect(calls).toContainEqual({ method: "ticket.assign", params: { ...ticketBase, assignee_kind: "bot", assignee_id: "bot-1",
+    assignee_node_id: "remote" } });
+});
+
+it("Tickets refuses writes after a remote host disappears and lets the owner re-check from the drawer", async () => {
+  const { calls, replies } = await openTicket({ ...ticket, host_node_id: "remote" }, remoteReplies);
+  replies["hosts.list"] = { ...hosts, servers: [{ ...server, online: false }] };
+  await click("认领");
+  expect(screen.getByRole("dialog").textContent).toContain("宿主离线 · 只读镜像");
+  expect(calls.map(c => c.method)).not.toContain("ticket.claim");
+  replies["hosts.list"] = hosts;
+  await click("刷新同步");
+  expect(screen.getByRole("dialog").textContent).toContain("宿主在线");
+});
+
+it("Tickets rejects a stale detail and rebases an open form only on explicit refresh", async () => {
+  const { replies, push, calls } = await openTicket();
+  await click("评论");
+  typeIn("评论内容", "正在输入");
+  const snapshot = { ...ticket, revision: 10, host_seq: 15, title: "新标题" };
+  replies["ticket.get"] = ticketDetail(snapshot);
+  await act(async () => push("event.ticket_updated", { ...snapshot, snapshot, event: {} }));
+  await click("发送评论");
+  expect(calls.map(c => c.method)).not.toContain("ticket.comment");
+  expect(screen.getByRole("alert").textContent).toContain("版本冲突");
+  replies["ticket.get"] = ticketDetail(ticket);
+  await click("刷新同步");
+  expect(screen.getByRole("dialog").textContent).toContain("新标题");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("评论内容").value).toBe("正在输入");
+  replies["ticket.get"] = ticketDetail(snapshot);
+  replies["ticket.comment"] = { ...snapshot, revision: 11 };
+  await click("刷新同步");
+  await click("发送评论");
+  expect(calls).toContainEqual({ method: "ticket.comment", params: { ...ticketBase, expected_revision: 10, body_md: "正在输入" } });
+});
+
+it("Tickets projects a cached Room list even while the goal owner is unreachable", async () => {
+  const row = { ...ticket, group_id: "r", host_node_id: "gone" };
+  await mountRooms({ ...ticketData(row), "group.goal_get": Object.assign(new Error("offline"), { code: 408 }) });
+  await click("打开群聊 校对组");
+  await click("目标");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "新建任务" }).disabled).toBe(true);
+  await click("发布校验");
+  expect(screen.getByRole("dialog", { name: "工单详情" }).textContent).toContain("宿主离线 · 只读镜像");
+});
+
+it("Tickets filters unrelated Bot pushes while a ticket proposal keeps Inbox live with Bots off", async () => {
+  const row = { ...ticket, status: "blocked", active_proposal_id: "ticket:tk:7" } as const;
+  const { push } = await mount(false, undefined, [], ticketData(row), false);
+  push("event.inbox_item", offer);
+  await click("审批");
+  expect(screen.getByText("发布校验")).toBeTruthy();
+  expect(screen.queryByText(/创建 Bot · Reviewer/)).toBeNull();
+});
+
+it("Tickets preserves paged audit history and asks for the next sequence after a byte-limited short page", async () => {
+  const { calls } = await openTicket(ticket, { "ticket.events": ({ after_seq }: { after_seq: number }) =>
+    after_seq >= 2 ? [] : [{ ticket_id: "tk", host_node_id: "local", seq: after_seq + 1, event_kind: "comment",
+      payload: { body_md: after_seq ? "后续记录" : "首条记录" }, created_at_ms: 1 }] });
+  expect(screen.getByText("首条记录")).toBeTruthy();
+  await click("加载更多事件");
+  expect(screen.getByText("后续记录")).toBeTruthy();
+  expect(calls).toContainEqual({ method: "ticket.events", params: { ticket_id: "tk", host_node_id: "local", after_seq: 1, limit: 30 } });
 });

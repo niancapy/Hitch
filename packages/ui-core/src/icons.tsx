@@ -43,6 +43,13 @@ export function HitchLogo({ size = 28, className, ...props }: IconProps) {
   );
 }
 
+export function IconTicket(props: IconProps) {
+  return <svg {...svgProps(props)}>
+    <path d="M5 5h14a2 2 0 0 1 2 2v3a2 2 0 0 0 0 4v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3a2 2 0 0 0 0-4V7a2 2 0 0 1 2-2Z" />
+    <path d="M14 5v2m0 4v2m0 4v2" />
+  </svg>;
+}
+
 export function IconChat(props: IconProps) {
   return (
     <svg {...svgProps(props)}>

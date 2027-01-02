@@ -10,14 +10,14 @@ import {
   type SshBootstrapByTarget,
   type TurnWaitState,
 } from "@hitch/ui-core";
-import { useBots } from "./useBots";
+import { hostOnline, useBots } from "./useBots";
 import { threadStorageNodeId } from "./threadStorage";
 import { appendThreadEventsBatch, isBatchableDeltaEvent } from "./threadEventBatch";
 import {
   HitchRpcClient, type AgentCapabilitiesRefreshResult, type BuiltinPiProvidersSnapshot, type CachedAgentCapability, type HostsListResult, type ClientOptions, type ConnectionState,
   type InboxResolvePermissionParams, type NodeAgentProbeStatus, type NodeSettingsSnapshot, type PermissionRequest, type ThreadEvent, type ThreadPromptParams, type ThreadSummary,
   type PtySessionSummary, type PtyRemovedNotification, type ThreadDeletedNotification, type UiSurfacePreferences, type AdapterKind, type WorkerProfile, type NodeQuotaSummary,
-  type ProjectSummary, type ProjectMount,
+  type ProjectSummary, type ProjectMount, type TicketRecord, type TicketListParams,
   type InboxItem, type InboxResolveProposalParams,
   type ProjectUpsertParams, type MountUpsertParams,
   type NodeSelfUpgradeParams, type NodeSelfUpgradeResult, type QueuedMessage, type QueueUpdatedNotification,
@@ -58,6 +58,34 @@ function notifyDesktop({ request_id, thread_id, tool_name }: PermissionRequest) 
 
 function isProposal(item: InboxItem): item is ProposalItem {
   return item.kind === "bot_draft_confirm" || item.kind === "takeover_confirm" || item.kind === "decision_gate";
+}
+
+export const ticketPage = 30;
+
+export async function readTickets(client: HitchRpcClient, filter: TicketListParams, current = () => true, max = Infinity) {
+  const rows = new Map<string, TicketRecord>();
+  let offset = filter.offset ?? 0;
+  while (current() && rows.size < max) {
+    const page = await client.ticketList({ ...filter, offset, limit: Math.min(ticketPage, max - rows.size) });
+    const before = rows.size;
+    for (const row of page) {
+      if (filter.group_id && row.group_id !== filter.group_id) throw new Error("工单归属不匹配");
+      if ((rows.get(row.ticket_id)?.revision ?? -1) < row.revision) rows.set(row.ticket_id, row);
+    }
+    // A byte-limited page can be shorter than the requested number of rows.
+    if (rows.size === before) break;
+    offset += page.length;
+  }
+  return { rows: Array.from(rows.values()), next: rows.size >= max ? offset : undefined };
+}
+
+function mergeTickets(rows: TicketRecord[], changes: Iterable<TicketRecord>) {
+  const next = new Map(rows.map(t => [t.ticket_id, t]));
+  for (const t of changes) {
+    const old = next.get(t.ticket_id);
+    if (!old || (t.host_node_id === old.host_node_id && t.revision > old.revision)) next.set(t.ticket_id, t);
+  }
+  return Array.from(next.values()).filter(t => !t.deleted).sort((a, b) => b.updated_at_ms - a.updated_at_ms);
 }
 
 export function isWorkspaceThread(thread: ThreadSummary): boolean {
@@ -255,8 +283,10 @@ export function useGateway(
   projectsRef.current = projects;
   const [mounts, setMounts] = useState<ProjectMount[]>([]);
   const [inboxAlerts, setInboxAlerts] = useState<ProposalItem[]>([]);
+  const botProposals = useMemo(() => inboxAlerts.filter(p => !p.proposal_id.startsWith("ticket:")), [inboxAlerts]);
+  const ticketProposals = useMemo(() => inboxAlerts.filter(p => p.proposal_id.startsWith("ticket:")), [inboxAlerts]);
   const proposalOverlay = useRef<Map<string, ProposalItem | null> | null>(null);
-  const acceptingProposals = useRef(false);
+  const acceptingProposals = useRef<"all" | "tickets" | false>(false);
   const [upgradeResults, setUpgradeResults] = useState<Record<string, NodeSelfUpgradeResult>>({});
   const [upgradeErrors, setUpgradeErrors] = useState<Record<string, string>>({});
   const [upgradingNodeId, setUpgradingNodeId] = useState("");
@@ -819,6 +849,7 @@ export function useGateway(
   function applyProposal(item: InboxItem, pending: boolean) {
     if (!isProposal(item) || !acceptingProposals.current) return;
     const id = item.proposal_id;
+    if (acceptingProposals.current === "tickets" && !id.startsWith("ticket:")) return;
     proposalOverlay.current?.set(id, pending ? item : null);
     setInboxAlerts(rows => {
       const rest = rows.filter(row => row.proposal_id !== id);
@@ -826,9 +857,37 @@ export function useGateway(
     });
   }
 
+  const [tickets, setTickets] = useState<TicketRecord[]>([]);
+  const [ticketError, setTicketError] = useState("");
+  const [ticketSync, setTicketSync] = useState(0);
+  const [ticketOffset, setTicketOffset] = useState<number>();
+  const [loadingTickets, setLoadingTickets] = useState(false);
+  const ticketVersion = useRef(0);
+  const ticketOverlay = useRef<Map<string, TicketRecord> | null>(null);
+  function refreshTickets() {
+    ticketVersion.current++;
+    setTicketSync(n => n + 1);
+  }
+  function applyTicket(row: TicketRecord) {
+    const id = row.ticket_id;
+    const pending = ticketOverlay.current;
+    if (pending && (pending.get(id)?.revision ?? -1) < row.revision) pending.set(id, row);
+    setTickets(rows => {
+      const old = rows.find(t => t.ticket_id === id);
+      if (old && (old.host_node_id !== row.host_node_id || old.revision >= row.revision)) return rows;
+      const rest = rows.filter(t => t.ticket_id !== id);
+      return row.deleted ? rest : [row, ...rest];
+    });
+  }
+
   const roomEvents = useRef<Pick<ClientOptions, "onGroupUpdated" | "onGroupResync" | "onGroupMessageReceived">>({});
   const planningEvents = useRef<Pick<ClientOptions, "onGroupGoalUpdated" | "onBotRoutineUpdated" | "onGroupResync">>({});
   const [client] = useState(() => new HitchRpcClient(socketUrl(), {
+    onTicketUpdated: ({ snapshot, host_node_id, ticket_id, revision, host_seq }) => {
+      if (snapshot.host_node_id === host_node_id && snapshot.ticket_id === ticket_id &&
+        snapshot.revision === revision && snapshot.host_seq === host_seq) applyTicket(snapshot);
+    },
+    onTicketResync: refreshTickets,
     onGroupUpdated: room => roomEvents.current.onGroupUpdated?.(room),
     onGroupGoalUpdated: change => planningEvents.current.onGroupGoalUpdated?.(change),
     onBotRoutineUpdated: change => planningEvents.current.onBotRoutineUpdated?.(change),
@@ -842,6 +901,7 @@ export function useGateway(
       const prevState = stateRef.current;
       stateRef.current = nextState;
       if (nextState !== "connected") {
+        ticketVersion.current++;
         planningEvents.current = {};
         flushPendingThreadEvents();
         for (const check of turnWaiters.current) check();
@@ -2239,18 +2299,80 @@ export function useGateway(
   const nodes = devices.map(node => ({ ...node, ...metadata.get(node.id) }));
   const online = nodes.filter(node => node.online);
   const botsEnabled = local?.bots_enabled === true;
-  const botsReady = botsEnabled && state === "connected" && localNodeEpochRef.current === reconnectEpoch;
+  const ticketsReady = state === "connected" && localNodeEpochRef.current === reconnectEpoch && !!local;
+  const botsReady = botsEnabled && ticketsReady;
+  const ticketOnline = (id: string) => ticketsReady && !!id && online.some(n => n.id === id);
+
+  async function requireTicketHost(id: string) {
+    if (!ticketOnline(id) || client.state !== "connected") throw new Error("宿主离线 · 只读镜像");
+    if (id !== local?.node_id) {
+      const confirmed = await refreshHosts();
+      if (!confirmed || !hostOnline(confirmed, id) || reconnectEpochRef.current !== reconnectEpoch)
+        throw new Error("宿主离线或状态未确认，请刷新后重试。");
+    }
+  }
+
+  useEffect(() => {
+    if (!ticketsReady) return;
+    const version = ++ticketVersion.current;
+    const overlay = new Map<string, TicketRecord>();
+    ticketOverlay.current = overlay;
+    const current = () => version === ticketVersion.current;
+    setLoadingTickets(true);
+    void readTickets(client, {}, current, ticketPage).then(async ({ rows, next }) => {
+      // The badge and Inbox must include assignments and decisions beyond the visible page.
+      if (next && current()) {
+        const filters: TicketListParams[] = [{ assignee_id: local.node_id }, { status: "in_review" }, { status: "blocked" }];
+        const pending = await Promise.all(filters.map(filter => readTickets(client, filter, current)));
+        rows = mergeTickets(rows, pending.flatMap(p => p.rows));
+      }
+      if (!current()) return;
+      const ids = new Set(rows.map(t => t.ticket_id));
+      setTickets(previous => mergeTickets(rows, [...previous.filter(t => ids.has(t.ticket_id)), ...overlay.values()]));
+      setTicketOffset(next);
+      setTicketError("");
+    }).catch(error => {
+      if (current()) setTicketError(String(error));
+    }).finally(() => {
+      if (current()) setLoadingTickets(false);
+      if (ticketOverlay.current === overlay) ticketOverlay.current = null;
+    });
+    return () => { ticketVersion.current++; ticketOverlay.current = null; };
+  }, [client, reconnectEpoch, ticketsReady, ticketSync]);
+
+  async function loadMoreTickets(all = false) {
+    if (!ticketsReady || !ticketOffset || loadingTickets) return;
+    const version = ticketVersion.current;
+    const current = () => version === ticketVersion.current;
+    setLoadingTickets(true);
+    try {
+      const page = await readTickets(client, { offset: ticketOffset }, current, all ? Infinity : ticketPage);
+      if (!current()) return;
+      setTickets(old => mergeTickets(old, page.rows));
+      setTicketOffset(page.next);
+      setTicketError("");
+    } catch (cause) {
+      if (current()) setTicketError(String(cause));
+    } finally {
+      if (current()) setLoadingTickets(false);
+    }
+  }
+
+  const localGate = tickets.some(t => t.host_node_id === local?.node_id && !!t.active_proposal_id);
+  const proposalsReady = botsReady || (ticketsReady && localGate);
   const catalog = useBots(client, botsEnabled, botsReady, refreshHosts, () => latestHostsRef.current);
 
   useEffect(() => {
-    setInboxAlerts([]);
-    if (!botsReady) return;
+    if (!proposalsReady) {
+      setInboxAlerts([]);
+      return;
+    }
     const overlay = new Map<string, ProposalItem | null>();
-    acceptingProposals.current = true;
+    acceptingProposals.current = botsReady ? "all" : "tickets";
     proposalOverlay.current = overlay;
     void client.inboxListProposals().then(items => {
       if (proposalOverlay.current !== overlay) return;
-      const pending = items.filter(isProposal);
+      const pending = items.filter(isProposal).filter(item => botsReady || item.proposal_id.startsWith("ticket:"));
       setInboxAlerts([...pending.filter(item => !overlay.has(item.proposal_id)),
         ...Array.from(overlay.values()).filter(item => item !== null)]);
     }).catch(error => { if (proposalOverlay.current === overlay) report(error); })
@@ -2259,15 +2381,16 @@ export function useGateway(
       acceptingProposals.current = false;
       proposalOverlay.current = null;
     };
-  }, [client, botsReady]);
+  }, [client, botsReady, proposalsReady, reconnectEpoch, ticketSync]);
 
   async function resolveProposal(params: InboxResolveProposalParams) {
     const item = inboxAlerts.find(row => row.proposal_id === params.proposal_id);
-    if (!item || !botsReady) return;
+    if (!item || !proposalsReady || (!botsReady && !item.proposal_id.startsWith("ticket:"))) return;
     const reply = await client.inboxResolveProposal(params);
     if (reconnectEpoch !== reconnectEpochRef.current) return;
     if (reply.status !== "pending") applyProposal(item, false);
-    if (reply.status === "approved") void catalog.refreshBots();
+    if (item.proposal_id.startsWith("ticket:")) refreshTickets();
+    else if (reply.status === "approved") void catalog.refreshBots();
   }
   useEffect(() => {
     if (state !== "connected") {
@@ -2420,7 +2543,9 @@ export function useGateway(
     queueByThread, queueLoadedByThread, loadThreadQueue, markThreadQueueConfirmedEmpty, setActiveQueueThread, clearDeferredQueueError, reconnectEpoch,
     enqueueThreadMessage, editThreadQueueItem, removeThreadQueueItem,
     continuationsByThread, cancelTurnContinuation,
-    ...catalog, roomEvents, planningEvents, requests, inboxAlerts, refreshInbox, resolvePermission, resolveProposal, pendingApprovalIds,
+    tickets, ticketOffset, loadingTickets, loadMoreTickets, ticketsReady, ticketOnline, requireTicketHost, ticketSync, refreshTickets, ticketError, applyTicket,
+    ticketProposals,
+    ...catalog, roomEvents, planningEvents, requests, inboxAlerts: botProposals, refreshInbox, resolvePermission, resolveProposal, pendingApprovalIds,
     prefs, setPrefs, terminals, setTerminals,
     threadsHydrated, mountsHydrated, terminalsHydrated, confirmedPtyNodes,
     snapshot, loadNode, prepareNodeLoad, setDesiredNode, getCommittedNodeId, nodes, online, local, hosts, getLatestHosts: () => latestHostsRef.current, refreshHosts,
