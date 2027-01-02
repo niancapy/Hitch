@@ -185,8 +185,10 @@ pub(super) struct PromptOverrides {
     pub is_continuation: bool,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 struct SpawnedConfig {
+    directory: Option<String>,
+    session_skills: Option<Arc<tempfile::TempDir>>,
     revision: u64,
     mind_access_mode: BotMindAccessMode,
     adapter: AdapterKind,
@@ -218,6 +220,8 @@ impl SpawnedConfig {
             .filter_map(nonblank)
             .collect();
         Self {
+            directory: None,
+            session_skills: None,
             revision,
             mind_access_mode,
             adapter: config.adapter.clone(),
@@ -633,6 +637,39 @@ impl GatewayState {
         } else {
             None
         };
+        if thread.thread_kind != ThreadKind::WorkerRun {
+            let access = match &broker {
+                Some((_, Some(_))) => Some(concat!(
+                    "BotHome: mind_read, mind_write (authorized turns), msg_send, worker_dispatch, needs_you. ",
+                    "Use capability_load(\"skills\") then hitch_action skills/skill_read. ",
+                    "Also load room_goal or bot_consult as needed."
+                ).to_owned()),
+                Some((_, None)) => {
+                    let bots = if self.bots_enabled {
+                        " bot_list, bot_consult (read only), bot_ask (async), bot_offer (Inbox), room_list, room_messages, room_post, room_goal_get, room_goal_set, room_goal_clear."
+                    } else {
+                        ""
+                    };
+                    Some(format!(
+                        "Direct: hosts_list, worker_catalog, worker_spawn (async), worker_list, worker_inspect, worker_wait, worker_reply, worker_cancel, worker_release.{bots} Read via skill_read(name)."
+                    ))
+                }
+                None if config.adapter == AdapterKind::SystemPi => {
+                    let dir = hitchd_acp::skills::session(&self.home, Uuid::new_v4(), false)
+                        .map_err(internal)?;
+                    let msg = format!(
+                        "SystemPi: read <name>/SKILL.md under {}. No Hitch tool broker.",
+                        dir.path().display()
+                    );
+                    spawned.session_skills = Some(Arc::new(dir));
+                    Some(msg)
+                }
+                None => None,
+            };
+            spawned.directory = access.map(|a| format!(
+                "<hitch_skills>{a} Guides: hitch-orchestration, hitch-bots, hitch-rooms, hitch-cli. Use only granted tools.</hitch_skills>\n"
+            ));
+        }
         if let Some((tools, _)) = &broker {
             attach_proxy(&mut config, tools, "hitch")?;
         }
@@ -1001,7 +1038,7 @@ impl GatewayState {
                         )?,
                         None => String::new(),
                     };
-                    let injected_mind = !prefix.is_empty();
+                    let mind_bytes = prefix.len();
                     let outgoing = remote.then(|| state.redactor.redact_str(&text));
                     let input = outgoing.as_deref().unwrap_or(&text);
                     let wire_text = match replay {
@@ -1014,7 +1051,7 @@ impl GatewayState {
                             &prefix,
                             input,
                         )?),
-                        None if injected_mind => Some(prefix + input),
+                        None if mind_bytes > 0 => Some(prefix + input),
                         None => outgoing,
                     };
                     let mut frozen = overrides.frozen_config.clone().unwrap_or_default();
@@ -1061,7 +1098,7 @@ impl GatewayState {
                             .update_thread_status(&history, ThreadStatus::Running, now_ms())
                             .map_err(|err| state.diagnostic("Start turn", err))?;
                     }
-                    Ok::<_, JsonRpcError>((text, wire_text, injected_mind))
+                    Ok::<_, JsonRpcError>((text, wire_text, mind_bytes))
                 };
                 let prepared = prepare().inspect_err(|_| {
                     // Release the frozen mind before another prompt can acquire this endpoint.
@@ -1073,7 +1110,8 @@ impl GatewayState {
             })
             .await
             .map_err(internal)?;
-        let (text, wire_text, injected_mind) = prepared?;
+        let (text, wire_text, mind_bytes) = prepared?;
+        let compact_command = matches!(text.trim(), "/compact" | "/compress");
         let hub = self.hub.clone();
         let (cancel, mut rx) = oneshot::channel();
         session.turn_guard.set_end_at_reply(end_at_reply);
@@ -1131,7 +1169,26 @@ impl GatewayState {
                             }
                             session.spawned.lock().unwrap().as_mut().unwrap().last_used_tokens = 0;
                         }
-                        let result = drive_inner(&mut endpoint, handoff_text.as_deref().unwrap_or(&text), &mut rx, &session.turn_guard, (&state, &workspace.root), Some(&mut events), |event| {
+                        let input = handoff_text.as_deref().unwrap_or(&text);
+                        let directory = if compact_command {
+                            None
+                        } else {
+                            session.spawned.lock().unwrap().as_mut().unwrap().directory.take()
+                        };
+                        let wire = directory.map(|directory| {
+                            use hitchd_orchestrator::bot_mind::{DEFAULT_L0_MAX_BYTES, DEFAULT_L1_MAX_BYTES};
+                            const CLOSE: &str = "</bot_mind>\n";
+                            if handoff_text.is_some() || mind_bytes == 0 {
+                                return directory + input;
+                            }
+                            let (prefix, rest) = input.split_at(mind_bytes);
+                            let mind = prefix.strip_suffix(CLOSE).expect("frozen mind envelope");
+                            let limit = (DEFAULT_L0_MAX_BYTES + DEFAULT_L1_MAX_BYTES)
+                                .saturating_sub(directory.len() + CLOSE.len());
+                            let mind = super::collaboration::clip(mind, limit);
+                            format!("{mind}{CLOSE}{directory}{rest}")
+                        });
+                        let result = drive_inner(&mut endpoint, wire.as_deref().unwrap_or(input), &mut rx, &session.turn_guard, (&state, &workspace.root), Some(&mut events), |event| {
                             state.charge(&adapter, &event, &mut budget)?;
                             record(&session, event)
                         }).await?;
@@ -1193,7 +1250,7 @@ impl GatewayState {
             if room_turn
                 || result.is_err()
                 || endpoint.is_none()
-                || ((!hot || injected_mind) && !completed)
+                || ((!hot || mind_bytes > 0) && !completed)
                 || matches!(&result, Ok(r) if matches!(r.stop_reason, AcpStopReason::QuotaExhausted { .. }))
             {
                 if endpoint.is_some() {

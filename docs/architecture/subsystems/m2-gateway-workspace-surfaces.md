@@ -88,3 +88,13 @@ Windows 的 daemon 归档和桌面安装包都提供 `hitch.exe` 与 `hitchd.exe
 ## 验证入口
 
 先执行 `pnpm --filter @hitch/web build`，再执行 `pnpm verify`，使网关测试核对实际嵌入的 HTML 和脚本。另跑 `pnpm test` 和 `cargo test --manifest-path packages/desktop/src-tauri/Cargo.toml` 覆盖前端交互与独立桌面宿主。
+
+## 节点协作技能
+
+[内置资源](../../../crates/hitchd-acp/src/skills.rs) 固定嵌入 [四份技能](../../../runtime-assets/skills) 并计算 SHA-256。离线 `hitch skills get <name>` 和会话工具只按白名单读，保留旧主题和无参目录。受限 Agent 无权管理外部安装。
+
+`external_skill_sync` 缺省为 `{ enabled: false, targets: ["shared"] }`。省略该项的 `node.settings_patch` 保留旧值，显式更新沿用目标节点的版本锁、同目录同步与原子发布。设置快照只投影配置。开启后守护进程启动时只刷新选中目标中可验证的过期副本。首次安装和卸载均由主人显式发起。
+
+- `hitch skills status [--node <node>] [--json]` 调用 `node.skills_status` 检查全部目标。安装和卸载使用 `skills install`、`skills uninstall` 及对应的 `node.skills_install`、`node.skills_uninstall`。CLI 先读取目标配置版本。可用 `--target shared,codex` 覆盖当前配置的目标列表。跨机调用要求认证配对及目标匹配，禁止 Bot 转发。
+- [目标节点](../../../crates/hitchd-acp/src/skills/external.rs) 在设置写锁内核对传入的 `expected_revision`。只接受枚举，shared、codex、claude、omp、antigravity 分别对应 `~/.agents/skills`、`$CODEX_HOME/skills`（缺省 `~/.codex/skills`）、`~/.claude/skills`、`~/.omp/agent/skills`、`~/.gemini/config/skills`。Pi 共用 shared，禁止写入 `~/.pi/agent`。
+- 各技能单独报告状态和托管版本。拒绝越界、重定向和非托管同名目录。新文件独占发布，更新经同目录临时文件、fsync 与原子重命名。仅当 `.hitch-skill.json` 的名称及摘要与文件匹配时才允许更新或卸载。用户改动报 `modified`，无有效清单报 `conflict`。若写入中断导致文件与清单不匹配，保留现场。卸载只移除已验证的两个文件及空目录。

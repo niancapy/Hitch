@@ -379,3 +379,103 @@ async fn bot_owner_compact_draft_from_tool_always_needs_approval() {
     assert_eq!(approved["result"]["status"], "approved", "{approved}");
     assert_eq!(a.hub.storage.list_bots().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn collaboration_skills_bot_packs() {
+    let (_a, mut ws, _thread, _proxy, mut tools) = setup(None).await;
+    for (pack, action) in [
+        ("skills", "skill_read"),
+        ("room_goal", "goal_set"),
+        ("bot_consult", "bot_consult"),
+    ] {
+        let guide = tools.tool("capability_load", json!({"pack":pack})).await;
+        assert!(guide["actions"][action].is_object(), "{guide}");
+    }
+    let read = tools
+        .tool(
+            "hitch_action",
+            json!({"pack":"skills","action":"skill_read","payload":{"name":"hitch-bots"}}),
+        )
+        .await;
+    assert!(read["content"].as_str().unwrap().contains("bot_consult"));
+    let g = call(&mut ws, "group.create", json!({"name":"outside"})).await["result"]["group_id"]
+        .clone();
+    tools
+        .reject(
+            "hitch_action",
+            json!({"pack":"room_goal","action":"goal_get","payload":{"group_id":g}}),
+            "not_room_member",
+        )
+        .await;
+    tools.reject("hitch_action",json!({"pack":"bot_consult","action":"bot_consult","payload":{"bot":"lead","text":"loop"}}),"consult_forbidden").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn collaboration_skills_bot_remote_consult_and_goal() {
+    use group_chat::rpc;
+    let b = handoff::node_with_tui().await;
+    let (a, mut ws, _, _p, mut tools) = setup(Some(&b)).await;
+    let mut remote = b.connect().await;
+    let target = rpc(
+        &mut remote,
+        "bot.create",
+        json!({"name":"Reviewer","adapter":{"slot":"codex"},"visible_nodes":[a.node,b.node]}),
+    )
+    .await;
+    let id = BotId(target["bot_id"].as_str().unwrap().into());
+    timeout(Duration::from_secs(6), async {
+        while a.state.bots().get_bot(&id).unwrap().is_none()
+            || b.state
+                .bots()
+                .get_bot(&BotId("lead".into()))
+                .unwrap()
+                .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for pack in ["room_goal", "bot_consult"] {
+        tools.tool("capability_load", json!({"pack":pack})).await;
+    }
+    let question =
+        json!({"pack":"bot_consult","action":"bot_consult","payload":{"bot":id,"text":"check"}});
+    assert_eq!(
+        tools.tool("hitch_action", question.clone()).await["final_text"],
+        "done"
+    );
+    let room = rpc(
+        &mut remote,
+        "group.create",
+        json!({"name":"Goal","bot_id":"lead"}),
+    )
+    .await;
+    let group = &room["group_id"];
+    timeout(Duration::from_secs(6),async{
+        while call(&mut ws,"group.get",json!({"group_id":group})).await["result"]["members"][0]["member_id"]!="lead" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let set = json!({"pack":"room_goal","action":"goal_set","payload":{"group_id":group,"goal_md":"verify","request_id":uuid::Uuid::new_v4().to_string(),"expected_revision":0}});
+    assert_eq!(tools.tool("hitch_action", set.clone()).await["revision"], 1);
+    assert_eq!(tools.tool("hitch_action", set.clone()).await["revision"], 1);
+    let mut stale = set;
+    stale["payload"]["request_id"] = json!(uuid::Uuid::new_v4().to_string());
+    tools
+        .reject("hitch_action", stale, "revision_conflict")
+        .await;
+    assert_eq!(
+        rpc(&mut remote, "group.goal_get", json!({"group_id":group})).await["goal_md"],
+        "verify"
+    );
+    rpc(
+        &mut remote,
+        "bot.update",
+        json!({"bot":id,"visible_nodes":[b.node]}),
+    )
+    .await;
+    tools
+        .reject("hitch_action", question, "consult_forbidden")
+        .await;
+}

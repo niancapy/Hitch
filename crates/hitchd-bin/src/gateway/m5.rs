@@ -414,6 +414,23 @@ impl GatewayState {
                     &token,
                     requested_profile.as_deref(),
                 )?;
+                if let Some(action) = req.get("collaboration") {
+                    if req.get("call").is_some()
+                        || req.get("bot_dm").is_some()
+                        || expected_bot_id.is_none()
+                    {
+                        return Err(error(403, "Ambiguous bot dispatch"));
+                    }
+                    state.local(&route.target_node_id)?;
+                    state.require_bot_peer(&route.origin_node_id)?;
+                    return state
+                        .receive_bot_action(
+                            &route.origin_node_id,
+                            &token.bot_id,
+                            serde_json::from_value(action.clone()).map_err(|_| invalid())?,
+                        )
+                        .await;
+                }
                 if let Some(dm) = req.get("bot_dm") {
                     if req.get("call").is_some() {
                         return Err(error(403, "Ambiguous bot dispatch"));

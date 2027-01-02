@@ -2973,6 +2973,15 @@ async fn pty_remove_and_thread_delete_reject_valid_bot_dispatch() {
         serde_json::from_value(json!({"method":method,"params":params})).unwrap()
     };
     for call in [
+        rpc("node.skills_status", json!({"target_node_id":node})),
+        rpc(
+            "node.skills_install",
+            json!({"target_node_id":node,"expected_revision":1}),
+        ),
+        rpc(
+            "node.skills_uninstall",
+            json!({"target_node_id":node,"expected_revision":1}),
+        ),
         rpc(
             "node.settings_patch",
             json!({"target_node_id":node,"expected_revision":1,"patch":{"display_name":"hijacked"}}),

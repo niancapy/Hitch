@@ -233,6 +233,10 @@ fn print_result(args: &Args, mut value: Value) {
                 .count())
         );
     } else if args.path == "skills get" && !args.has("full") {
+        if let Some(content) = value["content"].as_str() {
+            print!("{content}");
+            return;
+        }
         println!("{}", value["guide"].as_str().unwrap());
         for command in value["commands"].as_array().unwrap() {
             println!(
@@ -251,6 +255,11 @@ fn print_result(args: &Args, mut value: Value) {
 }
 
 async fn execute(bin: &str, args: &Args) -> Result<Option<Value>> {
+    if args.path == "skills get"
+        && let Some(skill) = args.words.first().and_then(|s| hitchd_acp::skills::get(s))
+    {
+        return Ok(Some(json!(skill)));
+    }
     let guide = matches!(args.path, "skills get" | "agent-context");
     if crate::restricted() && !guide {
         return Err(Error::auth());
@@ -285,6 +294,40 @@ async fn execute(bin: &str, args: &Args) -> Result<Option<Value>> {
         .connect(&local.health().await?, args.get("request-id"))
         .await?;
     let result = match args.path.split_whitespace().next().unwrap() {
+        "skills" => {
+            let node = hosts::node(&mut client, args.get("node").unwrap_or("local")).await?;
+            let mut p = json!({"target_node_id":node});
+            if args.path == "skills status" {
+                client.call("node.skills_status", p).await?
+            } else {
+                if let Some(csv) = args.get("target") {
+                    let targets = csv
+                        .split(',')
+                        .map(|s| {
+                            serde_json::from_value::<hitchd_protocol::ExternalSkillTarget>(json!(
+                                s.trim()
+                            ))
+                            .map_err(|_| usage("Unknown skill target"))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    p["targets"] = json!(targets);
+                }
+                let settings = client
+                    .call("node.settings_get", json!({"target_node_id":node}))
+                    .await?;
+                p["expected_revision"] = settings["config_revision"].clone();
+                client
+                    .write(
+                        if args.path == "skills install" {
+                            "node.skills_install"
+                        } else {
+                            "node.skills_uninstall"
+                        },
+                        p,
+                    )
+                    .await?
+            }
+        }
         "room" => return rooms::run(&mut client, args, &home).await,
         "bot" => bots::run(&mut client, args).await?,
         "hosts" => hosts::run(&mut client, args).await?,

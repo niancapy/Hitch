@@ -594,3 +594,33 @@ fn planning_versions_and_utc_times_are_safe_in_both_directions() {
     goal.updated_at_ms = i64::MAX;
     assert!(to_value(goal).is_err());
 }
+
+#[test]
+fn skill_routes_are_typed_bounded_and_reject_paths() {
+    for method in [
+        "node.skills_status",
+        "node.skills_install",
+        "node.skills_uninstall",
+    ] {
+        for params in [json!({}), json!({"target_node_id":"lab"})] {
+            let wire = json!({"method":method,"params":params});
+            let call = from_value::<RpcCall>(wire.clone()).unwrap();
+            assert_eq!(to_value(call).unwrap(), wire);
+        }
+        assert!(from_value::<RpcCall>(json!({"method":method,"params":{"path":"/tmp"}})).is_err());
+    }
+    let mut p = NodeSkillsChangeParams {
+        target_node_id: Some(NodeId("lab".into())),
+        expected_revision: Some(9_007_199_254_740_991),
+        targets: Some(vec![ExternalSkillTarget::Shared]),
+    };
+    let mut wire = to_value(&p).unwrap();
+    assert_eq!(wire["targets"], json!(["shared"]));
+    p.expected_revision = Some(9_007_199_254_740_992);
+    wire["expected_revision"] = json!(9_007_199_254_740_992_u64);
+    assert!(to_value(p).is_err());
+    assert!(from_value::<NodeSkillsChangeParams>(wire).is_err());
+    for target in ["../shared", "pi", "~/.pi/agent", "/tmp", ""] {
+        assert!(from_value::<NodeSkillsChangeParams>(json!({"targets":[target]})).is_err());
+    }
+}

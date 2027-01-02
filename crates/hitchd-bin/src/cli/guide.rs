@@ -275,7 +275,18 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "--thread <id> [--turn <id>]",
         "--thread THREAD",
     ),
-    ("skills get", "[topic]", "send"),
+    ("skills get", "[topic]", "hitch-cli"),
+    ("skills status", "[--node <node>]", "--node local"),
+    (
+        "skills install",
+        "[--node <node>] [--target <csv>]",
+        "--target shared",
+    ),
+    (
+        "skills uninstall",
+        "[--node <node>] [--target <csv>]",
+        "--target shared",
+    ),
     ("agent-context", "", "--json"),
 ];
 
@@ -358,8 +369,10 @@ pub fn guide(bin: &str, topic: Option<&str>, bots: bool) -> Result<Value> {
     }
     Ok(
         json!({"schema_version":1,"timeout_units":"Bare numbers are seconds for send and thread send, milliseconds elsewhere. Explicit units such as 30s work everywhere.","executable":bin,"bots_enabled":bots,"global_options":GLOBALS,"global_flags":options(GLOBALS).collect::<Vec<_>>(),
+        "skills":hitchd_acp::skills::SKILLS.iter().map(|s|s.name).collect::<Vec<_>>(),
+        "agent_restricted":crate::restricted(),
         "commands":commands,"aliases":{"group":"room","bot routines":"bot routine"},"exit_codes":{"0":"success","1":"error","2":"usage","124":"timeout"},
         "error_codes":["USAGE","FORBIDDEN","UNAVAILABLE","CONFIG","DAEMON_OFFLINE","WRONG_SERVICE","AUTH_FAILED","NODE_OFFLINE","AMBIGUOUS","RPC_ERROR","CONNECTION_CLOSED","TURN_FAILED","TIMEOUT","INPUT"],
-        "guide":format!("Use {bin} room or its alias {bin} group for rooms. Read the goal or task revision before editing. Use bot routine or bot routines with UTC milliseconds for at, seconds for every, or five cron fields. Use {bin} hosts list --online, then {bin} mount list --node NODE. Use send --wait for the final reply. Use --file - for stdin. Writes return request_id. Only retry when error.retryable is true, with the same ID and parameters. Lease renew, verify and release require --epoch. Interactive PTY attach/resize/detach are deferred. Bot subsystem {}.", if bots {"enabled"} else {"disabled"})}),
+        "guide":format!("Use {bin} skills get hitch-cli offline. Restricted Agents can read guides only. Owners can manage external skills. Use {bin} room or its alias {bin} group for rooms. Read the goal or task revision before editing. Use bot routine or bot routines with UTC milliseconds for at, seconds for every, or five cron fields. Use {bin} hosts list --online, then {bin} mount list --node NODE. Use send --wait for the final reply. Use --file - for stdin. Writes return request_id. Only retry when error.retryable is true, with the same ID and parameters. Lease renew, verify and release require --epoch. Interactive PTY attach/resize/detach are deferred. Bot subsystem {}.", if bots {"enabled"} else {"disabled"})}),
     )
 }

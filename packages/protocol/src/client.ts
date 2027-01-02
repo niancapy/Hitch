@@ -606,6 +606,18 @@ export class HitchRpcClient implements RpcClient {
   meshPushArtifact(params: Params<"mesh.push_artifact">) { return this.call("mesh.push_artifact", params); }
   meshListArtifacts(params: Params<"mesh.list_artifacts">) { return this.call("mesh.list_artifacts", params); }
 
+  nodeSkillsStatus(params: Params<"node.skills_status"> = {}) {
+    return this.call("node.skills_status", params);
+  }
+
+  nodeSkillsInstall(params: Params<"node.skills_install"> = {}) {
+    return this.call("node.skills_install", params);
+  }
+
+  nodeSkillsUninstall(params: Params<"node.skills_uninstall"> = {}) {
+    return this.call("node.skills_uninstall", params);
+  }
+
   nodeSettingsGet(params: Params<"node.settings_get">) {
     return this.call("node.settings_get", params);
   }

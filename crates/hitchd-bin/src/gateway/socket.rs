@@ -536,7 +536,7 @@ pub(super) async fn history(
         .map_err(rpc::internal)
 }
 
-async fn page(
+pub(super) async fn page(
     state: &GatewayState,
     thread: &ThreadId,
     owner: Option<&NodeId>,

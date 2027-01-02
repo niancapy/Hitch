@@ -47,8 +47,9 @@ require("node:readline").createInterface({input:process.stdin}).on("line", async
     }
     if (method === "session/cancel") return fs.writeFileSync("cancelled", sessionId);
     if (method !== "session/prompt") return send({id,result:{}});
-    const text = params.prompt[0].text;
-    fs.appendFileSync(log, JSON.stringify({sessionId,text}) + "\n");
+    const wire = params.prompt[0].text;
+    const text = wire.replace(/^<hitch_skills>.*<\/hitch_skills>\n/, "");
+    fs.appendFileSync(log, JSON.stringify({sessionId,text,wire}) + "\n");
     if (text === "burst") {
         const chunk = text => update({sessionUpdate:"agent_message_chunk",content:{text}});
         chunk("first!");
@@ -315,6 +316,13 @@ async fn seamless_switch_retires_old_engine_and_replays_only_on_prompt() {
     complete(&server, &mut ws, &id, "large").await;
     let old = prompts(&server, &id);
     assert_eq!(old[0]["sessionId"], old[1]["sessionId"]);
+    assert!(
+        old[0]["wire"]
+            .as_str()
+            .unwrap()
+            .starts_with("<hitch_skills>Direct:")
+    );
+    assert_eq!(old[1]["wire"], "large");
     fs::write(
         root(&server, &id).join("previous"),
         old[0]["sessionId"].as_str().unwrap(),
@@ -341,6 +349,14 @@ async fn seamless_switch_retires_old_engine_and_replays_only_on_prompt() {
     complete(&server, &mut ws, &id, "after switch").await;
     let log = prompts(&server, &id);
     assert_ne!(log[2]["sessionId"], old[0]["sessionId"]);
+    assert_eq!(
+        log[2]["wire"]
+            .as_str()
+            .unwrap()
+            .matches("skill_read(name)")
+            .count(),
+        1
+    );
     let wire = log[2]["text"].as_str().unwrap();
     assert!(!wire.contains("旧"));
     assert!(

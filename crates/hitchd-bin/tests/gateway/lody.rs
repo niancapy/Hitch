@@ -194,6 +194,7 @@ impl AcpEndpoint for ScriptedEndpoint {
         text: &str,
         tx: Option<mpsc::UnboundedSender<AcpTurnEvent>>,
     ) -> Result<AcpTurnResult, AcpError> {
+        let text = super::business_input(text);
         self.prompts.lock().unwrap().push(text.to_owned());
         self.prompt_entered.notify_waiters();
         let action = self
@@ -1591,7 +1592,10 @@ async fn lody_bot_mind_store_auto_git_freeze_rollback_and_readonly_isolation() {
     let first = spawner_a.prompts.lock().unwrap()[0].clone();
     assert!(first.starts_with("<bot_mind>\n## L0 SOUL.md\n# Soul v2"));
     assert!(first.contains("bot_factory") && !first.contains("soul_sha256"));
-    assert!(first.ends_with("</bot_mind>\nhello bot"));
+    assert!(
+        first.contains("</bot_mind>\n<hitch_skills>BotHome:")
+            && first.ends_with("</hitch_skills>\nhello bot")
+    );
 
     // 4) Roll back to v1 while the resident session is frozen -> new forward commit,
     //    session_frozen=true, disk restored to v1, frozen session snapshot STILL v2!
@@ -2648,7 +2652,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
     const {method, id, params, result} = JSON.parse(line);
     if (method === "initialize") return send({id, result:{protocolVersion:1}});
     if (method === "session/new") return send({id, result:{sessionId:"session"}});
-    if (method === "session/set_model" || params?.prompt?.[0].text === "fail") {
+    if (method === "session/set_model" || params?.prompt?.[0].text.replace(/^<hitch_skills>.*<\/hitch_skills>\n/, "") === "fail") {
         const rotated = "rotated-fixture".repeat(40);
         if (method === "session/prompt") require("node:fs").writeFileSync(".env", "API_KEY=" + rotated);
         const detail = method === "session/prompt" ? "rotated " + rotated + " end" : "";

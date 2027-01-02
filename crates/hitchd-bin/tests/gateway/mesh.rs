@@ -666,3 +666,119 @@ async fn dedicated_mesh_listener_isolated_from_loopback_controls() {
 
 #[path = "relay_gateway.rs"]
 mod relay_gateway;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collaboration_skills_paired_cli() {
+    use cli_workspace::cli;
+    use hitchd_acp::process_cage::{ManagedCommandSpec, spawn_and_capture};
+    use std::fs;
+    let Some(root) = std::env::var_os("TEST_HITCH_SKILLS_HOME") else {
+        let d = tempfile::tempdir().unwrap();
+        let cmd = ManagedCommandSpec::new(std::env::current_exe().unwrap())
+            .env("TEST_HITCH_SKILLS_HOME", d.path())
+            .env("HOME", d.path())
+            .env("USERPROFILE", d.path())
+            .env("CODEX_HOME", d.path().join("codex"))
+            .args([
+                "--exact",
+                "mesh::collaboration_skills_paired_cli",
+                "--nocapture",
+            ]);
+        let r = spawn_and_capture(cmd, Duration::from_secs(45))
+            .await
+            .unwrap();
+        assert!(
+            r.status.success() && String::from_utf8_lossy(&r.stdout).contains("1 passed"),
+            "{} {}",
+            String::from_utf8_lossy(&r.stdout),
+            String::from_utf8_lossy(&r.stderr)
+        );
+        return;
+    };
+    let home = std::path::PathBuf::from(root);
+    let (a, b) = (node().await, node().await);
+    let mut ws = a.connect().await;
+    pair(&mut ws, &b).await;
+    let settings = call(
+        &mut ws,
+        "node.settings_get",
+        json!({"target_node_id":b.node}),
+    )
+    .await;
+    assert_eq!(
+        settings["result"]["external_skill_sync"],
+        json!({"enabled":false,"targets":["shared"]})
+    );
+    let change=call(&mut ws,"node.settings_patch",json!({"target_node_id":b.node,"expected_revision":1,"patch":{"external_skill_sync":{"enabled":true,"targets":["shared","codex"]}}})).await;
+    assert_eq!(
+        change["result"]["external_skill_sync"]["enabled"], true,
+        "{change}"
+    );
+    let stale = call(
+        &mut ws,
+        "node.skills_install",
+        json!({"target_node_id":b.node,"expected_revision":1}),
+    )
+    .await;
+    assert_eq!(stale["error"]["code"], 409);
+    let root = home.join(".agents/skills");
+    assert!(!root.exists());
+    let invalid = call(
+        &mut ws,
+        "node.skills_install",
+        json!({"target_node_id":b.node,"targets":["../.pi/agent"]}),
+    )
+    .await;
+    assert_eq!(invalid["error"]["code"], -32602);
+    fs::create_dir_all(root.join("hitch-bots")).unwrap();
+    fs::write(root.join("hitch-bots/SKILL.md"), "mine").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&home, root.join("hitch-rooms")).unwrap();
+    let install = cli(
+        &a,
+        &[
+            "skills",
+            "install",
+            "--node",
+            "lab",
+            "--target",
+            "shared,codex",
+        ],
+    )
+    .await;
+    assert_eq!(install["config_revision"], 2, "{install}");
+    assert!(install.to_string().contains("conflict"));
+    assert!(home.join("codex/skills/hitch-rooms/SKILL.md").exists());
+    assert!(!home.join("SKILL.md").exists());
+    let path = root.join("hitch-cli/SKILL.md");
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("name: hitch-cli")
+    );
+    fs::write(&path, "local edit").unwrap();
+    let report = cli(&a, &["skills", "status", "--node", "lab"]).await;
+    assert!(report.to_string().contains("modified"), "{report}");
+    let removed = cli(&a, &["skills", "uninstall", "--node", "lab"]).await;
+    assert!(removed.to_string().contains("modified"));
+    assert_eq!(fs::read_to_string(path).unwrap(), "local edit");
+    assert_eq!(
+        fs::read_to_string(root.join("hitch-bots/SKILL.md")).unwrap(),
+        "mine"
+    );
+    assert!(!root.join("hitch-orchestration").exists());
+    let engines = "claude,omp,antigravity";
+    for (op, exists) in [("install", true), ("uninstall", false)] {
+        let report = cli(&a, &["skills", op, "--node", "lab", "--target", engines]).await;
+        assert_eq!(report["targets"].as_array().unwrap().len(), 3);
+        for prefix in [".claude", ".omp/agent", ".gemini/config"] {
+            assert_eq!(
+                home.join(prefix)
+                    .join("skills/hitch-cli/SKILL.md")
+                    .is_file(),
+                exists
+            );
+        }
+    }
+    assert!(!home.join(".pi").exists());
+}

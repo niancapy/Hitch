@@ -36,6 +36,7 @@ pub mod acp_pool;
 mod bot_factory;
 mod bot_owner;
 mod planning;
+mod collaboration;
 mod consult;
 mod discovery;
 mod groups;
@@ -268,6 +269,16 @@ impl GatewayServer {
         }
         let state = Arc::new(state);
         state.mesh.bind(&state)?;
+        if state.registry.config().external_skill_sync.enabled {
+            let registry = state.registry.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = registry.external_skills(
+                    hitchd_acp::skills::SkillOperation::Refresh,
+                    None,
+                    None,
+                );
+            });
+        }
         if let Some(workspace) = &state.workspace {
             workspace.bind(Arc::downgrade(&state))?;
         }
