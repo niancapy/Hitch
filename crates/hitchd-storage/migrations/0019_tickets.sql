@@ -196,6 +196,7 @@ WHEN NEW.to_status='done' AND NEW.from_status IS NOT 'done' BEGIN
     UPDATE tickets SET status='open',block_kind=NULL,blocked_reason=NULL,
         revision=revision+1,updated_at_ms=NEW.created_at_ms
     WHERE host_node_id=NEW.host_node_id AND status='blocked' AND block_kind='deps' AND deleted=0
+      AND linked_run_id IS NULL
       AND EXISTS(SELECT 1 FROM json_each(tickets.deps_json) WHERE value=NEW.ticket_id)
       AND NOT EXISTS(SELECT 1 FROM json_each(tickets.deps_json) d
           LEFT JOIN tickets dep ON dep.ticket_id=d.value AND dep.host_node_id=NEW.host_node_id

@@ -240,24 +240,32 @@ pub struct TicketGetResult {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct TicketListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub host_node_id: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub group_id: Option<GroupId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub status: Option<TicketStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub assignee_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub offset: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct TicketGetParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub host_node_id: Option<NodeId>,
     pub ticket_id: TicketId,
@@ -265,6 +273,7 @@ pub struct TicketGetParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct TicketEventsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub host_node_id: Option<NodeId>,
     pub ticket_id: TicketId,
@@ -287,35 +296,50 @@ pub struct TicketSyncSinceParams {
 #[serde(deny_unknown_fields)]
 pub struct TicketCreateParams {
     pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub host_node_id: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub group_id: Option<GroupId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub mount_id: Option<MountId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub parent_ticket_id: Option<TicketId>,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub kind: Option<TicketKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub priority: Option<TicketPriority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub description_md: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub acceptance_md: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub deps: Option<Vec<TicketId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub allowed_paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub verify_commands: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub delivery_mode: Option<WorkerDeliveryMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub require_heterogeneous_review: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub max_total_subtickets: Option<u8>,
 }
@@ -325,6 +349,7 @@ macro_rules! change {
         #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
         #[serde(deny_unknown_fields)]
         pub struct $name {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
             #[ts(optional)]
             pub host_node_id: Option<NodeId>,
             pub ticket_id: TicketId,
@@ -338,22 +363,34 @@ macro_rules! change {
 }
 
 change!(TicketUpdateParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mount_id: Option<MountId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub description_md: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub acceptance_md: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub priority: Option<TicketPriority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub deps: Option<Vec<TicketId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub allowed_paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub verify_commands: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub require_heterogeneous_review: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub max_total_subtickets: Option<u8>,
 });
@@ -369,10 +406,13 @@ change!(TicketTransferParams {
 });
 change!(TicketClaimParams {});
 change!(TicketStartParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub linked_parent_thread_id: Option<ThreadId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub linked_orch_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub linked_run_id: Option<WorkerRunId>,
 });
@@ -385,10 +425,13 @@ change!(TicketSubmitReviewParams {
 });
 change!(TicketReviewParams {
     pub verdict: TicketVerdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub findings_md: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub p0_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub p1_count: Option<u32>,
 });

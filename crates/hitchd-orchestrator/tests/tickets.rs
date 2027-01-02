@@ -585,3 +585,232 @@ fn direct_can_edit_its_own_contract_but_cannot_grant_a_waiver() {
     assert_eq!(updated.title, "Checked");
     assert!(updated.require_heterogeneous_review);
 }
+
+#[test]
+fn linked_blocked_task_waits_for_worker_after_upstream_recloses() {
+    let (_dir, db) = store();
+    db.transaction(|tx| {
+        tx.execute_batch("INSERT INTO threads(thread_id,origin_node_id,trace_id,thread_kind,adapter_slot,last_seq,status,created_at_ms,updated_at_ms)
+            VALUES ('p','host','trace','direct','codex',0,'idle',1,1);
+            INSERT INTO orchestration_tasks(parent_thread_id,task_id,deps_json,spec,node_id,dispatch_id,run_id,status)
+            VALUES('p','task','[]','{}','host','d','r','blocked')")?;
+        Ok(())
+    }).unwrap();
+    let upstream = create(&db, json!({})).unwrap();
+    let done = change(&db, &upstream, "close", json!({})).unwrap();
+    let child = create(&db, json!({"deps":[done.ticket_id]})).unwrap();
+    let claimed = change(&db, &child, "claim", json!({})).unwrap();
+    let linked = change(
+        &db,
+        &claimed,
+        "start",
+        json!({"linked_parent_thread_id":"p","linked_run_id":"r"}),
+    )
+    .unwrap();
+    assert_eq!(linked.block_kind, Some(TicketBlockKind::Deps));
+    assert_eq!(linked.status, TicketStatus::Blocked);
+    let reopened = change(&db, &done, "reopen", json!({})).unwrap();
+    change(&db, &reopened, "close", json!({})).unwrap();
+    let current = db.ticket(&linked.ticket_id).unwrap().ticket;
+    assert_eq!(current.status, TicketStatus::Blocked);
+    assert_eq!(current, linked);
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE orchestration_tasks SET status='ready' WHERE run_id='r'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        db.ticket(&linked.ticket_id).unwrap().ticket.status,
+        TicketStatus::Open
+    );
+}
+
+fn start_ticket(db: &Storage, params: Value) -> TicketRecord {
+    let t = create(db, params).unwrap();
+    let claimed = change(db, &t, "claim", json!({})).unwrap();
+    change(db, &claimed, "start", json!({})).unwrap()
+}
+
+fn submit_review(db: &Storage, t: &TicketRecord) -> Result<TicketRecord> {
+    change(
+        db,
+        t,
+        "submit_review",
+        json!({"reviewer_id":"reviewer","reviewer_kind":"human","reviewer_node_id":"host"}),
+    )
+}
+
+fn ticket_with_receipt(db: &Storage, patch: Value) -> TicketRecord {
+    let t = start_ticket(
+        db,
+        json!({"mount_id":"m","verify_commands":["check","test"]}),
+    );
+    let mut receipt = json!({"mount_id":"m","executed_on_node":"host","git_tree_oid":"abc",
+        "commands_run":["check","test"],"exit_code":0,"duration_ms":1});
+    receipt
+        .as_object_mut()
+        .unwrap()
+        .extend(patch.as_object().unwrap().clone());
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE tickets SET latest_verify_receipt_json=? WHERE ticket_id=?",
+            [receipt.to_string(), t.ticket_id.0.clone()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    db.ticket(&t.ticket_id).unwrap().ticket
+}
+
+#[test]
+fn verify_receipt_must_pass_and_match_before_review() {
+    let (_dir, db) = store();
+    for patch in [
+        json!({"exit_code":1}),
+        json!({"git_tree_oid":""}),
+        json!({"git_tree_oid":"   "}),
+        json!({"mount_id":"other"}),
+        json!({"commands_run":["test","check"]}),
+    ] {
+        let t = ticket_with_receipt(&db, patch);
+        conflict(submit_review(&db, &t));
+        let detail = db.ticket(&t.ticket_id).unwrap();
+        assert_eq!(detail.ticket, t);
+        assert!(detail.reviews.is_empty());
+    }
+    let t = ticket_with_receipt(&db, json!({}));
+    let unchanged = change(
+        &db,
+        &t,
+        "update",
+        json!({"mount_id":"m","verify_commands":["check","test"]}),
+    )
+    .unwrap();
+    assert!(unchanged.latest_verify_receipt.is_some());
+    assert_eq!(
+        submit_review(&db, &unchanged).unwrap().status,
+        TicketStatus::InReview
+    );
+    assert_eq!(
+        db.ticket(&t.ticket_id).unwrap().reviews[0].verify_receipt,
+        t.latest_verify_receipt
+    );
+}
+
+#[test]
+fn verify_receipt_expires_on_command_change() {
+    let (_dir, db) = store();
+    let t = ticket_with_receipt(&db, json!({}));
+    let changed = change(&db, &t, "update", json!({"verify_commands":["test"]})).unwrap();
+    assert!(changed.latest_verify_receipt.is_none());
+    assert_eq!(db.ticket(&t.ticket_id).unwrap().ticket, changed);
+    conflict(submit_review(&db, &changed));
+}
+
+#[test]
+fn verify_receipt_expires_on_mount_change() {
+    let (_dir, db) = store();
+    let t = ticket_with_receipt(&db, json!({}));
+    let changed = change(&db, &t, "update", json!({"mount_id":"other"})).unwrap();
+    assert_eq!(changed.mount_id, Some(MountId("other".into())));
+    assert!(changed.latest_verify_receipt.is_none());
+    assert_eq!(db.ticket(&t.ticket_id).unwrap().ticket, changed);
+    conflict(submit_review(&db, &changed));
+}
+
+#[test]
+fn direct_subtickets_require_parent_executor_or_same_node_creator() {
+    let (_dir, db) = store();
+    let creator = TicketActor {
+        kind: TicketActorKind::Direct,
+        ..actor("thread")
+    };
+    let other = TicketActor {
+        kind: TicketActorKind::Direct,
+        ..actor("other")
+    };
+    let remote = TicketActor {
+        origin_node_id: NodeId("peer".into()),
+        kind: TicketActorKind::Direct,
+        ..actor("thread")
+    };
+    let root = call(&db, &creator, "create", json!({"title":"root"})).unwrap();
+    let child = |a: &TicketActor, parent: &TicketRecord| {
+        call(
+            &db,
+            a,
+            "create",
+            json!({"title":"child","parent_ticket_id":parent.ticket_id}),
+        )
+    };
+    let count = || {
+        db.ticket(&root.ticket_id)
+            .unwrap()
+            .budget
+            .created_subtickets
+    };
+    conflict(child(&other, &root));
+    conflict(child(&remote, &root));
+    let human = call(&db, &actor("thread"), "create", json!({"title":"human"})).unwrap();
+    conflict(child(&creator, &human));
+    assert_eq!(count(), 0);
+    child(&creator, &root).unwrap();
+    edit(&db, &other, &root, "claim", json!({})).unwrap();
+    child(&other, &root).unwrap();
+    assert_eq!(count(), 2);
+}
+
+#[test]
+fn cancelling_in_review_only_discards_the_pending_round() {
+    let (_dir, db) = store();
+    let t = start_ticket(&db, json!({}));
+    let first = submit_review(&db, &t).unwrap();
+    let rejected = edit(
+        &db,
+        &actor("reviewer"),
+        &first,
+        "review",
+        json!({"verdict":"rejected","findings_md":"fix"}),
+    )
+    .unwrap();
+    let history = db.ticket(&t.ticket_id).unwrap().reviews;
+    assert_eq!(history[0].verdict, TicketVerdict::Rejected);
+    let second = submit_review(&db, &rejected).unwrap();
+    assert_eq!(db.ticket(&t.ticket_id).unwrap().reviews.len(), 2);
+    change(&db, &second, "cancel", json!({})).unwrap();
+    let detail = db.ticket(&t.ticket_id).unwrap();
+    assert_eq!(detail.ticket.status, TicketStatus::Cancelled);
+    assert_eq!(detail.reviews, history);
+}
+
+#[test]
+fn absent_worktree_ref_is_sql_null_and_present_ref_round_trips() {
+    let (_dir, db) = store();
+    let t = create(&db, json!({})).unwrap();
+    db.transaction(|tx| {
+        let absent: bool = tx.query_row(
+            "SELECT worktree_ref_json IS NULL FROM tickets WHERE ticket_id=?",
+            [&t.ticket_id.0],
+            |r| r.get(0),
+        )?;
+        assert!(absent);
+        tx.execute(
+            "UPDATE tickets SET worktree_ref_json=json_quote('branch') WHERE ticket_id=?",
+            [&t.ticket_id.0],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    change(&db, &t, "comment", json!({"body_md":"ok"})).unwrap();
+    assert_eq!(
+        db.ticket(&t.ticket_id)
+            .unwrap()
+            .ticket
+            .worktree_ref
+            .as_deref(),
+        Some("branch")
+    );
+}

@@ -1247,11 +1247,14 @@ it("preserves ticket routing, CAS and the two ticket notifications", async () =>
   client.connect();
   socket.onopen!();
   const create = { request_id: "a", title: "Ship" };
+  const update = {
+    request_id: "u", ticket_id: "t", expected_revision: 1, mount_id: "m", verify_commands: ["check"],
+  } satisfies import("../src").TicketUpdateParams;
   const claim = { request_id: "b", ticket_id: "t", expected_revision: 2, host_node_id: "lab" };
   const sync = { host_node_id: "lab", after_host_seq: 3, limit: 20 };
-  const pending = [client.ticketCreate(create), client.ticketClaim(claim), client.ticketSyncSince(sync)];
+  const pending = [client.ticketCreate(create), client.ticketUpdate(update), client.ticketClaim(claim), client.ticketSyncSince(sync)];
   expect(socket.sent.map(({ method, params }) => [method, params])).toEqual([
-    ["ticket.create", create], ["ticket.claim", claim], ["ticket.sync_since", sync],
+    ["ticket.create", create], ["ticket.update", update], ["ticket.claim", claim], ["ticket.sync_since", sync],
   ]);
   for (const { id } of socket.sent) socket.receive({ id, result: {} });
   await Promise.all(pending);

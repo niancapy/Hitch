@@ -111,11 +111,12 @@ thread.handoff 提取源工作区差异，HandoffEngine 校验目标与降级链
 
 ## 工单内核（阶段 1）
 
-[工单协议](../../../crates/hitchd-protocol/src/tickets.rs) 和 [Rust 方法表](../../../crates/hitchd-protocol/src/rpc.rs) 按[方案](../../plans/2027-01-02-ticket-system.md)逐项注册 4 个查询、14 个写方法和两个通知。阶段 1 的原生 WebSocket 入口统一返回 `-32601 ticket RPC not implemented yet`。宿主路由、游标补拉、验证命令和 Inbox 联动在阶段 2 接入。内核本身不要求启用 Bot，关停 Bot 时拒绝 Bot 身份写入、指派和 Bot 审阅。Human、Direct 与 WorkerRun 关联仍可使用。Direct 仅可编辑本节点该根线程创建的工单，审阅豁免和配额变更仅限主人。
+[工单协议](../../../crates/hitchd-protocol/src/tickets.rs) 和 [Rust 方法表](../../../crates/hitchd-protocol/src/rpc.rs) 按[方案](../../plans/2027-01-02-ticket-system.md)逐项注册 4 个查询、14 个写方法和两个通知。阶段 1 的原生 WebSocket 入口统一返回 `-32601 ticket RPC not implemented yet`。宿主路由、游标补拉、验证命令和 Inbox 联动在阶段 2 接入。内核本身不要求启用 Bot，关停 Bot 时拒绝 Bot 身份写入、指派和 Bot 审阅。Human、Direct 与 WorkerRun 关联仍可使用。Direct 仅可编辑本节点该根线程创建的工单。创建子单时，Direct 必须是父单执行者，或与父单的 Direct 创建者同时匹配线程和来源节点。审阅豁免和配额变更仅限主人。
 
 [状态机](../../../crates/hitchd-orchestrator/src/tickets.rs) 接受宿主提供的身份，在 [SQLite 写事务](../../../crates/hitchd-storage/src/tickets.rs)内先核对来源节点、请求 UUID 和摘要。同参重试返回首次脱敏回执，同键异参、版本落后或抢单失败返回冲突（409）。事件流按单内 `seq` 和宿主内 `host_seq` 排序。迁入旧任务的首次事件序号为 1，沿用原任务版本。
 
-- 新建时检查同宿主依赖 DAG，群内依赖还须同群。未完成的依赖令工单进入 `blocked(deps)`，全部完成后转 `open`。认领后按 `claimed → in_progress → in_review` 流转。主人可直接验收他人执行的工单。手动阻塞可由原执行人恢复，主人也可重开。取消已关联的 Run 由原执行端确认并反馈。
+- 新建时检查同宿主依赖 DAG，群内依赖还须同群。未完成的依赖令工单进入 `blocked(deps)`，全部完成后，未绑定 Run 的工单转 `open`，已绑定的工单等待编排任务反馈。认领后按 `claimed → in_progress → in_review` 流转。主人可直接验收他人执行的工单。手动阻塞可由原执行人恢复，主人也可重开。取消已关联的 Run 由原执行端确认并反馈。
+- 同时指定挂载和验证命令时，提审须有退出码为 0、挂载与命令序列一致且 Git 树标识非空白的回执。`ticket.update` 仅在 `mount_id` 或 `verify_commands` 实际改变时清除旧回执。取消待审工单时，同事务删除未决审阅，保留已决轮次和审计事件。
 - 审阅者和执行者 ID 必须不同。Bot 互审时，task、bug 默认要求宿主登记的引擎槽位或模型至少一项可证实不同，research、ops、review 默认关闭。主人可以显式调整，或指定人工验收。通过转 `done`，打回转 `rework`，第 3 次转 `blocked(rework_exhausted)`。重开保留返工和跳数，审阅轮次独立递增。
 - 根单深度 0，最多两层子单。全树默认累计允许 12 张子单，主人最多调整到 64。指派、转单、退回和重开共享 24 跳。子单继承宿主记录的节点与 Bot 流转链，禁止重入。根 Hold、群暂停或过期的群 Hold 标识拦截新工作，保留查询、人工取消和主人解除根 Hold。
 - Bot 执行席位键为 `(ticket_id, bot_id)`。阶段 3 的唤醒只能在独立席位运行，禁止借用人类 BotHome 私聊线程。Worker 编排深度和工具权限保持原有约束。

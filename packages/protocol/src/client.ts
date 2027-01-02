@@ -238,10 +238,10 @@ export class HitchRpcClient implements RpcClient {
           return;
         case "event.ticket_updated":
           this.options.onTicketUpdated?.(frame.params);
-          break;
+          return;
         case "event.ticket_resync":
           this.options.onTicketResync?.();
-          break;
+          return;
         case "event.group_goal_updated":
           this.options.onGroupGoalUpdated?.(frame.params);
           return;

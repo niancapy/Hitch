@@ -388,8 +388,11 @@ impl TicketTx<'_> {
             ?1->>'require_heterogeneous_review',?1->>'status',?1->>'block_kind',?1->>'blocked_reason',
             ?1->>'rework_count',?1->>'max_reworks',?1->>'revision',?1->>'host_seq',?1->>'linked_parent_thread_id',
             ?1->>'linked_orch_task_id',?1->>'linked_run_id',?1->>'active_proposal_id',?1->>'latest_artifact_id',
-            ?1->>'latest_verify_receipt',?1->'worktree_ref',?1->>'created_at_ms',?1->>'updated_at_ms',?1->>'closed_at_ms')
+            ?1->>'latest_verify_receipt',
+            CASE WHEN ?1->>'worktree_ref' IS NULL THEN NULL ELSE ?1->'worktree_ref' END,
+            ?1->>'created_at_ms',?1->>'updated_at_ms',?1->>'closed_at_ms')
             ON CONFLICT(ticket_id) DO UPDATE SET
+            mount_id=excluded.mount_id,
             assignee_kind=excluded.assignee_kind,assignee_id=excluded.assignee_id,assignee_node_id=excluded.assignee_node_id,
             reviewer_kind=excluded.reviewer_kind,reviewer_id=excluded.reviewer_id,reviewer_node_id=excluded.reviewer_node_id,
             claimed_by_id=excluded.claimed_by_id,claimed_at_ms=excluded.claimed_at_ms,delegation_chain_json=excluded.delegation_chain_json,
@@ -404,6 +407,12 @@ impl TicketTx<'_> {
             WHERE tickets.revision=excluded.revision-1 AND tickets.host_node_id=excluded.host_node_id AND tickets.deleted=0",[&data])?;
         if rows != 1 {
             return Err(Conflict);
+        }
+        if previous == Some(TicketStatus::InReview) && t.status == TicketStatus::Cancelled {
+            self.tx.execute(
+                "DELETE FROM ticket_reviews WHERE ticket_id=? AND verdict='pending'",
+                [&t.ticket_id.0],
+            )?;
         }
         self.tx.execute("INSERT INTO ticket_root_budgets(root_ticket_id,host_node_id,max_total_subtickets,
                 created_subtickets,hops_used,paused,updated_at_ms) VALUES(?,?,?,?,?,?,?)

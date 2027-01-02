@@ -103,7 +103,7 @@ applies_to:
 | failed | blocked(failure) | failed |
 | cancelled | cancelled | cancelled |
 
-`ticket_orchestration_feedback` 跟随控制线程与编排任务的稳定绑定，`ticket_dep_unblock` 仅解除依赖阻塞。两者与事件序号同事务提交。关联时向线程空闲的 `issue_id` 写入工单 ID，沿用 Trace 反查。共享父线程保留第一次关联。补丁交付需核对原始元数据，保留工作树期间延后写入产物的 `issue_id`，确认清理后只对已验证且来源、线程、文件名和类型均匹配该 Run 的补丁补写。
+`ticket_orchestration_feedback` 跟随控制线程与编排任务的稳定绑定，`ticket_dep_unblock` 仅在未绑定 Run 且所有依赖完成时解除 `blocked(deps)`。两者与事件序号同事务提交。关联时向线程空闲的 `issue_id` 写入工单 ID，沿用 Trace 反查。共享父线程保留第一次关联。补丁交付需核对原始元数据，保留工作树期间延后写入产物的 `issue_id`，确认清理后只对已验证且来源、线程、文件名和类型均匹配该 Run 的补丁补写。
 
 - [目标](../../../crates/hitchd-bin/src/gateway/planning/goals.rs) 由 `group.goal_get/set/clear` 读写。初始版本为 0。清除保留空正文和递增版本。修改必须提交当前 `expected_revision`，冲突返回 409。用 `hitch room goal show Team` 读取，首次写入可用 `hitch group goal set Team --expected-revision 0 --file -`。
 - `group.task_list/add/assign/update/cancel` 按群隔离。新增按版本 0 创建，后续版本按任务独立递增。分配时验证活跃成员、Bot 和宿主。已派发或成功的关联任务仍可更正标题、说明或指派，不改变执行状态。成员退出后拒绝沿用旧指派继续操作，主人仍可重新指派或取消未派发任务。依赖只接受同群现有任务，拒绝重复和环。前置全部成功才解除阻塞。用 `hitch room task add Team --title Test --deps ID` 新建，更新时用 `--deps -` 清空依赖。

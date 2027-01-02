@@ -36,10 +36,7 @@ fn ticket_wire_requires_cas_and_rejects_spoofed_fields() {
         assert!(serde_json::from_value::<RpcCall>(wire.clone()).is_err());
         wire["params"]["request_id"] = json!("00000000-0000-4000-8000-000000000001");
         let parsed = serde_json::from_value::<RpcCall>(wire.clone()).unwrap();
-        assert_eq!(
-            serde_json::to_value(parsed).unwrap()["method"],
-            wire["method"]
-        );
+        assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
         if method != "create" {
             let mut bad = wire.clone();
             bad["params"]
@@ -119,4 +116,60 @@ fn ticket_changes_and_cursors_reject_unsafe_outbound_integers() {
     events_wire["after_seq"] = json!(MAX_SAFE_INTEGER + 1);
     assert!(serde_json::from_value::<TicketSyncSinceParams>(sync_wire).is_err());
     assert!(serde_json::from_value::<TicketEventsParams>(events_wire).is_err());
+}
+
+#[test]
+fn ticket_query_params_omit_absent_options() {
+    for wire in [
+        json!({"method":"ticket.list","params":{"offset":0}}),
+        json!({"method":"ticket.get","params":{"ticket_id":"t"}}),
+        json!({"method":"ticket.events","params":{"ticket_id":"t","after_seq":0,"limit":1}}),
+    ] {
+        let parsed: RpcCall = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+    }
+}
+
+#[test]
+fn ticket_snapshot_review_and_budget_reject_unsafe_integers_both_ways() {
+    let max = MAX_SAFE_INTEGER as i64;
+    macro_rules! check {
+        ($ty:ty, $wire:expr, $($field:ident => $bad:expr),+ $(,)?) => {{
+            let wire = $wire;
+            let record: $ty = serde_json::from_value(wire).unwrap();
+            let safe = serde_json::to_value(&record).unwrap();
+            assert_eq!(serde_json::from_value::<$ty>(safe.clone()).unwrap(), record);
+            $(
+                let mut invalid = record.clone();
+                invalid.$field = $bad;
+                assert!(serde_json::to_value(invalid).is_err(), stringify!($field));
+                let mut invalid = safe.clone();
+                invalid[stringify!($field)] = json!($bad);
+                assert!(serde_json::from_value::<$ty>(invalid).is_err(), stringify!($field));
+            )+
+        }};
+    }
+    let overflow = MAX_SAFE_INTEGER + 1;
+    check!(TicketRecord, json!({
+        "ticket_id":"t","host_node_id":"a","display_seq":max,"root_ticket_id":"t",
+        "ticket_depth":0,"creator_kind":"human","creator_id":"owner","creator_node_id":"a",
+        "assignee_kind":"unassigned","reviewer_kind":"none","delegation_chain":[],
+        "title":"Build","description_md":"","acceptance_md":"","kind":"task","priority":"p2",
+        "deps":[],"verify_commands":[],"allowed_paths":[],"delivery_mode":"keep_worktree",
+        "require_heterogeneous_review":true,"status":"open","rework_count":0,"max_reworks":3,
+        "revision":max,"host_seq":max,"deleted":false,"claimed_at_ms":-max,
+        "created_at_ms":-max,"updated_at_ms":max,"closed_at_ms":max
+    }), display_seq => overflow, revision => overflow, host_seq => overflow,
+        claimed_at_ms => Some(-max-1), closed_at_ms => Some(max+1),
+        created_at_ms => -max-1, updated_at_ms => max+1);
+    check!(TicketReviewRecord, json!({
+        "review_id":"r","ticket_id":"t","round":1,"reviewer_kind":"human","reviewer_id":"reviewer",
+        "reviewer_node_id":"a","verdict":"approved","findings_md":"","p0_count":0,"p1_count":0,
+        "created_at_ms":-max,"resolved_at_ms":max
+    }), created_at_ms => -max-1, resolved_at_ms => Some(max+1));
+    check!(TicketRootBudget, json!({
+        "root_ticket_id":"t","host_node_id":"a","max_depth":2,"max_total_subtickets":12,
+        "created_subtickets":0,"max_total_hops":24,"hops_used":0,"spent_micros":max,
+        "paused":false,"updated_at_ms":-max
+    }), spent_micros => overflow, updated_at_ms => -max-1);
 }

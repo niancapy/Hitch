@@ -158,10 +158,7 @@ pub fn apply(
     match call {
         RpcCall::TicketCreate(_) => set_dependencies(db, &mut t)?,
         RpcCall::TicketUpdate(p) => {
-            let own_direct = actor.kind == TicketActorKind::Direct
-                && t.creator_kind == actor.kind
-                && t.creator_id == actor.id
-                && t.creator_node_id == actor.origin_node_id
+            let own_direct = direct_creator(&t, actor)
                 && p.max_total_subtickets.is_none()
                 && p.require_heterogeneous_review.is_none();
             if !(owner || own_direct) || t.status == InReview {
@@ -188,8 +185,17 @@ pub fn apply(
             if let Some(v) = &p.allowed_paths {
                 t.allowed_paths.clone_from(v)
             }
-            if let Some(v) = &p.verify_commands {
-                t.verify_commands.clone_from(v)
+            if let Some(v) = &p.mount_id
+                && t.mount_id.as_ref() != Some(v)
+            {
+                t.mount_id = Some(v.clone());
+                t.latest_verify_receipt = None;
+            }
+            if let Some(v) = &p.verify_commands
+                && t.verify_commands != *v
+            {
+                t.verify_commands.clone_from(v);
+                t.latest_verify_receipt = None;
             }
             if let Some(v) = p.require_heterogeneous_review {
                 t.require_heterogeneous_review = v
@@ -318,7 +324,12 @@ pub fn apply(
                 || t.linked_run_id.is_some()
                 || (t.mount_id.is_some()
                     && !t.verify_commands.is_empty()
-                    && t.latest_verify_receipt.is_none())
+                    && !t.latest_verify_receipt.as_ref().is_some_and(|r| {
+                        r.exit_code == 0
+                            && Some(&r.mount_id) == t.mount_id.as_ref()
+                            && r.commands_run == t.verify_commands
+                            && !r.git_tree_oid.trim().is_empty()
+                    }))
             {
                 return Err(Conflict);
             }
@@ -462,6 +473,13 @@ fn clear_claim(t: &mut TicketRecord) {
     t.reviewer_node_id = None;
     t.reviewer_id = None;
     t.latest_verify_receipt = None;
+}
+
+fn direct_creator(t: &TicketRecord, actor: &TicketActor) -> bool {
+    actor.kind == TicketActorKind::Direct
+        && t.creator_kind == actor.kind
+        && t.creator_id == actor.id
+        && t.creator_node_id == actor.origin_node_id
 }
 
 fn executor(t: &TicketRecord, actor: &TicketActor) -> bool {
@@ -631,7 +649,9 @@ fn create(
             || budget.created_subtickets >= budget.max_total_subtickets
             || p.max_total_subtickets.is_some()
             || (p.group_id.is_some() && p.group_id != parent.group_id)
-            || (actor.kind == TicketActorKind::Bot && !executor(&parent, actor))
+            || (actor.kind != TicketActorKind::Human
+                && !executor(&parent, actor)
+                && !direct_creator(&parent, actor))
         {
             return Err(Conflict);
         }
