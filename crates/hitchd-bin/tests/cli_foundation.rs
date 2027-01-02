@@ -498,6 +498,20 @@ async fn collaboration_skills_offline_and_agent_isolation() {
         );
         assert_eq!(data["sha256"].as_str().unwrap().len(), 64);
     }
+    let alias = result(
+        cli(dir.path(), &["skills", "get", "tickets"]).env("HITCH_AGENT_CONTEXT", "1"),
+        0,
+    )
+    .await;
+    assert_eq!(alias["name"], "hitch-tickets");
+    assert_eq!(
+        alias["content"],
+        hitchd_acp::skills::get("hitch-tickets").unwrap().content
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("node.local.toml")).unwrap(),
+        "invalid = ["
+    );
     for op in ["status", "install", "uninstall"] {
         let denied = result(
             cli(dir.path(), &["skills", op]).env("HITCH_AGENT_CONTEXT", "1"),
