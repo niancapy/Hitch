@@ -439,6 +439,10 @@ async fn ticket_cancel_expires_pending_inbox_gate_without_bots() {
     let mut live = server.connect().await;
     let cancelled = rpc(&mut ws, "ticket.cancel", write(&blocked, json!({}))).await;
     assert!(cancelled["active_proposal_id"].is_null());
+    assert_eq!(
+        rpc(&mut ws, "inbox.list_proposals", json!({})).await,
+        json!([])
+    );
     let expired = timeout(Duration::from_secs(2), async {
         loop {
             let msg = next(&mut live).await;
@@ -582,4 +586,290 @@ async fn ticket_online_host_not_found_is_not_offline_cache() {
     let r = call(&mut ws, "ticket.get", json!({"ticket_id":t["ticket_id"]})).await;
     assert_eq!(r["error"]["code"], 404);
     assert_eq!(r["error"]["message"], "Ticket or room not found");
+}
+
+#[tokio::test]
+async fn ticket_child_uses_mirrored_parent_host() {
+    let a = mesh::node().await;
+    let b = mesh::node().await;
+    let mut ws = a.connect().await;
+    mesh::pair(&mut ws, &b).await;
+    let parent = claimed(&mut ws, json!({"host_node_id":b.node})).await;
+    cursor(&a, &b, 2).await;
+    let params = json!({"parent_ticket_id":parent["ticket_id"],"title":"child","request_id":Uuid::new_v4().to_string()});
+    let child = rpc(&mut ws, "ticket.create", params.clone()).await;
+    assert_eq!(child["host_node_id"], b.node);
+    assert_eq!(child["root_ticket_id"], parent["ticket_id"]);
+    assert_eq!(child["ticket_depth"], 1);
+    assert_eq!(rpc(&mut ws, "ticket.create", params).await, child);
+    assert_eq!(
+        a.hub.storage.ticket_head(&NodeId(a.node.clone())).unwrap(),
+        0
+    );
+    assert_eq!(
+        b.hub.storage.ticket_head(&NodeId(b.node.clone())).unwrap(),
+        3
+    );
+}
+
+enum Restart {
+    Missing,
+    Stale,
+    WrongNode,
+}
+
+async fn watch_restart(window: Restart) {
+    use hitchd_acp::{
+        config::NodeLocalConfig,
+        process_cage::{ManagedChild, ManagedCommandSpec},
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        net::TcpListener,
+    };
+
+    // Hold one loopback address across both process identities, including the publication gap.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let mut config = NodeLocalConfig::load_or_default(&home).unwrap();
+    config.listen_addr = addr.clone();
+    config.save_atomic(&home).unwrap();
+    let path = dir.path().join("runtime.json");
+    let publish = |pid: u32| {
+        let mut f = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let runtime = json!({
+            "node_id":config.node_id, "pid":pid, "started_at_ms":pid, "listen_addr":addr,
+            "daemon_version":"test", "cli_token":Uuid::new_v4().simple().to_string().repeat(2)
+        });
+        serde_json::to_writer(&mut f, &runtime).unwrap();
+        f.persist(&path).unwrap();
+    };
+    let health = async |node: &str, pid: u32| {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut lines = BufReader::new(&mut tcp).lines();
+        assert!(
+            lines
+                .next_line()
+                .await
+                .unwrap()
+                .unwrap()
+                .starts_with("GET /health ")
+        );
+        while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+        let body = json!({"node_id":node,"pid":pid,"started_at_ms":pid,"daemon_version":"test",
+            "status":"ok","service":"hitchd","protocol":"hitch-rpc-v2"});
+        tcp.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}").as_bytes())
+            .await
+            .unwrap();
+    };
+    let page = async |seq: u64| {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let frame = ws.next().await.unwrap().unwrap();
+        let req: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(req["method"], "ticket.sync_since");
+        assert_eq!(req["params"]["after_host_seq"], seq - 1);
+        let result = json!([{"event":{"host_seq":seq,"host_node_id":config.node_id}}]);
+        ws.send(Message::text(
+            json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string(),
+        ))
+        .await
+        .unwrap();
+        ws
+    };
+    publish(11);
+    let mut cmd = ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+        .env("HITCH_HOME", dir.path())
+        .cwd(dir.path())
+        .args(["ticket", "watch", "--json", "--timeout", "4s"]);
+    if matches!(window, Restart::WrongNode) {
+        cmd = cmd.args(["--listen", &addr]);
+    }
+    let mut watch = ManagedChild::spawn(cmd).unwrap();
+    let mut lines = BufReader::new(watch.take_stdout().unwrap()).lines();
+    let mut stderr = watch.take_stderr().unwrap();
+    timeout(Duration::from_secs(6), async {
+        health(&config.node_id, 11).await;
+        let mut first = page(1).await;
+        let read = |line: String| {
+            serde_json::from_str::<Value>(&line).unwrap()["host_seq"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(read(lines.next_line().await.unwrap().unwrap()), 1);
+        if matches!(window, Restart::Missing) {
+            std::fs::remove_file(&path).unwrap();
+        }
+        first.close(None).await.unwrap();
+        match window {
+            Restart::WrongNode => {
+                health("another-node", 22).await;
+                let status = watch.wait().await.unwrap();
+                let mut err = String::new();
+                stderr.read_to_string(&mut err).await.unwrap();
+                assert_eq!(status.code(), Some(1), "{err}");
+                assert!(err.contains("different node"), "{err}");
+                assert!(lines.next_line().await.unwrap().is_none());
+                return;
+            }
+            Restart::Stale => health(&config.node_id, 22).await,
+            Restart::Missing => {
+                assert!(
+                    timeout(Duration::from_millis(850), health(&config.node_id, 22))
+                        .await
+                        .is_err(),
+                    "do not probe the fallback port without runtime.json"
+                );
+            }
+        }
+        publish(22);
+        tokio::select! {
+            result = watch.wait() => {
+                let mut err = String::new();
+                stderr.read_to_string(&mut err).await.unwrap();
+                panic!("watch exited during rotation: {result:?} {err}");
+            }
+            _ = health(&config.node_id, 22) => {}
+        }
+        let _second = page(2).await;
+        assert_eq!(read(lines.next_line().await.unwrap().unwrap()), 2);
+        watch.terminate().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ticket_watch_fixed_port_missing_runtime() {
+    watch_restart(Restart::Missing).await;
+}
+
+#[tokio::test]
+async fn ticket_watch_fixed_port_stale_pid() {
+    watch_restart(Restart::Stale).await;
+}
+
+#[tokio::test]
+async fn ticket_watch_explicit_listen_rejects_wrong_service() {
+    watch_restart(Restart::WrongNode).await;
+}
+
+#[tokio::test]
+async fn ticket_mesh_metadata_stays_private_on_websocket() {
+    use hitchd_mesh::transport::MeshFrame;
+    let host = mesh::node().await;
+    let peer = mesh::node().await;
+    let router = m5::paired_router(&host, &peer).await;
+    let mut live = peer.connect().await;
+    assert_eq!(rpc(&mut live, "ticket.list", json!({})).await, json!([]));
+    let t = rpc(
+        &mut host.connect().await,
+        "ticket.create",
+        json!({"title":"Public","request_id":Uuid::new_v4().to_string()}),
+    )
+    .await;
+    let mut change = host
+        .hub
+        .storage
+        .ticket_changes(&TicketSyncSinceParams {
+            host_node_id: NodeId(host.node.clone()),
+            after_host_seq: 0,
+            limit: 1,
+        })
+        .unwrap()
+        .remove(0);
+    change.event.payload["_receipt"] = json!("private");
+    change.event.payload["_mirror"] = json!({"group_id":"private"});
+    change.event.payload["note"] = json!("visible");
+    router
+        .route_binary_stream(
+            &NodeId(peer.node.clone()),
+            MeshFrame::Event(json!({"ticket_changed":change})),
+        )
+        .unwrap();
+    let msg = next(&mut live).await;
+    assert_eq!(msg["method"], "event.ticket_updated");
+    assert_eq!(msg["params"]["snapshot"], t);
+    assert_eq!(msg["params"]["event"]["payload"], json!({"note":"visible"}));
+}
+
+#[tokio::test]
+async fn ticket_multi_command_review_outlives_one_command_across_both_mesh_hops() {
+    let mount = mesh::node().await;
+    let host = mesh::node().await;
+    handoff::mount(&mount, "verify").await;
+    let mut ws = mount.connect().await;
+    mesh::pair(&mut ws, &host).await;
+    timeout(Duration::from_secs(5), async {
+        while host
+            .hub
+            .storage
+            .get_mount(&MountId("verify".into()))
+            .unwrap()
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let commands = [1, 2].map(|n| if cfg!(windows) {
+        format!("echo started > .git/step-{n} && ping -n 3 127.0.0.1 > nul")
+    } else {
+        format!("echo started > .git/step-{n} && for i in 1 2 3 4 5; do test -f .git/release-{n} && break; sleep 1; done")
+    });
+    let t = claimed(
+        &mut ws,
+        json!({"host_node_id":host.node,"mount_id":"verify","verify_commands":commands}),
+    )
+    .await;
+    let t = rpc(&mut ws, "ticket.start", write(&t, json!({}))).await;
+    let mut health = mount.connect().await;
+    send(
+        &mut ws,
+        "ticket.submit_review",
+        write(
+            &t,
+            json!({
+                "reviewer_kind":"human","reviewer_id":host.node,"reviewer_node_id":host.node
+            }),
+        ),
+    )
+    .await;
+    let git = mount.dir.path().join("verify/.git");
+    for n in [1, 2] {
+        timeout(Duration::from_secs(5), async {
+            while !git.join(format!("step-{n}")).exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // Keep the actual Mesh transport live while each command consumes three virtual minutes.
+        for _ in 0..12 {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(15)).await;
+            tokio::time::resume();
+            rpc(
+                &mut health,
+                "ticket.sync_since",
+                json!({"host_node_id":host.node,"after_host_seq":3,"limit":1}),
+            )
+            .await;
+        }
+        std::fs::write(git.join(format!("release-{n}")), "").unwrap();
+    }
+    loop {
+        let response = next(&mut ws).await;
+        if response["id"] == "req" {
+            assert_eq!(response["result"]["status"], "in_review", "{response}");
+            assert_eq!(
+                response["result"]["latest_verify_receipt"]["commands_run"],
+                json!(commands)
+            );
+            break;
+        }
+    }
 }

@@ -193,7 +193,6 @@ async fn watch(
         "ticket.sync_since"
     };
     p["limit"] = json!(32);
-    let node = c.node.clone();
     loop {
         let stream: Result<()> = async {
             loop {
@@ -254,23 +253,6 @@ async fn watch(
         {
             return Err(e);
         }
-        loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let local = Local::discover(home, a.get("listen"))?;
-            if local.config.node_id != node {
-                return Err(Error::auth());
-            }
-            let Ok(health) = local.health().await else {
-                continue;
-            };
-            match local.connect(&health, None).await {
-                Ok(next) => {
-                    *c = next;
-                    break;
-                }
-                Err(e) if e.retryable => continue,
-                Err(e) => return Err(e),
-            }
-        }
+        c.reconnect_watch(home, a.get("listen")).await?;
     }
 }

@@ -2,9 +2,14 @@ use super::*;
 use crate::gateway::{handoff::ticket_verify_step, now_ms};
 use hitchd_workspace::{
     checkpoint::WorktreeSnapshot,
-    verify::{VerifyCommandSpec, run_verify_commands},
+    verify::{DEFAULT_VERIFY_TIMEOUT, VerifyCommandSpec, run_verify_commands},
 };
 use std::path::PathBuf;
+
+// Each command has its own deadline. Reserve time for both Git snapshots.
+pub(super) fn verify_window(commands: usize) -> Duration {
+    DEFAULT_VERIFY_TIMEOUT * commands as u32 + Duration::from_secs(60)
+}
 
 impl GatewayState {
     pub(in crate::gateway) fn ticket_proposals(&self) -> RpcResult<Vec<InboxItem>> {
@@ -171,7 +176,7 @@ impl GatewayState {
                     &mount.node_id,
                     JsonRpcId::Null,
                     ticket_verify_step(t)?,
-                    Duration::from_secs(320),
+                    verify_window(t.verify_commands.len()) + RPC_TIMEOUT,
                 )
                 .await?;
             self.require_bot_peer(&mount.node_id)?;
@@ -191,13 +196,11 @@ impl GatewayState {
         Ok(Some(Evidence::Verified(receipt)))
     }
 
-    pub(in crate::gateway) async fn verify_peer_ticket(
+    pub(super) async fn peer_ticket(
         &self,
         peer: &NodeId,
-        id: TicketId,
-        revision: u64,
-    ) -> RpcResult<Value> {
-        // Internal requests identify a host record. Never run commands supplied in a Mesh frame.
+        id: &TicketId,
+    ) -> RpcResult<TicketGetResult> {
         let reply = self
             .mesh
             .request(
@@ -210,11 +213,23 @@ impl GatewayState {
             )
             .await?;
         let detail: TicketGetResult = serde_json::from_value(reply).map_err(|_| invalid())?;
-        let t = &detail.ticket;
         self.require_bot_peer(peer)?;
-        if t.host_node_id != *peer
-            || t.ticket_id != id
-            || t.revision != revision
+        if detail.ticket.host_node_id != *peer || detail.ticket.ticket_id != *id {
+            return Err(failure(StorageError::Conflict));
+        }
+        Ok(detail)
+    }
+
+    pub(in crate::gateway) async fn verify_peer_ticket(
+        &self,
+        peer: &NodeId,
+        id: TicketId,
+        revision: u64,
+    ) -> RpcResult<Value> {
+        // Internal requests identify a host record. Never run commands supplied in a Mesh frame.
+        let detail = self.peer_ticket(peer, &id).await?;
+        let t = &detail.ticket;
+        if t.revision != revision
             || detail.budget.paused
             || !matches!(t.status, TicketStatus::InProgress | TicketStatus::Rework)
             || t.linked_run_id.is_some()
@@ -244,7 +259,7 @@ impl GatewayState {
             mount.mount_id.clone(),
             RunId(format!("ticket-{}", Uuid::new_v4())),
             &mount.node_id,
-            spec.timeout_per_command.as_millis() as i64 * spec.commands.len() as i64 + 60_000,
+            verify_window(spec.commands.len()).as_millis() as i64,
         )?;
         if self.verify_mount(t)? != mount {
             return Err(error(409, "Verification mount changed"));

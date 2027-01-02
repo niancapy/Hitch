@@ -358,6 +358,9 @@ impl GatewayState {
     }
 
     pub(in crate::gateway) fn ticket_status(&self, id: &GroupId, body: String) -> RpcResult<()> {
+        if !self.bots_enabled {
+            return Ok(());
+        }
         let g = self.group(id)?;
         let mut d = status_notice(&g, self.mesh.identity.node_id(), None, body);
         if self.save_delivery(&mut d, false, None)? {

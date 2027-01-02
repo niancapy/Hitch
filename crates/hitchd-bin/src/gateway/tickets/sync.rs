@@ -3,8 +3,9 @@ use hitchd_mesh::transport::MeshFrame;
 
 pub(super) fn public_event(change: &mut TicketChangedNotification) {
     if let Some(fields) = change.event.payload.as_object_mut() {
-        fields.remove("_review");
-        fields.remove("_budget");
+        for key in ["_receipt", "_budget", "_review", "_mirror"] {
+            fields.remove(key);
+        }
     }
 }
 
@@ -50,7 +51,9 @@ impl GatewayState {
                 {
                     let _ = self.inbox.proposals.send(proposal);
                 }
-                if let Some(group) = &t.group_id {
+                if self.bots_enabled
+                    && let Some(group) = &t.group_id
+                {
                     let label = if change.event.event_kind == "created" {
                         Some("created")
                     } else if change.event.from_status == Some(t.status)
@@ -59,11 +62,11 @@ impl GatewayState {
                         None
                     } else {
                         match t.status {
-                            TicketStatus::Blocked
-                                if t.block_kind == Some(TicketBlockKind::DecisionGate) =>
-                            {
-                                Some("decision_gate")
-                            }
+                            TicketStatus::Blocked => match t.block_kind {
+                                Some(TicketBlockKind::DecisionGate) => Some("decision_gate"),
+                                Some(TicketBlockKind::ReworkExhausted) => Some("rework_exhausted"),
+                                _ => None,
+                            },
                             TicketStatus::InReview => Some("in_review"),
                             TicketStatus::Rework => Some("rework"),
                             TicketStatus::Done => Some("done"),

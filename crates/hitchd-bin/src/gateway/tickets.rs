@@ -18,6 +18,8 @@ use std::{
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use uuid::Uuid;
 
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
 type RequestLocks = HashMap<(NodeId, Uuid), Weak<AsyncMutex<()>>>;
 
 pub(super) struct Tickets {
@@ -147,16 +149,23 @@ impl GatewayState {
             _ => {}
         }
         let (requested, id) = target(&call).ok_or_else(invalid)?;
-        let known = if let Some(id) = id {
+        let lookup = match &call {
+            RpcCall::TicketCreate(p) if p.group_id.is_none() && requested.is_none() => {
+                p.parent_ticket_id.as_ref()
+            }
+            _ => id,
+        };
+        let cached = if let Some(id) = lookup {
             match store.transaction(|tx| store.tickets(tx).get(id)) {
-                Ok(t) => Some(t.host_node_id),
+                Ok(t) => Some(t),
                 Err(StorageError::PlanNotFound) if requested.is_some() => None,
                 Err(e) => return Err(failure(e)),
             }
         } else {
             None
         };
-        if let (Some(a), Some(b)) = (requested, known.as_ref())
+        let known = cached.as_ref().map(|t| &t.host_node_id);
+        if let (Some(a), Some(b)) = (requested, known)
             && a != b
         {
             return Err(error(409, "Ticket host mismatch"));
@@ -166,7 +175,7 @@ impl GatewayState {
                 group_id: Some(group),
                 ..
             }) => self.goal_host(group)?,
-            _ => known.as_ref().or(requested).unwrap_or(local).clone(),
+            _ => known.or(requested).unwrap_or(local).clone(),
         };
         if host.0.is_empty() {
             return Err(invalid());
@@ -212,10 +221,19 @@ impl GatewayState {
         }
         if self.remote(&host) && !read {
             self.require_bot_peer(&host)?;
-            let timeout = if matches!(call, RpcCall::TicketSubmitReview(_)) {
-                Duration::from_secs(330)
+            let timeout = if let RpcCall::TicketSubmitReview(p) = &call {
+                let count = match cached {
+                    Some(t) if t.revision == p.expected_revision => t.verify_commands.len(),
+                    _ => self
+                        .peer_ticket(&host, &p.ticket_id)
+                        .await?
+                        .ticket
+                        .verify_commands
+                        .len(),
+                };
+                gates::verify_window(count) + 2 * RPC_TIMEOUT
             } else {
-                Duration::from_secs(30)
+                RPC_TIMEOUT
             };
             let ticket_id = id.cloned();
             let sync = matches!(call, RpcCall::TicketSyncSince(_));

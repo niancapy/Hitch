@@ -101,6 +101,18 @@ async fn disabled_gateway_preserves_sleeping_bots_without_resuming_their_turns()
         .as_millis() as i64;
     let storage = &first.hub.storage;
     storage
+        .insert_proposal(&InboxItem::DecisionGate {
+            proposal_id: ProposalId("bot-decision".into()),
+            bot_id: BotId("alpha".into()),
+            project_id: None,
+            thread_id: id.clone(),
+            title: "Bot only".into(),
+            summary_md: "Private".into(),
+            options: vec!["Yes".into(), "No".into()],
+            created_at_ms: now,
+        })
+        .unwrap();
+    storage
         .append_thread_event(
             &id,
             &turn,
@@ -134,6 +146,11 @@ async fn disabled_gateway_preserves_sleeping_bots_without_resuming_their_turns()
     let ticket = call(&mut ws, "ticket.list", json!({})).await;
     assert_eq!(ticket["result"], json!([]));
     assert!(ticket.get("error").is_none());
+    assert_eq!(server.hub.storage.pending_proposals().unwrap().len(), 1);
+    assert_eq!(
+        rpc(&mut ws, "inbox.list_proposals", json!({})).await,
+        json!([])
+    );
     for (method, params) in [
         ("group.goal_get", json!({"group_id":"g"})),
         ("group.task_add", json!({})),
@@ -174,9 +191,11 @@ async fn disabled_gateway_preserves_sleeping_bots_without_resuming_their_turns()
         ("group.list_messages", json!({"group_id":"g"})),
         ("group.sync_since", json!({"group_id":"g"})),
         ("takeover.list", json!({})),
-        ("inbox.list_proposals", json!({})),
         ("thread.prompt", json!({"thread_id":id, "text":"wake"})),
-        ("thread.handoff", json!({"thread_id":id, "target_adapter":{"slot":"codex"}})),
+        (
+            "thread.handoff",
+            json!({"thread_id":id, "target_adapter":{"slot":"codex"}}),
+        ),
     ] {
         let response = call(&mut ws, method, params).await;
         assert_eq!(response["error"]["code"], -32004, "{method} {response}");
@@ -2069,8 +2088,31 @@ async fn ticket_room_status_no_wakeup() {
     .await;
     let t = rpc(&mut remote, "ticket.claim", write(&t, json!({}))).await;
     let mut t = rpc(&mut remote, "ticket.start", write(&t, json!({}))).await;
-    for verdict in ["rejected", "approved"] {
-        t=rpc(&mut remote,"ticket.submit_review",write(&t,json!({"reviewer_kind":"human","reviewer_id":host.node,"reviewer_node_id":host.node}))).await;
+    for verdict in ["rejected", "rejected", "rejected", "approved"] {
+        if t["block_kind"] == "rework_exhausted" {
+            rpc(
+                &mut ws,
+                "inbox.resolve_proposal",
+                json!({"action":"approve","proposal_id":t["active_proposal_id"]}),
+            )
+            .await;
+            let detail = rpc(
+                &mut remote,
+                "ticket.get",
+                json!({"ticket_id": t["ticket_id"]}),
+            )
+            .await;
+            t = rpc(
+                &mut remote,
+                "ticket.claim",
+                write(&detail["ticket"], json!({})),
+            )
+            .await;
+            t = rpc(&mut remote, "ticket.start", write(&t, json!({}))).await;
+        }
+        let review =
+            json!({"reviewer_kind":"human","reviewer_id":host.node,"reviewer_node_id":host.node});
+        t = rpc(&mut remote, "ticket.submit_review", write(&t, review)).await;
         t = rpc(
             &mut ws,
             "ticket.review",
@@ -2087,6 +2129,10 @@ async fn ticket_room_status_no_wakeup() {
         "in_review",
         "rework",
         "in_review",
+        "rework",
+        "in_review",
+        "rework_exhausted",
+        "in_review",
         "done",
         "cancelled",
     ];
@@ -2096,5 +2142,52 @@ async fn ticket_room_status_no_wakeup() {
         assert!(cards[i]["body_md"].as_str().unwrap().contains(label));
         assert_eq!(cards[i]["origin_node_id"], host.node);
     }
+    assert!(recorder.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ticket_disabled_bots_do_not_publish_room_status() {
+    let recorder = Recorder::default();
+    let host = node("alpha", &recorder).await;
+    let mut ws = host.connect().await;
+    let room = rpc(
+        &mut ws,
+        "group.create",
+        json!({"name":"Tickets","members":["alpha"],"reply_mode":"all"}),
+    )
+    .await;
+    let id = GroupId(room["group_id"].as_str().unwrap().into());
+    let t = tickets::claimed(&mut ws, json!({"group_id":id})).await;
+    let messages = |s: &Server| {
+        s.hub
+            .storage
+            .group_messages_since(&id, None, 100, None)
+            .unwrap()
+            .messages
+    };
+    let before = messages(&host);
+    assert_eq!(before.len(), 1);
+    drop(ws);
+    let dir = host.shutdown().await;
+    let state = GatewayState::open(HitchHomePaths::new(dir.path()))
+        .unwrap()
+        .with_bots_disabled_for_test();
+    let host = Server::bind(dir, state).await;
+    let mut ws = host.connect().await;
+    let blocked = rpc(
+        &mut ws,
+        "ticket.block",
+        tickets::write(&t, json!({"reason":"decision_gate: ship?"})),
+    )
+    .await;
+    assert_eq!(blocked["block_kind"], "decision_gate");
+    let cancelled = rpc(
+        &mut ws,
+        "ticket.cancel",
+        tickets::write(&blocked, json!({})),
+    )
+    .await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(messages(&host), before);
     assert!(recorder.0.lock().unwrap().is_empty());
 }

@@ -224,14 +224,9 @@ impl GatewayState {
 
     pub(super) fn check_bot_call(&self, call: &RpcCall) -> RpcResult<()> {
         match call {
-            RpcCall::InboxListProposals(_)
-                if !self.bots_enabled && !self.ticket_proposals()?.is_empty() =>
-            {
-                Ok(())
-            }
+            RpcCall::InboxListProposals(_) => Ok(()),
             RpcCall::InboxResolveProposal(p) if p.proposal_id.0.starts_with("ticket:") => Ok(()),
-            RpcCall::InboxListProposals(_)
-            | RpcCall::InboxResolveProposal(_)
+            RpcCall::InboxResolveProposal(_)
             | RpcCall::GroupCreate(_)
             | RpcCall::GroupGet(_)
             | RpcCall::GroupUpdate(_)
