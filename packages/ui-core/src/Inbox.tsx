@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type {
-  InboxItem, InboxResolvePermissionParams, PermissionRequest, ProjectSummary, ThreadSummary, ThreadTurnParams,
+  InboxItem, InboxResolvePermissionParams, PermissionRequest, ProjectSummary, ThreadSummary, ThreadTurnParams, TicketRecord,
 } from "@hitch/protocol";
 import { adapterDisplayName } from "./adapter";
 import {
@@ -14,7 +14,20 @@ export type InboxAlertItem = Exclude<InboxItem, { kind: "permission" }>;
 
 type InboxFilter = "all" | "permission" | "proposal";
 
-type InboxProps = {
+export type TicketInboxProps = {
+  tickets?: TicketRecord[];
+  onOpenTicket?: (ticket: TicketRecord) => void;
+};
+
+export function TicketInbox({ tickets, onOpenTicket }: TicketInboxProps) {
+  return tickets?.map(ticket => <article key={ticket.ticket_id} className="approval-card" aria-label={ticket.title}>
+    <small>#{ticket.display_seq} · {ticket.active_proposal_id ? "等待裁决" : "待验收"}</small>
+    <strong>{ticket.title}</strong>
+    <Button onClick={() => onOpenTicket?.(ticket)} disabled={!onOpenTicket}>查看工单</Button>
+  </article>);
+}
+
+type InboxProps = TicketInboxProps & {
   requests: PermissionRequest[];
   threads: ThreadSummary[];
   drafts: Record<string, string>;
@@ -32,15 +45,17 @@ type InboxProps = {
 
 export function Inbox({
   requests, drafts, threads, onDraft, onResolve, onCancel, busy, pendingRequestIds,
-  alerts = [], onResolveProposal,
+  alerts = [], onResolveProposal, tickets = [], onOpenTicket,
 }: InboxProps) {
   const [filter, setFilter] = useState<InboxFilter>("all");
-  const proposals = alerts.filter((item): item is ProposalItem => "proposal_id" in item);
-  const totalCount = requests.length + proposals.length;
+  const proposalIds = new Set(tickets.map(t => t.active_proposal_id));
+  const proposals = alerts.filter((item): item is ProposalItem => "proposal_id" in item && !proposalIds.has(item.proposal_id));
+  const proposalCount = proposals.length + tickets.length;
+  const totalCount = requests.length + proposalCount;
 
   const visibleRequests = filter === "all" || filter === "permission" ? requests : [];
   const showProposals = filter === "all" || filter === "proposal";
-  const visibleCount = visibleRequests.length + (showProposals ? proposals.length : 0);
+  const visibleCount = visibleRequests.length + (showProposals ? proposalCount : 0);
 
   return <div className="page inbox-page">
     <header className="wb-header row flex-wrap">
@@ -57,9 +72,9 @@ export function Inbox({
         >
           全部 {totalCount}
         </Button>
-        {(proposals.length > 0 || filter === "proposal") && <Button className="inbox-filter-pill"
+        {(proposalCount > 0 || filter === "proposal") && <Button className="inbox-filter-pill"
           aria-pressed={filter === "proposal"} onClick={() => setFilter("proposal")}>
-          提案 {proposals.length}
+          提案 {proposalCount}
         </Button>}
         <Button
           className="inbox-filter-pill"
@@ -82,6 +97,7 @@ export function Inbox({
       <p className="meta">当前筛选分类下暂无待办项。</p>
     </div>}
 
+    {showProposals && <TicketInbox tickets={tickets} onOpenTicket={onOpenTicket} />}
     {proposals.map(item => <div key={item.proposal_id} hidden={!showProposals}>
       <ProposalCard item={item} onResolve={onResolveProposal} busy={busy} />
     </div>)}

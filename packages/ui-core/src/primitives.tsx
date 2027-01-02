@@ -31,13 +31,21 @@ type DialogProps = {
   onOpenChange: (open: boolean) => void;
   children: ReactNode;
   side?: "left" | "right";
+  returnFocus?: HTMLElement;
 };
 
-export function Dialog({ title, open, onOpenChange, children, side }: DialogProps) {
+export function Dialog({ title, open, onOpenChange, children, side, returnFocus }: DialogProps) {
   return <Modal.Root open={open} onOpenChange={onOpenChange}>
     <Modal.Portal>
       <Modal.Overlay className="veil" />
-      <Modal.Content className={side ? "sheet " + side : "modal"} aria-describedby={undefined}>
+      <Modal.Content className={side ? "sheet " + side : "modal"} aria-describedby={undefined}
+        onEscapeKeyDown={event => { if (event.isComposing || event.keyCode === 229) event.preventDefault(); }}
+        onCloseAutoFocus={event => {
+          if (returnFocus?.isConnected) {
+            event.preventDefault();
+            returnFocus.focus();
+          }
+        }}>
         <div className="row">
           <Modal.Title className="grow">{title}</Modal.Title>
           <Modal.Close asChild><Button aria-label="关闭"><IconClose size={15} /></Button></Modal.Close>

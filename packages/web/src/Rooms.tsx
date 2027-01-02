@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
-import type { RoomRecord } from "@hitch/protocol";
+import type { RoomRecord, TicketRecord } from "@hitch/protocol";
 import { ListChecks, Settings, Users, UsersRound } from "lucide-react";
 import { RoomGoals } from "./RoomGoals";
 import { useChatInspector } from "./useChatInspector";
@@ -91,7 +91,8 @@ function useRooms({ client, botsEnabled, botsReady, roomEvents, reconnectEpoch, 
 }
 
 export function useRoomViews(gateway: Gateway, active: boolean, navigate: (open: boolean) => void,
-  openMenu: (event: MouseEvent | KeyboardEvent, items: ContextMenuEntry[], label: string, target: { roomId: string }) => void) {
+  openMenu: (event: MouseEvent | KeyboardEvent, items: ContextMenuEntry[], label: string, target: { roomId: string }) => void,
+  onOpenTicket: (ticket: TicketRecord) => void) {
   const [selected, setSelected] = useState("");
   const panel = useChatInspector(active, "goals");
   const [dialog, setDialog] = useState<{ kind: RoomAction; id?: string }>();
@@ -186,11 +187,11 @@ export function useRoomViews(gateway: Gateway, active: boolean, navigate: (open:
       { id: "edit", label: "群设置", icon: <Settings size={15} /> },
     ]} activeTab={panel.tab} onSelectTab={panel.setTab} onClose={panel.close}>
       <div className="inspector-group">
-        {panel.tab === "goals" ? <div className="room-drawer planning"><RoomGoals room={current} gateway={gateway} /></div> :
+        {panel.tab === "goals" ? <div className="room-drawer planning"><RoomGoals room={current} gateway={gateway} onOpenTicket={onOpenTicket} /></div> :
           <RoomDialog key={panel.tab} kind={panel.tab === "members" ? "members" : "edit"} room={current}
             gateway={gateway} write={write} close={panel.close} open={open} />}
       </div>
     </ContextInspector>
   </div> : null;
-  return { sidebar, actions, preview, modal, chat, menuItems, inspector, ...panel };
+  return { groups, sidebar, actions, preview, modal, chat, menuItems, inspector, ...panel };
 }

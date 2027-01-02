@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { BotDetails, BotRecord, HitchRpcClient, HostsListResult } from "@hitch/protocol";
 
-function hostOnline(hosts: HostsListResult | undefined, id: string) {
+export function hostOnline(hosts: HostsListResult | undefined, id: string) {
   return hosts?.local_node_id === id || !!hosts?.servers.some(s => s.node_id === id && s.online)
     || !!hosts?.ssh_targets.some(t => t.bound_node_id === id && t.connection_state.status === "connected");
 }

@@ -241,7 +241,7 @@ async function mountApp(options: {
 }
 
 describe("1B + 2A + 3B: Remove top-level Diff & Observability nav while keeping Studio Diff & Settings Quota", () => {
-  it("renders exactly 4 rail nav items and omits 变更 & 资源与追踪 from both rail and command palette", async () => {
+  it("renders exactly 5 rail nav items and omits 变更 & 资源与追踪 from both rail and command palette", async () => {
     const { view } = await mountApp();
 
     const railNav = view.container.querySelector("nav.rail")!;
@@ -249,8 +249,7 @@ describe("1B + 2A + 3B: Remove top-level Diff & Observability nav while keeping 
       .getAllByRole("button")
       .map(btn => btn.getAttribute("aria-label"));
 
-    // 4 navigation buttons + 1 theme toggle button
-    expect(railButtons).toEqual(["工作区", "审批", "网格主机", "设备设置", "切换深色"]);
+    expect(railButtons).toEqual(["工作区", "审批", "工单", "网格主机", "设备设置", "切换深色"]);
     expect(screen.queryByRole("button", { name: "变更" })).toBeNull();
     expect(screen.queryByRole("button", { name: "资源与追踪" })).toBeNull();
 
@@ -261,6 +260,7 @@ describe("1B + 2A + 3B: Remove top-level Diff & Observability nav while keeping 
     const palette = screen.getByRole("dialog", { name: "命令面板" });
     expect(within(palette).getByText("切换到 工作区")).toBeTruthy();
     expect(within(palette).getByText("切换到 审批")).toBeTruthy();
+    expect(within(palette).getByText("切换到 工单")).toBeTruthy();
     expect(within(palette).getByText("切换到 网格主机")).toBeTruthy();
     expect(within(palette).getByText("切换到 设备设置")).toBeTruthy();
     expect(within(palette).queryByText(/切换到 变更/)).toBeNull();
