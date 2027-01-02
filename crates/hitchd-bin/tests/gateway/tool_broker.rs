@@ -415,12 +415,21 @@ impl Mcp {
     }
 
     pub(super) async fn request(&mut self, method: &str, params: Value) -> Value {
+        self.request_with_timeout(method, params, Duration::from_secs(5)).await
+    }
+
+    pub(super) async fn request_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Value {
         let req = json!({"jsonrpc":"2.0","id":"test","method":method,"params":params});
         self.stdin
             .write_all(format!("{req}\n").as_bytes())
             .await
             .unwrap();
-        let line = timeout(Duration::from_secs(5), self.stdout.next_line())
+        let line = timeout(limit, self.stdout.next_line())
             .await
             .unwrap()
             .unwrap()

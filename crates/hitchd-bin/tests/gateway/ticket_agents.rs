@@ -544,12 +544,29 @@ async fn ticket_remote_wake_after_reconnect_and_authenticated_bot_action() {
     let dir = a.shutdown().await;
     let mut request = create();
     request["mount_id"] = json!("source");
+    let command = if cfg!(windows) {
+        "echo started > .git/started && ping -n 3 127.0.0.1 > nul"
+    } else {
+        "echo started > .git/started && for i in 1 2 3 4 5; do test -f .git/release && break; sleep 1; done"
+    };
+    request["verify_commands"] = json!([command]);
     let t = rpc(&mut owner, "ticket.create", request).await;
     let t = rpc(&mut owner, "ticket.assign", write(&t, assign(&worker))).await;
     assert_eq!(wake_status(&b, &t), "pending");
     let (a, mut rx) = host(dir).await;
     let (exec, _p, mut m) = seat(&mut rx).await;
     assert_eq!(wake_status(&a, &t), "missing");
+    // Keep the mirror behind the submit revision, including during a lost-reply retry.
+    a.hub
+        .storage
+        .transaction(|tx| {
+            tx.execute_batch(
+                "CREATE TEMP TRIGGER stall_mirror BEFORE INSERT ON main.tickets
+             BEGIN SELECT RAISE(ABORT,'mirror paused'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let claim = m
         .tool("hitch_action", action("claim", write(&t, json!({}))))
         .await;
@@ -559,17 +576,45 @@ async fn ticket_remote_wake_after_reconnect_and_authenticated_bot_action() {
     let started = m
         .tool("hitch_action", action("start", write(&claim, json!({}))))
         .await;
-    let submitted = m
-        .tool(
-            "hitch_action",
-            action("submit_review", write(&started, reviewer(&auditor))),
-        )
-        .await;
-    assert_eq!(submitted["status"], "in_review");
+    let args = action("submit_review", write(&started, reviewer(&auditor)));
+    let submit = m.request_with_timeout(
+        "tools/call",
+        json!({"name":"hitch_action","arguments":args}),
+        Duration::from_secs(150),
+    );
+    let elapsed = async {
+        let git = b.dir.path().join("source/.git");
+        group_chat::until(|| git.join("started").exists()).await;
+        // Preserve Mesh heartbeats while advancing past the generic dispatch deadline.
+        for _ in 0..6 {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(15)).await;
+            tokio::time::resume();
+            rpc(
+                &mut owner,
+                "ticket.get",
+                json!({"ticket_id":t["ticket_id"]}),
+            )
+            .await;
+        }
+        std::fs::write(git.join("release"), "").unwrap();
+    };
+    let (reply, ()) = tokio::join!(submit, elapsed);
+    let submitted = &reply["structuredContent"];
+    assert_eq!(submitted["status"], "in_review", "{submitted}");
+    assert_eq!(submitted["latest_verify_receipt"]["exit_code"], 0);
+    assert_eq!(&m.tool("hitch_action", args).await, submitted);
+    denied(
+        &mut m,
+        "hitch_action",
+        action("submit_review", write(&started, reviewer(&auditor))),
+        403,
+    )
+    .await;
     exec.finish.send(()).unwrap();
     let (review, _r, mut tools) = seat(&mut other).await;
     assert!(review.prompt.contains("Restart exactly once"));
-    let approve = action("review", write(&submitted, json!({"verdict":"approved"})));
+    let approve = action("review", write(submitted, json!({"verdict":"approved"})));
     let resolved = tools.tool("hitch_action", approve.clone()).await;
     assert_eq!(tools.tool("hitch_action", approve).await, resolved);
     assert!(resolved["creator_id"].is_null());
@@ -793,9 +838,43 @@ async fn ticket_remote_mount_and_visibility_cannot_be_forged() {
     denied(&mut m, "hitch_action", action("transfer", args), 403).await;
 }
 
+struct ShutdownProbe(
+    mpsc::UnboundedSender<Turn>,
+    mpsc::UnboundedSender<(std::path::PathBuf, bool)>,
+);
+
+#[async_trait]
+impl EndpointSpawner for ShutdownProbe {
+    async fn spawn(
+        &self,
+        _: &NodeAgentRegistry,
+        config: AcpSessionConfig,
+        permission: Arc<dyn AcpPermissionHandler>,
+    ) -> Result<Box<dyn AcpEndpoint>, AcpError> {
+        for value in [config.model, config.effort].into_iter().flatten() {
+            assert!(!value.trim().is_empty());
+        }
+        Ok(Box::new(Agent(
+            self.0.clone(),
+            Value::Null,
+            config.workspace_root,
+            None,
+            permission,
+            Some(self.1.clone()),
+        )))
+    }
+}
+
 #[tokio::test]
 async fn ticket_hold_committed_before_admission_stops_the_prompt() {
-    let (s, mut rx) = host(m4::fixture(false)).await;
+    let dir = m4::fixture(false);
+    let mut state = GatewayState::open(HitchHomePaths::new(dir.path()))
+        .unwrap()
+        .with_bots_enabled_for_test();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (probe, mut shutdown) = mpsc::unbounded_channel();
+    state.spawner = Arc::new(ShutdownProbe(tx, probe));
+    let s = Server::bind(dir, state).await;
     let mut ws = s.connect().await;
     let a = bot(&mut ws, "Builder", "gpt").await;
     let t = rpc(&mut ws, "ticket.create", create()).await;
@@ -803,6 +882,10 @@ async fn ticket_hold_committed_before_admission_stops_the_prompt() {
     s.hub
         .storage
         .transaction(|tx| {
+            tx.execute(
+                "UPDATE bots SET default_model='   ',default_effort=' ' WHERE bot_id=?",
+                [a["bot_id"].as_str().unwrap()],
+            )?;
             tx.execute_batch(
                 "CREATE TEMP TRIGGER hold_at_admission AFTER INSERT ON main.threads
             WHEN NEW.thread_id LIKE 'room_seat_ticket_%' BEGIN
@@ -832,5 +915,230 @@ async fn ticket_hold_committed_before_admission_stops_the_prompt() {
             .await
             .is_err()
     );
+    let (dir, shutdown_before_cleanup) = timeout(Duration::from_secs(2), shutdown.recv())
+        .await
+        .expect("rejected ticket endpoint must shut down")
+        .unwrap();
+    assert!(shutdown_before_cleanup);
+    group_chat::until(|| !dir.exists()).await;
     assert_eq!(wake_status(&s, &t), "pending");
+}
+
+#[tokio::test]
+async fn ticket_deps_hide_unknown_mount_and_private_room() {
+    let (_s, mut ws, _, _proxy, mut m) = bot_factory::setup(None).await;
+    m.tool("capability_load", json!({"pack":"ticket"})).await;
+    let other = bot(&mut ws, "Private", "gpt").await;
+    let room = rpc(&mut ws,"group.create",json!({
+        "name":"Secret","members":[other["bot_id"]],"default_bot_id":other["bot_id"],"reply_mode":"default_bot"
+    })).await;
+    let mut p = create();
+    p["mount_id"] = json!("denied");
+    let hidden = rpc(&mut ws, "ticket.create", p).await;
+    let mut p = create();
+    p["group_id"] = room["group_id"].clone();
+    let private = rpc(&mut ws, "ticket.create", p).await;
+    let visible = rpc(&mut ws, "ticket.create", create()).await;
+    let mut results = vec![];
+    for dep in [
+        hidden["ticket_id"].clone(),
+        private["ticket_id"].clone(),
+        json!("unknown"),
+    ] {
+        let mut p = create();
+        p["deps"] = json!([visible["ticket_id"], dep]);
+        let result = m
+            .request(
+                "tools/call",
+                json!({"name":"hitch_action","arguments":action("create",p)}),
+            )
+            .await;
+        results.push(result["structuredContent"].clone());
+    }
+    assert_eq!(
+        results
+            .iter()
+            .map(|r| r["code"].clone())
+            .collect::<Vec<_>>(),
+        [json!(403), json!(403), json!(403)]
+    );
+    assert!(results.windows(2).all(|pair| pair[0] == pair[1]));
+    let mut p = create();
+    p["deps"] = json!([visible["ticket_id"]]);
+    assert_eq!(
+        m.tool("hitch_action", action("create", p)).await["status"],
+        "blocked"
+    );
+}
+
+#[tokio::test]
+async fn ticket_deps_in_seat_are_confined_to_the_root_tree() {
+    let (s, mut rx) = host(m4::fixture(false)).await;
+    let mut ws = s.connect().await;
+    let a = bot(&mut ws, "Worker", "gpt").await;
+    let outside = rpc(&mut ws, "ticket.create", create()).await;
+    let t = rpc(&mut ws, "ticket.create", create()).await;
+    rpc(&mut ws, "ticket.assign", write(&t, assign(&a))).await;
+    let (turn, _proxy, mut m) = seat(&mut rx).await;
+    let mut child = create();
+    child["parent_ticket_id"] = t["ticket_id"].clone();
+    let sibling = m
+        .tool("hitch_action", action("create", child.clone()))
+        .await;
+    child["request_id"] = json!(Uuid::new_v4().to_string());
+    child["deps"] = json!([outside["ticket_id"]]);
+    denied(&mut m, "hitch_action", action("create", child.clone()), 403).await;
+    child["deps"] = json!([sibling["ticket_id"]]);
+    let nested = m.tool("hitch_action", action("create", child)).await;
+    assert_eq!(nested["root_ticket_id"], t["ticket_id"]);
+    assert_eq!(nested["status"], "blocked");
+    turn.finish.send(()).unwrap();
+}
+
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+fn retry_time(s: &Server, t: &Value) -> i64 {
+    s.hub
+        .storage
+        .transaction(|tx| {
+            Ok(tx.query_row(
+                "SELECT retry_at_ms FROM ticket_wakeups WHERE ticket_id=? AND status='pending'",
+                [t["ticket_id"].as_str().unwrap()],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn ticket_wakeup_backoff_grows_and_bot_wake_resets_it() {
+    let (s, _rx) = host(m4::fixture(false)).await;
+    let mut ws = s.connect().await;
+    let bad = bot(&mut ws, "Unavailable", "offline").await;
+    let t = rpc(&mut ws, "ticket.create", create()).await;
+    let before = wall_ms();
+    rpc(&mut ws, "ticket.assign", write(&t, assign(&bad))).await;
+    group_chat::until(|| retry_time(&s, &t) > 0).await;
+    let first = retry_time(&s, &t);
+    assert!((before + 1000..=wall_ms() + 1000).contains(&first));
+    group_chat::until(|| retry_time(&s, &t) > first).await;
+    let second = retry_time(&s, &t);
+    assert!(
+        second >= first + 2000,
+        "second retry only {} ms later",
+        second - first
+    );
+    rpc(&mut ws, "bot.sleep", json!({"bot_id":bad["bot_id"]})).await;
+    rpc(&mut ws, "bot.wake", json!({"bot_id":bad["bot_id"]})).await;
+    group_chat::until(|| {
+        let next = retry_time(&s, &t);
+        next > 0 && next != second
+    })
+    .await;
+    assert!(retry_time(&s, &t) <= wall_ms() + 1000);
+}
+
+#[tokio::test]
+async fn ticket_wakeup_expires_stale_rows_and_drains_multiple_batches() {
+    let (s, mut rx) = host(m4::fixture(false)).await;
+    let mut ws = s.connect().await;
+    let bad = bot(&mut ws, "Unavailable", "offline").await;
+    let good = bot(&mut ws, "Available", "gpt").await;
+    for b in [&bad, &good] {
+        rpc(&mut ws, "bot.sleep", json!({"bot_id":b["bot_id"]})).await;
+    }
+    let mut expected = std::collections::HashSet::new();
+    for b in [&bad, &good] {
+        for i in 0..33 {
+            let t = rpc(&mut ws, "ticket.create", create()).await;
+            let t = rpc(&mut ws, "ticket.assign", write(&t, assign(b))).await;
+            if b == &good {
+                expected.insert(t["ticket_id"].clone());
+            } else if i == 0 {
+                rpc(&mut ws, "ticket.close", write(&t, json!({}))).await;
+            }
+        }
+    }
+    // Simulate a pending record left by an older process after a terminal transition.
+    s.hub
+        .storage
+        .transaction(|tx| {
+            assert_eq!(
+                tx.execute(
+                    "UPDATE ticket_wakeups SET status='pending' WHERE status='expired'",
+                    []
+                )?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    for b in [&bad, &good] {
+        rpc(&mut ws, "bot.wake", json!({"bot_id":b["bot_id"]})).await;
+    }
+    while !expected.is_empty() {
+        let started = turn(&mut rx).await;
+        let (_, contract) = started.prompt.split_once('\n').unwrap();
+        let t: Value = serde_json::from_str(contract).unwrap();
+        assert!(expected.remove(&t["ticket_id"]));
+        started.finish.send(()).unwrap();
+    }
+    let expired = s
+        .hub
+        .storage
+        .transaction(|tx| {
+            Ok(tx.query_row(
+                "SELECT count(*) FROM ticket_wakeups WHERE status='expired'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(expired, 1);
+}
+
+#[tokio::test]
+async fn ticket_wakeup_unsupported_engine_waits_for_a_relevant_change() {
+    let (s, mut rx) = host(m4::fixture(false)).await;
+    let mut ws = s.connect().await;
+    let a = bot(&mut ws, "Builder", "gpt").await;
+    let id = BotId(a["bot_id"].as_str().unwrap().into());
+    let mut details = s.hub.storage.bot_details(Some(&id)).unwrap().pop().unwrap();
+    details.default_adapter = Some(AdapterKind::SystemPi);
+    s.hub
+        .storage
+        .transaction(|tx| hitchd_storage::Storage::save_bot_defaults(tx, &details, false))
+        .unwrap();
+    let t = rpc(&mut ws, "ticket.create", create()).await;
+    let before = wall_ms();
+    let t = rpc(&mut ws, "ticket.assign", write(&t, assign(&a))).await;
+    group_chat::until(|| retry_time(&s, &t) > 0).await;
+    let first = retry_time(&s, &t);
+    assert!((before + 60_000..=wall_ms() + 60_000).contains(&first));
+    rpc(&mut ws, "ticket.create", create()).await;
+    assert_eq!(retry_time(&s, &t), first);
+    let before = wall_ms();
+    rpc(
+        &mut ws,
+        "ticket.update",
+        write(&t, json!({"title":"Updated contract"})),
+    )
+    .await;
+    group_chat::until(|| retry_time(&s, &t) > first).await;
+    assert!(retry_time(&s, &t) >= before + 60_000);
+    assert!(rx.try_recv().is_err());
+    rpc(
+        &mut ws,
+        "bot.update",
+        json!({"bot":id,"adapter":{"slot":"codex"}}),
+    )
+    .await;
+    let exec = turn(&mut rx).await;
+    assert!(exec.prompt.contains("Updated contract"));
+    exec.finish.send(()).unwrap();
 }

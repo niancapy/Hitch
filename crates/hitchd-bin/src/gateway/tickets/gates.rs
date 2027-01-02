@@ -11,6 +11,10 @@ pub(super) fn verify_window(commands: usize) -> Duration {
     DEFAULT_VERIFY_TIMEOUT * commands as u32 + Duration::from_secs(60)
 }
 
+pub(super) fn review_timeout(commands: usize) -> Duration {
+    verify_window(commands) + 2 * RPC_TIMEOUT
+}
+
 impl GatewayState {
     pub(in crate::gateway) fn ticket_proposals(&self) -> RpcResult<Vec<InboxItem>> {
         let proposals = self.hub.storage.pending_proposals().map_err(internal)?;

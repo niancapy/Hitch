@@ -417,7 +417,7 @@ async fn oss_broadcast_targeted_private_log_and_removed_member() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ticket_read_only_scaffold_owner_approval_upgrade_silence_and_cutoff() {
+async fn scaffold_owner_approval_upgrade_silence_and_cutoff() {
     let ([mut miya, mut a, mut b], group) = team(
         "grp_scaffold",
         [

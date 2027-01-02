@@ -74,6 +74,7 @@ struct Agent(
     std::path::PathBuf,
     Option<Arc<tokio::sync::Notify>>,
     Arc<dyn AcpPermissionHandler>,
+    Option<mpsc::UnboundedSender<(std::path::PathBuf, bool)>>,
 );
 
 #[async_trait]
@@ -104,6 +105,7 @@ impl EndpointSpawner for Capture {
             (config.model.as_deref() == Some("gated-shutdown"))
                 .then(|| Arc::new(tokio::sync::Notify::new())),
             permission,
+            None,
         )))
     }
 }
@@ -156,6 +158,9 @@ impl AcpEndpoint for Agent {
         Ok(())
     }
     async fn shutdown(self: Box<Self>) -> Result<(), AcpError> {
+        if let Some(probe) = self.5 {
+            let _ = probe.send((self.2.clone(), self.2.is_dir()));
+        }
         if let Some(gate) = self.3 {
             gate.notified().await;
         }

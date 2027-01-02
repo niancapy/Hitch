@@ -31,6 +31,7 @@ pub(super) struct Tickets {
     scheduled: Mutex<HashSet<NodeId>>,
     requests: Mutex<RequestLocks>,
     wake: Arc<tokio::sync::Notify>,
+    backoff: Mutex<HashMap<wakeups::WakeKey, wakeups::Retry>>,
 }
 
 impl Tickets {
@@ -42,6 +43,7 @@ impl Tickets {
             scheduled: Mutex::default(),
             requests: Mutex::default(),
             wake: Arc::default(),
+            backoff: Mutex::default(),
         }
     }
 
@@ -235,7 +237,7 @@ impl GatewayState {
                         .verify_commands
                         .len(),
                 };
-                gates::verify_window(count) + 2 * RPC_TIMEOUT
+                gates::review_timeout(count)
             } else {
                 RPC_TIMEOUT
             };

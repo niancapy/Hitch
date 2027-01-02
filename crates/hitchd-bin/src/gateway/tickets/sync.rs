@@ -19,7 +19,6 @@ impl GatewayState {
     }
 
     pub(in crate::gateway) fn publish_tickets(&self) {
-        self.tickets.wake.notify_one();
         let mut head = self.tickets.published.lock().unwrap();
         let host = self.mesh.identity.node_id();
         let store = &self.hub.storage;
@@ -37,6 +36,10 @@ impl GatewayState {
             }
             for change in rows {
                 let t = &change.snapshot;
+                self.reset_wakeups(|key, retry| {
+                    key.0 == t.ticket_id
+                        || (change.event.event_kind == "hold_set" && retry.root == t.root_ticket_id)
+                });
                 let proposal = t
                     .active_proposal_id
                     .as_ref()
@@ -99,6 +102,7 @@ impl GatewayState {
                 self.ticket_updated(change);
             }
         }
+        self.tickets.wake.notify_one();
     }
 
     fn accept_ticket(&self, peer: &NodeId, change: &TicketChangedNotification) -> RpcResult<()> {
@@ -135,6 +139,14 @@ impl GatewayState {
     // Unsolicited RPCs break older peers. Advertise the durable head before pulling.
     pub(in crate::gateway) fn sync_tickets(&self, request_reply: bool) {
         if request_reply {
+            self.reset_wakeups(|_, retry| {
+                self.remote(&retry.node)
+                    && self
+                        .mesh
+                        .router
+                        .link_epoch(&retry.node)
+                        .is_ok_and(|epoch| retry.epoch.as_ref() != Some(&epoch))
+            });
             self.tickets.wake.notify_one();
         }
         if let Ok(peers) = self.mesh.peers.list_peers() {

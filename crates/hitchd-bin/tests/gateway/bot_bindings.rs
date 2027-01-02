@@ -314,7 +314,7 @@ async fn tool_broker_refreshes_visible_nodes_without_reinjecting_warm_mind() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ticket_bot_tools_bind_cold_start_mind_and_signed_worker_to_home_scope() {
+async fn bot_tools_bind_cold_start_mind_and_signed_worker_to_home_scope() {
     let home = Arc::new(RecordingSpawner::new(None));
     let worker = Arc::new(RecordingSpawner::new(None));
     let a = node_with_spawner(home.clone()).await;
@@ -420,10 +420,6 @@ async fn ticket_bot_tools_bind_cold_start_mind_and_signed_worker_to_home_scope()
     assert_eq!(matrix.lines().count(), 1);
     assert!(matrix.trim_end().len() <= 120);
     assert!(first.strip_suffix("start").unwrap().len() <= 10_200);
-    eprintln!(
-        "BotHome cold bytes = {}",
-        first.strip_suffix("start").unwrap().len()
-    );
     assert!(first.contains("hitch-tickets"));
     assert_eq!(
         tools.request("tools/list", json!({})).await["tools"]

@@ -227,7 +227,37 @@ impl GatewayState {
         let frame = json!({
             "bot_id":bot.bot_id, "token":token, "collaboration":request, "ticket_seat":seat
         });
-        let reply = self.dispatch_bot_frame(&dest, frame).await?;
+        let reply = if let RpcCall::TicketSubmitReview(p) = &call {
+            let cached = self
+                .hub
+                .storage
+                .transaction(|tx| self.hub.storage.tickets(tx).get(&p.ticket_id));
+            let count = match cached {
+                Ok(t) if t.host_node_id == dest && t.revision >= p.expected_revision => {
+                    t.verify_commands.len()
+                }
+                _ => {
+                    // A lagging mirror must not turn a Bot lookup into an owner RPC.
+                    let mut lookup = frame.clone();
+                    lookup["collaboration"] = json!({"action":"ticket_get",
+                        "payload":{"host_node_id":dest,"ticket_id":p.ticket_id}});
+                    match self.dispatch_bot_frame(&dest, lookup).await {
+                        Ok(data) => {
+                            let detail: TicketGetResult =
+                                serde_json::from_value(data).map_err(|_| invalid())?;
+                            detail.ticket.verify_commands.len()
+                        }
+                        // A completed seat can replay the original receipt without running verification.
+                        Err(e) if e.code == 403 && seat.is_some() => 0,
+                        Err(e) => return Err(e),
+                    }
+                }
+            };
+            self.dispatch_bot_frame_with_timeout(&dest, frame, gates::review_timeout(count))
+                .await?
+        } else {
+            self.dispatch_bot_frame(&dest, frame).await?
+        };
         self.require_bot_peer(&dest)?;
         Ok(reply)
     }
@@ -282,7 +312,6 @@ impl GatewayState {
         }
         let can_read = |t: &TicketRecord| {
             &t.host_node_id == local
-                && seat.is_none_or(|s| s.ticket_id == t.ticket_id)
                 && t.mount_id
                     .as_ref()
                     .is_none_or(|m| token.allowed_mount_ids.contains(m))
@@ -308,6 +337,7 @@ impl GatewayState {
                 .map(Value::Array);
         }
         let mut mount = None;
+        let mut parent_root = None;
         let mut lookup = id;
         if let RpcCall::TicketCreate(p) = &call {
             if let Some(g) = &p.group_id {
@@ -318,7 +348,9 @@ impl GatewayState {
         }
         if let Some(id) = lookup {
             let detail = store.ticket(id).map_err(failure)?;
-            if !can_read(&detail.ticket) {
+            if !can_read(&detail.ticket)
+                || seat.is_some_and(|s| s.ticket_id != detail.ticket.ticket_id)
+            {
                 return Err(denied());
             }
             if matches!(call, RpcCall::TicketGet(_)) {
@@ -331,7 +363,20 @@ impl GatewayState {
             if matches!(call, RpcCall::TicketCancel(_)) && detail.ticket.linked_run_id.is_some() {
                 return Err(denied());
             }
+            parent_root = Some(detail.ticket.root_ticket_id);
             mount = mount.or(detail.ticket.mount_id);
+        }
+        if let RpcCall::TicketCreate(p) = &call
+            && let Some(deps) = &p.deps
+        {
+            for id in deps {
+                let dep = store.ticket(id).map_err(|_| denied())?.ticket;
+                if !can_read(&dep)
+                    || (seat.is_some() && parent_root.as_ref() != Some(&dep.root_ticket_id))
+                {
+                    return Err(denied());
+                }
+            }
         }
         self.verify_incoming_bot_token_for_mount(
             origin,
