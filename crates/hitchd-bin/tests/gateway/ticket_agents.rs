@@ -432,9 +432,16 @@ async fn ticket_agent_transfer_chain_depth_budget_and_hold() {
     let mut sub = create();
     sub["parent_ticket_id"] = root["ticket_id"].clone();
     let sub = m.tool("hitch_action", action("create", sub)).await;
-    let t = m
-        .tool("hitch_action", action("transfer", write(&root, assign(&b))))
-        .await;
+    let transfer = action("transfer", write(&root, assign(&b)));
+    let t = m.tool("hitch_action", transfer.clone()).await;
+    assert_eq!(m.tool("hitch_action", transfer).await, t);
+    denied(
+        &mut m,
+        "hitch_action",
+        action("transfer", write(&root, assign(&c))),
+        403,
+    )
+    .await;
     first.finish.send(()).unwrap();
     let (second, _p, mut m) = seat(&mut rx).await;
     denied(
@@ -562,12 +569,10 @@ async fn ticket_remote_wake_after_reconnect_and_authenticated_bot_action() {
     exec.finish.send(()).unwrap();
     let (review, _r, mut tools) = seat(&mut other).await;
     assert!(review.prompt.contains("Restart exactly once"));
-    let resolved = tools
-        .tool(
-            "hitch_action",
-            action("review", write(&submitted, json!({"verdict":"approved"}))),
-        )
-        .await;
+    let approve = action("review", write(&submitted, json!({"verdict":"approved"})));
+    let resolved = tools.tool("hitch_action", approve.clone()).await;
+    assert_eq!(tools.tool("hitch_action", approve).await, resolved);
+    assert!(resolved["creator_id"].is_null());
     assert_eq!(resolved["status"], "done");
     review.finish.send(()).unwrap();
     let page = rpc(&mut owner, "thread.list", json!({})).await;
@@ -599,20 +604,39 @@ async fn ticket_direct_executor_cannot_use_unproven_same_engine_reviewer() {
 async fn ticket_direct_review_is_bound_to_designated_thread() {
     let (s, mut rx) = node(m4::fixture(false)).await;
     let mut ws = s.connect().await;
-    let (id, start) = root(&s, &mut rx, &mut ws).await;
+    let id = rpc(&mut ws, "thread.create", s.create_params()).await["thread_id"].clone();
+    let other = rpc(&mut ws, "thread.create", s.create_params()).await["thread_id"].clone();
+    let pin =
+        |id: &Value, model: &str| json!({"thread_id":id,"adapter":{"slot":"codex"},"model":model});
+    rpc(&mut ws, "thread.set_model", pin(&id, "gpt-5.1")).await;
+    rpc(&mut ws, "thread.set_model", pin(&other, "gpt-5.2")).await;
+    rpc(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"execute"}),
+    )
+    .await;
+    let start = turn(&mut rx).await;
     let (_p, mut m) = Mcp::connect(&start.tools);
     let t = m.tool("ticket_create", create()).await;
-    let (other, review) = root(&s, &mut rx, &mut ws).await;
+    let nomination = json!({"reviewer_kind":"human","reviewer_id":other,"reviewer_node_id":s.node});
+    denied(
+        &mut m,
+        "ticket_submit_review",
+        write(&t, nomination.clone()),
+        409,
+    )
+    .await;
+    rpc(&mut ws, "thread.set_model", pin(&other, "claude-4")).await;
+    rpc(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":other,"text":"review"}),
+    )
+    .await;
+    let review = turn(&mut rx).await;
     let (_r, mut reviewer) = Mcp::connect(&review.tools);
-    let t = m
-        .tool(
-            "ticket_submit_review",
-            write(
-                &t,
-                json!({"reviewer_kind":"human","reviewer_id":other,"reviewer_node_id":s.node}),
-            ),
-        )
-        .await;
+    let t = m.tool("ticket_submit_review", write(&t, nomination)).await;
     assert_eq!(t["assignee_id"], id);
     let p = write(&t, json!({"verdict":"approved"}));
     denied(&mut m, "ticket_review", p.clone(), 409).await;
@@ -742,6 +766,13 @@ async fn ticket_remote_mount_and_visibility_cannot_be_forged() {
         )
         .await;
     assert_eq!(rows, json!([t]));
+    let first = m
+        .tool(
+            "hitch_action",
+            action("list", json!({"host_node_id":b.node,"limit":1})),
+        )
+        .await;
+    assert_eq!(first, rows);
     denied(
         &mut m,
         "hitch_action",
@@ -760,4 +791,46 @@ async fn ticket_remote_mount_and_visibility_cannot_be_forged() {
     let mut args = write(&claimed, assign(&target));
     args["host_node_id"] = json!(b.node);
     denied(&mut m, "hitch_action", action("transfer", args), 403).await;
+}
+
+#[tokio::test]
+async fn ticket_hold_committed_before_admission_stops_the_prompt() {
+    let (s, mut rx) = host(m4::fixture(false)).await;
+    let mut ws = s.connect().await;
+    let a = bot(&mut ws, "Builder", "gpt").await;
+    let t = rpc(&mut ws, "ticket.create", create()).await;
+    // Force Hold between the final context read and admission without racing the scheduler.
+    s.hub
+        .storage
+        .transaction(|tx| {
+            tx.execute_batch(
+                "CREATE TEMP TRIGGER hold_at_admission AFTER INSERT ON main.threads
+            WHEN NEW.thread_id LIKE 'room_seat_ticket_%' BEGIN
+            UPDATE ticket_root_budgets SET paused=1;
+            END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    rpc(&mut ws, "ticket.assign", write(&t, assign(&a))).await;
+    timeout(Duration::from_secs(5), async {
+        while !s
+            .hub
+            .storage
+            .ticket(&TicketId(t["ticket_id"].as_str().unwrap().into()))
+            .unwrap()
+            .budget
+            .paused
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        timeout(Duration::from_millis(300), rx.recv())
+            .await
+            .is_err()
+    );
+    assert_eq!(wake_status(&s, &t), "pending");
 }

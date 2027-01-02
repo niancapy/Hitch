@@ -6,10 +6,40 @@ use crate::gateway::{
 use futures::{StreamExt, stream};
 use hitchd_acp::{endpoint::AcpStopReason, scheduling::AcpTurnGuardState};
 use hitchd_orchestrator::{TurnBudget, ticket_contract};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 fn stale() -> JsonRpcError {
     error(409, "Ticket wake no longer eligible")
+}
+
+fn eligible(
+    tx: &rusqlite::Transaction,
+    seat: &Seat,
+    bot: &BotRecord,
+    revision: u64,
+) -> hitchd_storage::Result<bool> {
+    let mut stmt = tx.prepare(
+        "SELECT 1 FROM ticket_wakeups w JOIN tickets t USING(ticket_id)
+         JOIN ticket_root_budgets b USING(root_ticket_id)
+         JOIN bots a ON a.bot_id=w.target_bot_id
+         LEFT JOIN bot_groups g ON t.group_id=g.group_id
+         WHERE w.ticket_id=? AND w.event_seq=? AND w.target_bot_id=? AND w.target_node_id=?
+         AND t.host_node_id=? AND (w.reason='in_review')=? AND t.revision=?
+         AND w.status='pending' AND t.status=w.reason AND t.deleted=0 AND b.paused=0
+         AND a.deleted=0 AND a.sleep_status='awake' AND a.host_node_id=w.target_node_id
+         AND (t.group_id IS NULL OR (g.paused=0 AND g.deleted=0 AND t.origin_hold_id=g.hold_id))
+         AND CASE WHEN w.reason='in_review' THEN t.reviewer_id=w.target_bot_id
+           ELSE t.assignee_id=w.target_bot_id END",
+    )?;
+    Ok(stmt.exists(params![
+        seat.ticket_id.0,
+        seat.seq,
+        bot.bot_id.0,
+        bot.host_node_id.0,
+        seat.host.0,
+        seat.review,
+        revision
+    ])?)
 }
 
 impl GatewayState {
@@ -88,36 +118,39 @@ impl GatewayState {
         Ok(())
     }
 
-    pub(super) fn current_seat(
-        &self,
-        seat: &Seat,
-        bot: &BotRecord,
-        pending: bool,
-    ) -> RpcResult<bool> {
+    // A previous seat can recover its own receipt but cannot authorize another mutation.
+    pub(super) fn current_seat(&self, seat: &Seat, bot: &BotRecord) -> RpcResult<bool> {
         self.hub.storage.transaction(|tx| {
-            let mut check = tx.prepare(
-            "SELECT 1 FROM ticket_wakeups w JOIN tickets t USING(ticket_id)
-              WHERE w.ticket_id=? AND event_seq=? AND target_bot_id=? AND target_node_id=?
-              AND host_node_id=? AND (reason='in_review')=? AND w.status<>'expired' AND (?=0 OR w.status='pending')
-              AND NOT EXISTS(SELECT 1 FROM ticket_wakeups n WHERE n.ticket_id=w.ticket_id AND n.event_seq>w.event_seq)
-              AND CASE WHEN reason='in_review' THEN t.status='in_review' AND t.reviewer_id=target_bot_id
-                ELSE t.status IN ('open','claimed','in_progress','rework','blocked') AND t.assignee_id=target_bot_id END"
-            )?;
-            Ok(check.exists(params![
-                seat.ticket_id.0, seat.seq, bot.bot_id.0, bot.host_node_id.0,
-                seat.host.0, seat.review, pending,
-            ])?)
-        }).map_err(failure)
+            let current = tx.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM ticket_wakeups n
+                    WHERE n.ticket_id=w.ticket_id AND n.event_seq>w.event_seq)
+                  AND CASE WHEN reason='in_review' THEN t.status='in_review' AND t.reviewer_id=target_bot_id
+                    ELSE t.status IN ('open','claimed','in_progress','rework','blocked') AND t.assignee_id=target_bot_id END
+                 FROM ticket_wakeups w JOIN tickets t USING(ticket_id)
+                 WHERE w.ticket_id=? AND event_seq=? AND target_bot_id=? AND target_node_id=?
+                 AND host_node_id=? AND (reason='in_review')=? AND w.status<>'expired'",
+                params![seat.ticket_id.0, seat.seq, bot.bot_id.0, bot.host_node_id.0, seat.host.0, seat.review],
+                |r| r.get::<_,bool>(0),
+            ).optional()?;
+            Ok(current)
+        }).map_err(failure)?.ok_or_else(||error(403,"Invalid ticket seat"))
     }
 
     // Bot defaults belong to the target node and are absent from the replicated BotRecord.
     pub(super) async fn review_peers(&self, t: &TicketRecord) -> RpcResult<Vec<BotDetails>> {
         let mut peers = vec![];
-        if t.reviewer_kind != TicketReviewerKind::Bot {
+        if t.reviewer_kind == TicketReviewerKind::Human
+            && t.reviewer_id.as_ref() == t.reviewer_node_id.as_ref().map(|n| &n.0)
+        {
             return Ok(peers);
         }
         for (node, id) in [
-            (t.reviewer_node_id.as_ref(), t.reviewer_id.as_ref()),
+            (
+                t.reviewer_node_id
+                    .as_ref()
+                    .filter(|_| t.reviewer_kind == TicketReviewerKind::Bot),
+                t.reviewer_id.as_ref(),
+            ),
             (
                 t.assignee_node_id
                     .as_ref()
@@ -191,7 +224,6 @@ impl GatewayState {
             || bot.sleep_status != BotSleepStatus::Awake
             || &bot.host_node_id != target
             || !bot.visible_nodes.contains(&seat.host)
-            || !self.current_seat(seat, &bot, true)?
             || t.linked_run_id.is_some()
             || !matches!(
                 t.status,
@@ -217,6 +249,12 @@ impl GatewayState {
             if paused || Some(hold) != t.origin_hold_id {
                 return Err(stale());
             }
+        }
+        if !store
+            .transaction(|tx| eligible(tx, seat, &bot, t.revision))
+            .map_err(failure)?
+        {
+            return Err(stale());
         }
         Ok(json!({"contract":ticket_contract(t,&self.redactor),"mount":t.mount_id}))
     }
@@ -324,6 +362,7 @@ impl GatewayState {
         if self.local_bot(&id)? != bot || context().await? != initial {
             return Err(stale());
         }
+        let revision = initial["revision"].as_u64().ok_or_else(stale)?;
         let role = if seat.review {
             "Independent blind review. Review or comment only."
         } else {
@@ -350,17 +389,20 @@ impl GatewayState {
                 });
                 self.hub
                     .storage
-                    .append_thread_event(
-                        &thread,
-                        &turn,
-                        None,
-                        ThreadEventKind::TurnStarted,
-                        &metadata,
-                        now_ms(),
-                    )
+                    .admit_ticket_turn(&thread, &turn, &metadata, now_ms(), |tx| {
+                        if self.remote(peer) {
+                            return Ok(tx
+                                .prepare(
+                                    "SELECT 1 FROM bots WHERE bot_id=? AND host_node_id=?
+                                 AND sleep_status='awake' AND deleted=0",
+                                )?
+                                .exists(params![id.0, local.0])?);
+                        }
+                        eligible(tx, &seat, &bot.record, revision)
+                    })
                     .map(Some)
             })
-            .map_err(internal)?;
+            .map_err(failure)?;
         if admitted.is_none() {
             return Ok(json!(true));
         }

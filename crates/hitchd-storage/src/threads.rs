@@ -353,6 +353,32 @@ impl Storage {
         .map(Option::unwrap)
     }
 
+    /// A concurrent Hold must be ordered with the durable turn admission.
+    pub fn admit_ticket_turn(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+        metadata: &Value,
+        now: i64,
+        eligible: impl FnOnce(&rusqlite::Transaction) -> Result<bool>,
+    ) -> Result<ThreadEvent> {
+        self.append_prepared(
+            None,
+            thread_id,
+            turn_id,
+            None,
+            ThreadEventKind::TurnStarted,
+            now,
+            |tx| {
+                if !eligible(tx)? {
+                    return Err(StorageError::Conflict);
+                }
+                Ok(Some(self.redactor.redact_json(metadata)))
+            },
+        )
+        .map(Option::unwrap)
+    }
+
     /// Refresh workspace literals once, before deciding how much of a split token is safe.
     #[allow(clippy::too_many_arguments)]
     pub fn append_stream_delta(

@@ -355,7 +355,9 @@ impl GatewayState {
             self.require_bot_peer(origin)?;
         }
         let peers = match call {
-            RpcCall::TicketSubmitReview(p) if p.reviewer_kind == TicketReviewerKind::Bot => {
+            RpcCall::TicketSubmitReview(p)
+                if p.reviewer_kind == TicketReviewerKind::Bot || p.reviewer_id != p.reviewer_node_id.0 =>
+            {
                 let mut t = store.ticket(&p.ticket_id).map_err(failure)?.ticket;
                 t.reviewer_kind = p.reviewer_kind;
                 t.reviewer_id = Some(p.reviewer_id.clone());

@@ -258,14 +258,26 @@ impl GatewayState {
             return Err(denied());
         }
         let store = &self.hub.storage;
-        if let Some(seat) = seat {
-            if &seat.host != local
-                || !seat.allows(&call)
-                || !self.current_seat(seat, &bot, false)?
-            {
+        let replay_only = if let Some(seat) = seat {
+            if &seat.host != local || !seat.allows(&call) {
                 return Err(denied());
             }
-        } else if matches!(call, RpcCall::TicketReview(_)) {
+            !self.current_seat(seat, &bot)?
+        } else {
+            if matches!(call, RpcCall::TicketReview(_)) {
+                return Err(denied());
+            }
+            false
+        };
+        if replay_only
+            && !matches!(
+                call,
+                RpcCall::TicketTransfer(_)
+                    | RpcCall::TicketCancel(_)
+                    | RpcCall::TicketSubmitReview(_)
+                    | RpcCall::TicketReview(_)
+            )
+        {
             return Err(denied());
         }
         let can_read = |t: &TicketRecord| {
@@ -286,10 +298,11 @@ impl GatewayState {
         };
         if let RpcCall::TicketList(mut p) = call {
             p.host_node_id = Some(local.clone());
-            let rows = store.list_tickets(&p).map_err(failure)?;
+            let rows = store
+                .list_visible_tickets(&p, Some(token), seat.map(|s| &s.ticket_id))
+                .map_err(failure)?;
             return rows
                 .iter()
-                .filter(|t| can_read(t))
                 .map(visible)
                 .collect::<RpcResult<Vec<_>>>()
                 .map(Value::Array);
@@ -362,6 +375,13 @@ impl GatewayState {
             id: bot.bot_id.0,
             ..self.ticket_actor(origin)
         };
+        if replay_only {
+            let previous = store
+                .transaction(|tx| tickets::replay(&store.tickets(tx), &actor, &call))
+                .map_err(failure)?
+                .ok_or_else(denied)?;
+            return visible(&previous);
+        }
         let receipt = self.write_ticket(&call, &actor).await?;
         if seat.is_some_and(|s| s.review) {
             return visible(&serde_json::from_value(receipt).map_err(internal)?);

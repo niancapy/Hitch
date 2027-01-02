@@ -118,12 +118,28 @@ impl Storage {
     }
 
     pub fn list_tickets(&self, p: &TicketListParams) -> Result<Vec<TicketRecord>> {
+        self.list_visible_tickets(p, None, None)
+    }
+
+    pub fn list_visible_tickets(
+        &self,
+        p: &TicketListParams,
+        bot: Option<&BotCapabilityToken>,
+        seat: Option<&TicketId>,
+    ) -> Result<Vec<TicketRecord>> {
         let db = self.db()?;
         let mut stmt = db.prepare(
                 "SELECT t.*,e.payload_json->'$._mirror' AS mirror_json FROM tickets t
             JOIN ticket_events e USING(ticket_id,host_node_id,host_seq) WHERE t.deleted=0 AND (?1 IS NULL OR host_node_id=?1)
             AND (?2 IS NULL OR coalesce(group_id,e.payload_json->>'$._mirror.group_id')=?2) AND (?3 IS NULL OR project_id=?3)
             AND (?4 IS NULL OR status=?4) AND (?5 IS NULL OR assignee_id=?5)
+            AND (?8 IS NULL OR t.ticket_id=?8)
+            AND (?9 IS NULL OR (
+              (t.mount_id IS NULL OR t.mount_id IN (SELECT value FROM json_each(?10)))
+              AND (t.group_id IS NULL OR EXISTS (
+                SELECT 1 FROM bot_groups g JOIN bot_group_members m USING(group_id)
+                WHERE g.group_id=t.group_id AND g.deleted=0 AND m.deleted=0
+                AND m.member_kind='bot' AND m.member_id=?9 AND m.bot_host_node_id=?11))))
             ORDER BY updated_at_ms DESC,ticket_id LIMIT ?6 OFFSET ?7",
             )?;
         let rows = stmt.query_and_then(
@@ -134,7 +150,12 @@ impl Storage {
                 p.status.map(label).transpose()?,
                 p.assignee_id,
                 p.limit.unwrap_or(30).clamp(1, 200),
-                p.offset.unwrap_or_default()
+                p.offset.unwrap_or_default(),
+                seat.map(|v| &v.0),
+                bot.map(|b| &b.bot_id.0),
+                bot.map(|b| serde_json::to_string(&b.allowed_mount_ids))
+                    .transpose()?,
+                bot.map(|b| &b.issuer_node_id.0),
             ],
             |row| self.visible(decode(row)?),
         )?;

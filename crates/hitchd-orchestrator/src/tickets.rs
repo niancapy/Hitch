@@ -711,16 +711,24 @@ pub fn check_reviewer(
     {
         return Err(Conflict);
     }
-    if t.reviewer_kind == TicketReviewerKind::Human {
-        return Ok((None, None));
-    }
-    if !actor.bots_enabled {
-        return Err(Conflict);
-    }
-    let (node, reviewer, model) = db.bot(id, t.group_id.as_ref())?;
-    if Some(node) != t.reviewer_node_id {
-        return Err(Conflict);
-    }
+    let reviewer_node = t.reviewer_node_id.as_ref().ok_or(InvalidPlan)?;
+    let (reviewer, model) = if t.reviewer_kind == TicketReviewerKind::Human {
+        // Owner RPCs nominate humans. Only agent tools may nominate a Direct thread.
+        if id == reviewer_node.0 || actor.kind == TicketActorKind::Human {
+            return Ok((None, None));
+        }
+        let (slot, model) = db.direct_engine(id, reviewer_node)?;
+        (Some(slot), model)
+    } else {
+        if !actor.bots_enabled {
+            return Err(Conflict);
+        }
+        let (node, reviewer, model) = db.bot(id, t.group_id.as_ref())?;
+        if &node != reviewer_node {
+            return Err(Conflict);
+        }
+        (reviewer, model)
+    };
     let assignee = t.assignee_id.as_deref().ok_or(InvalidPlan)?;
     let node = t.assignee_node_id.as_ref().ok_or(InvalidPlan)?;
     let (executor, other_model) = if t.assignee_kind == TicketAssigneeKind::Bot {

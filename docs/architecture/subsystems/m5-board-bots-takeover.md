@@ -115,11 +115,11 @@ applies_to:
 
 ## 工单席位与盲审
 
-BotHome 仍有七个 Tier-0 工具。先 `capability_load("ticket")` 再通过 `hitch_action` 传入 pack、action 和 payload。普通只读轮次只允许 `ticket_list`、`ticket_get`。执行席位还能 `ticket_create` 子单、`ticket_claim`、`ticket_start`、`ticket_comment`、`ticket_block`、`ticket_submit_review`、`ticket_transfer`、`ticket_cancel`。Bot 只能取消自己执行且未关联 Run、未提审、没有待决提案的单。盲审席位只可读本单、评论和 `ticket_review`。两类席位均拒绝心智写入和其他能力包。工单根、深度和流转链取自宿主记录，模型补传身份或权限字段返回 403。
+BotHome 仍有七个 Tier-0 工具。先 `capability_load("ticket")` 再通过 `hitch_action` 传入 pack、action 和 payload。普通只读轮次只允许 `ticket_list`、`ticket_get`。执行席位还能 `ticket_create` 子单、`ticket_claim`、`ticket_start`、`ticket_comment`、`ticket_block`、`ticket_submit_review`、`ticket_transfer`、`ticket_cancel`。Bot 只能取消自己执行且未关联 Run、未提审、没有待决提案的单。盲审席位只可读本单、评论和 `ticket_review`。两类席位均拒绝心智写入和其他能力包。工单根、深度和流转链取自宿主记录，模型补传身份或权限字段返回 403。工单列表先按席位、挂载和有效群成员过滤，再分页。已流转的席位仅可按原身份、请求 ID 与参数重取终结该席位的动作回执，盲审回执仍受投影限制。
 
 [存储连接](../../../crates/hitchd-storage/src/tickets.rs)在 v19 上安装临时触发器。宿主插入分配、转单、解锁、重新开放、返工或提审事件时，同事务向 `ticket_wakeups` 登记待唤醒的 Bot。已关联 Worker 的单和镜像不会入队。状态变化淘汰过时的待投项。根单 Hold、Room 暂停或急停批次变化、睡眠、删除、禁用 Bot 均禁止派发。
 
-[派发器](../../../crates/hitchd-bin/src/gateway/tickets/wakeups.rs)在启动、提交和重连时扫描，定期重试未确认项。跨机通过认证 Mesh 通知 Bot 宿主，目标反查权威节点并在 ACP 启动后再次验权。使用独立临时工作目录和隐藏线程，不注入 Home、Room 或旧轮次历史。按工单 ID、事件序号和 Bot ID 生成稳定轮次 ID。写入席位开始事件即视为已接收，重复投递只补确认。接收后异常中断的轮次不自动重做，防止重复执行。只记录席位开始和终态，普通历史、订阅和 Mesh 线程列表不提供席位。
+[派发器](../../../crates/hitchd-bin/src/gateway/tickets/wakeups.rs)在启动、提交和重连时扫描，定期重试未确认项。跨机通过认证 Mesh 通知 Bot 宿主，目标反查权威节点并在 ACP 启动后再次验权。本机派发在记录开始的写事务内复核当前版本、指派、根单和 Room 的 Hold 以及 Bot 状态。跨机派发以权威节点最后一次上下文授权为准，目标写入时再检查本机 Bot 存活和清醒状态。使用独立临时工作目录和隐藏线程，不注入 Home、Room 或旧轮次历史。按工单 ID、事件序号和 Bot ID 生成稳定轮次 ID。写入席位开始事件即视为已接收，重复投递只补确认。接收后异常中断的轮次不自动重做，防止重复执行。只记录席位开始和终态，普通历史、订阅和 Mesh 线程列表不提供席位。
 
 [上下文防火墙](../../../crates/hitchd-orchestrator/src/context_firewall.rs)只投影脱敏契约、验收条件、产物与工作树引用、验证回执和必要的操作字段。去掉命令输出和旧轮次意见，整段输入至多 8 KiB。盲审席位的查询和写入回执也复用该投影。用 `hitch skills get tickets` 查看操作纪律。
 

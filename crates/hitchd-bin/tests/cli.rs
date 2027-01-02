@@ -727,7 +727,9 @@ async fn ticket_guide_and_owner_boundary() {
 #[tokio::test]
 async fn ticket_skills_are_offline_and_byte_exact() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("node.local.toml"), "bad = [").unwrap();
+    let host = dir.path().join("host");
+    std::fs::create_dir(&host).unwrap();
+    std::fs::write(host.join("node.local.toml"), "bad = [").unwrap();
     for name in ["tickets", "hitch-tickets"] {
         let data: Value =
             serde_json::from_str(&run(dir.path(), &["skills", "get", name, "--json"]).await)
