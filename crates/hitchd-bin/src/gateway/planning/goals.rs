@@ -279,7 +279,7 @@ impl GatewayState {
         }
     }
 
-    pub(super) fn goal_host(&self, id: &GroupId) -> RpcResult<NodeId> {
+    pub(in crate::gateway) fn goal_host(&self, id: &GroupId) -> RpcResult<NodeId> {
         self.hub
             .storage
             .transaction(|tx| creator(tx, id))

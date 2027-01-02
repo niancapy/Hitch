@@ -1598,3 +1598,224 @@ async fn cli_worker_gate_and_cancel_match_live_dispatch() {
     );
     assert!(child.finish.is_closed());
 }
+
+#[tokio::test]
+async fn collaboration_skills_direct_disabled_and_hot_turn() {
+    let (server, mut rx) = node(m4::fixture(false)).await;
+    let mut ws = server.connect().await;
+    let (id, start) = root(&server, &mut rx, &mut ws).await;
+    assert!(start.prompt.contains("skill_read") && !start.prompt.contains("bot_ask"));
+    assert!(start.prompt.ends_with("coordinate"));
+    let (_p, mut m) = Mcp::connect(&start.tools);
+    for name in [
+        "hitch-bots",
+        "hitch-orchestration",
+        "hitch-rooms",
+        "hitch-cli",
+    ] {
+        let skill = m.tool("skill_read", json!({"name":name})).await;
+        assert_eq!(
+            skill["sha256"],
+            hitchd_acp::skills::get(name).unwrap().sha256
+        );
+        assert!(
+            skill["content"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("name: {name}"))
+        );
+    }
+    m.reject(
+        "skill_read",
+        json!({"name":"../hitch-cli"}),
+        "invalid_request",
+    )
+    .await;
+    let hosts = m.tool("hosts_list", json!({})).await;
+    assert_eq!(hosts["hosts"][0]["node_id"], server.node);
+    for field in ["ssh", "relay", "token", "extra_env"] {
+        assert!(!hosts.to_string().to_lowercase().contains(field));
+    }
+    for tool in [
+        "bot_list",
+        "bot_consult",
+        "bot_ask",
+        "bot_offer",
+        "room_list",
+        "room_messages",
+        "room_post",
+        "room_goal_get",
+        "room_goal_set",
+        "room_goal_clear",
+    ] {
+        m.reject(tool, json!({}), "Bot subsystem is disabled").await;
+    }
+    start.finish.send(()).unwrap();
+    let id: ThreadId = serde_json::from_value(id).unwrap();
+    bot_bindings::wait_for_turns(&mut ws, &id, 1).await;
+    let history = json!(subscribe(&mut ws, &id, 0).await);
+    assert!(
+        history.to_string().contains("coordinate") && !history.to_string().contains("skill_read"),
+        "{history}"
+    );
+    call(
+        &mut ws,
+        "thread.prompt",
+        json!({"thread_id":id,"text":"again"}),
+    )
+    .await;
+    let next = turn(&mut rx).await;
+    assert_eq!(next.prompt, "again");
+    next.finish.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn collaboration_skills_direct_owner_actions() {
+    let dir = m4::fixture(false);
+    let mut state = GatewayState::open(HitchHomePaths::new(dir.path()))
+        .unwrap()
+        .with_bots_enabled_for_test();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    state.spawner = Arc::new(Capture(tx));
+    let server = Server::bind(dir, state).await;
+    let mut ws = server.connect().await;
+    let (_, start) = root(&server, &mut rx, &mut ws).await;
+    let (_p, mut m) = Mcp::connect(&start.tools);
+    assert!(start.prompt.contains("bot_ask"));
+    m.tool(
+        "bot_offer",
+        json!({"name":"Future","offer":false,"adapter":{"slot":"codex"}}),
+    )
+    .await;
+    assert_eq!(server.hub.storage.pending_proposals().unwrap().len(), 1);
+    let made = call(
+        &mut ws,
+        "bot.create",
+        json!({"name":"Helper","adapter":{"slot":"codex"}}),
+    )
+    .await;
+    assert!(made["error"].is_null(), "{made}");
+    let bots = m.tool("bot_list", json!({})).await;
+    assert!(
+        bots.to_string().contains("Helper") && !bots.to_string().contains("Future"),
+        "{bots}"
+    );
+    let consult = m.tool(
+        "bot_consult",
+        json!({"bot":"helper","text":"check sk-secret12345678"}),
+    );
+    let (result, ()) = tokio::join!(consult, async {
+        let read = turn(&mut rx).await;
+        assert!(read.tools.is_null() && !read.prompt.contains("skill_read"));
+        assert!(read.prompt.ends_with("check [REDACTED]"));
+        read.finish.send(()).unwrap();
+    });
+    assert_eq!(result["final_text"], "fallback");
+    let ask = m
+        .tool("bot_ask", json!({"bot":"helper","text":"work"}))
+        .await;
+    assert_eq!(ask["accepted"], true);
+    turn(&mut rx).await.finish.send(()).unwrap();
+    let group =
+        call(&mut ws, "group.create", json!({"name":"Team"})).await["result"]["group_id"].clone();
+    assert!(
+        m.tool("room_list", json!({}))
+            .await
+            .to_string()
+            .contains("Team")
+    );
+    let post = json!({"group_id":group,"body_md":"status sk-secret12345678","request_id":uuid::Uuid::new_v4().to_string()});
+    let receipt = m.tool("room_post", post.clone()).await;
+    assert_eq!(m.tool("room_post", post).await, receipt);
+    let page = m
+        .tool("room_messages", json!({"group_id":group,"limit":1}))
+        .await;
+    assert!(page.to_string().contains("[REDACTED]"), "{page}");
+    assert_eq!(
+        m.tool("room_goal_get", json!({"group_id":group})).await["revision"],
+        0
+    );
+    assert_eq!(m.tool("room_goal_set",json!({"group_id":group,"goal_md":"ship","expected_revision":0,"request_id":uuid::Uuid::new_v4().to_string()})).await["revision"],1);
+    assert_eq!(m.tool("room_goal_clear",json!({"group_id":group,"expected_revision":1,"request_id":uuid::Uuid::new_v4().to_string()})).await["revision"],2);
+    let peer = handoff::node_with_tui().await;
+    mesh::pair(&mut ws, &peer).await;
+    let mut remote = peer.connect().await;
+    let reviewer = group_chat::rpc(
+        &mut remote,
+        "bot.create",
+        json!({"name":"Reviewer","adapter":{"slot":"codex"}}),
+    )
+    .await;
+    let hosts = m.tool("hosts_list", json!({})).await;
+    let paired = hosts["hosts"][1].as_object().unwrap();
+    assert_eq!(paired["node_id"], peer.node);
+    assert!(paired.keys().all(|k| matches!(
+        k.as_str(),
+        "node_id" | "alias" | "enabled_agents" | "online" | "mounts"
+    )));
+    let question = json!({"bot":reviewer["bot_id"],"text":"review"});
+    assert_eq!(
+        m.tool("bot_consult", question.clone()).await["final_text"],
+        "done"
+    );
+    let receipt = m.tool("bot_ask", question).await;
+    assert_eq!(receipt["host_node_id"], peer.node);
+    assert_eq!(receipt["accepted"], true);
+    start.finish.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn collaboration_skills_system_pi_uses_private_files_without_broker() {
+    let dir = m4::fixture(false);
+    let home = HitchHomePaths::new(dir.path());
+    let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.system_pi.enabled = true;
+    config.save_atomic(&home).unwrap();
+    let (server, mut rx) = node(dir).await;
+    let mut ws = server.connect().await;
+    let mut params = server.create_params();
+    params["adapter"] = json!({"slot":"system_pi"});
+    let created = call(&mut ws, "thread.create", params).await;
+    let id: ThreadId = serde_json::from_value(created["result"]["thread_id"].clone()).unwrap();
+    for (i, text) in ["/compact", "first", "warm"].into_iter().enumerate() {
+        let response = call(
+            &mut ws,
+            "thread.prompt",
+            json!({"thread_id":id,"text":text}),
+        )
+        .await;
+        assert!(response["error"].is_null(), "{response}");
+        let t = turn(&mut rx).await;
+        assert!(t.tools.is_null());
+        assert!(!t.prompt.contains("skill_read"));
+        if i == 1 {
+            assert!(t.prompt.contains("SystemPi:") && t.prompt.ends_with("first"));
+            let root = server.dir.path().join("runtimes/session-skills");
+            let folder = std::fs::read_dir(root)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            assert!(folder.join("hitch-cli/SKILL.md").is_file());
+            assert!(
+                t.prompt
+                    .contains(folder.canonicalize().unwrap().to_str().unwrap())
+            );
+        } else {
+            assert_eq!(t.prompt, text);
+        }
+        t.finish.send(()).unwrap();
+        bot_bindings::wait_for_turns(&mut ws, &id, i + 1).await;
+    }
+    server.state.reap_idle_sessions_at(
+        Instant::now() + Duration::from_secs(600),
+        Default::default(),
+    );
+    assert_eq!(
+        std::fs::read_dir(server.dir.path().join("runtimes/session-skills"))
+            .unwrap()
+            .count(),
+        0
+    );
+}

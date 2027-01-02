@@ -1192,3 +1192,50 @@ it("sends versioned room and routine requests and forwards update events", async
   expect(onBotRoutineUpdated).toHaveBeenCalledWith({ bot_id: "a", routine_id: "r" });
   client.disconnect();
 });
+
+it("routes skill operations to the owner node and preserves revisions", async () => {
+  const { client, first } = setup();
+  const change = { target_node_id: "lab", expected_revision: 3, targets: ["shared" as const] };
+  const replies = [client.nodeSkillsStatus(), client.nodeSkillsInstall(change), client.nodeSkillsUninstall(change)];
+  expect(first.sent.map(({ method, params }) => [method, params])).toEqual([
+    ["node.skills_status", {}], ["node.skills_install", change], ["node.skills_uninstall", change],
+  ]);
+  for (const { id } of first.sent) first.receive({ id, result: { config_revision: 3, targets: [] } });
+  expect((await Promise.all(replies)).map(r => r.config_revision)).toEqual([3, 3, 3]);
+});
+
+it("sends owner inspector requests with local omissions and explicit remote targets", async () => {
+  const { client, first } = setup();
+  const bot = { bot_id: "b" };
+  const mount = { mount_id: "m" };
+  const remote = { ...mount, target_node_id: "host", relative_path: "src" };
+  const requests = [
+    client.botWorkerRunsList({ ...bot, limit: 10 }),
+    client.botMindListFiles(bot),
+    client.botMindTopicGet({ ...bot, path: "memory/design.md" }),
+    client.workspaceListDir(mount),
+    client.workspaceListDir({ ...remote, include_ignored: true, limit: 1 }),
+    client.workspaceReadFile({ ...mount, relative_path: "README" }),
+    client.workspaceReadFile({ ...remote, relative_path: "src/main.rs", max_bytes: 120 }),
+  ];
+  expect(first.sent.map(({ method, params }) => [method, params])).toEqual([
+    ["bot.worker_runs_list", { bot_id: "b", limit: 10 }],
+    ["bot.mind_list_files", bot],
+    ["bot.mind_topic_get", { bot_id: "b", path: "memory/design.md" }],
+    ["workspace.list_dir", mount],
+    ["workspace.list_dir", { ...remote, include_ignored: true, limit: 1 }],
+    ["workspace.read_file", { mount_id: "m", relative_path: "README" }],
+    ["workspace.read_file", { mount_id: "m", target_node_id: "host", relative_path: "src/main.rs", max_bytes: 120 }],
+  ]);
+  const origin = { ...bot, host_node_id: "host" };
+  const directory = { ...mount, relative_path: "", entries: [], truncated: false };
+  const file = { ...mount, content: "ok", size_bytes: 2, truncated: false, is_binary: false };
+  const results = [
+    { ...origin, runs: [] }, { ...origin, files: [] },
+    { ...origin, path: "memory/design.md", content: "text", editable: false, truncated: false },
+    directory, { ...directory, relative_path: "src" },
+    { ...file, relative_path: "README" }, { ...file, relative_path: "src/main.rs" },
+  ];
+  for (const [i, { id }] of first.sent.entries()) first.receive({ id, result: results[i] });
+  await expect(Promise.all(requests)).resolves.toEqual(results);
+});

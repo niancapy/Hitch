@@ -606,6 +606,18 @@ export class HitchRpcClient implements RpcClient {
   meshPushArtifact(params: Params<"mesh.push_artifact">) { return this.call("mesh.push_artifact", params); }
   meshListArtifacts(params: Params<"mesh.list_artifacts">) { return this.call("mesh.list_artifacts", params); }
 
+  nodeSkillsStatus(params: Params<"node.skills_status"> = {}) {
+    return this.call("node.skills_status", params);
+  }
+
+  nodeSkillsInstall(params: Params<"node.skills_install"> = {}) {
+    return this.call("node.skills_install", params);
+  }
+
+  nodeSkillsUninstall(params: Params<"node.skills_uninstall"> = {}) {
+    return this.call("node.skills_uninstall", params);
+  }
+
   nodeSettingsGet(params: Params<"node.settings_get">) {
     return this.call("node.settings_get", params);
   }
@@ -865,6 +877,18 @@ export class HitchRpcClient implements RpcClient {
     return this.call("bot.delete", params);
   }
 
+  botWorkerRunsList(params: Params<"bot.worker_runs_list">) {
+    return this.call("bot.worker_runs_list", params);
+  }
+
+  botMindListFiles(params: Params<"bot.mind_list_files">) {
+    return this.call("bot.mind_list_files", params);
+  }
+
+  botMindTopicGet(params: Params<"bot.mind_topic_get">) {
+    return this.call("bot.mind_topic_get", params);
+  }
+
   botMindGet(params: Params<"bot.mind_get">) {
     return this.call("bot.mind_get", params);
   }
@@ -1000,6 +1024,14 @@ export class HitchRpcClient implements RpcClient {
 
   workspaceInspectCandidate(params: Params<"workspace.inspect_candidate">) {
     return this.call("workspace.inspect_candidate", params);
+  }
+
+  workspaceListDir(params: Params<"workspace.list_dir">) {
+    return this.call("workspace.list_dir", params);
+  }
+
+  workspaceReadFile(params: Params<"workspace.read_file">) {
+    return this.call("workspace.read_file", params);
   }
 
   workspaceDiff(params: Params<"workspace.diff">) {

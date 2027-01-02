@@ -382,11 +382,11 @@ fn collect_doc_excerpts(
 
 fn sanitize_text_secrets(redactor: &SecretRedactor, text: &str) -> String {
     let redacted = redactor.redact_str(text);
-    redact_url_userinfo(&redacted)
+    redact_url_userinfo(&redacted, false)
 }
 
 /// Strips `user:pass@` or `token@` credentials embedded in URLs inside freeform text.
-fn redact_url_userinfo(input: &str) -> String {
+pub(crate) fn redact_url_userinfo(input: &str, truncated: bool) -> String {
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
     while let Some(rel_idx) = input[cursor..].find("://") {
@@ -394,10 +394,13 @@ fn redact_url_userinfo(input: &str) -> String {
         out.push_str(&input[cursor..scheme_end]);
         let rest = &input[scheme_end..];
         let authority_end = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')'))
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"'))
             .unwrap_or(rest.len());
         let authority = &rest[..authority_end];
-        if let Some((_, host)) = authority.rsplit_once('@') {
+        if truncated && authority_end == rest.len() {
+            // A later @ could turn the entire unfinished authority into userinfo.
+            out.push_str("[REDACTED]");
+        } else if let Some((_, host)) = authority.rsplit_once('@') {
             out.push_str("[REDACTED]@");
             out.push_str(host);
         } else {
@@ -409,7 +412,7 @@ fn redact_url_userinfo(input: &str) -> String {
     out
 }
 
-fn truncate_utf8_in_place(text: &mut String, max_bytes: usize) {
+pub(crate) fn truncate_utf8_in_place(text: &mut String, max_bytes: usize) {
     if text.len() <= max_bytes {
         return;
     }
@@ -420,23 +423,27 @@ fn truncate_utf8_in_place(text: &mut String, max_bytes: usize) {
     text.truncate(end);
 }
 
-fn inspect_git_metadata(
-    canonical_root: &Path,
-    redactor: &SecretRedactor,
-) -> (Option<String>, Option<String>, Vec<WorkspaceCommitSummary>) {
+pub(crate) fn local_repo(canonical_root: &Path) -> Option<Repository> {
     // NTFS junctions can redirect .git without reporting a symlink.
     let dot_git = canonical_root.join(".git");
     if dot_git.symlink_metadata().is_ok()
         && resolve_contained_path(canonical_root, &dot_git).is_none()
     {
-        return (None, None, Vec::new());
+        return None;
     }
-
-    let Ok(repo) = Repository::open_ext(
+    Repository::open_ext(
         canonical_root,
         RepositoryOpenFlags::NO_SEARCH,
         std::iter::empty::<&Path>(),
-    ) else {
+    )
+    .ok()
+}
+
+fn inspect_git_metadata(
+    canonical_root: &Path,
+    redactor: &SecretRedactor,
+) -> (Option<String>, Option<String>, Vec<WorkspaceCommitSummary>) {
+    let Some(repo) = local_repo(canonical_root) else {
         return (None, None, Vec::new());
     };
 

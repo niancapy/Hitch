@@ -252,3 +252,73 @@ pub struct ReviewBatchSubmission {
     pub git_tree_oid: String,
     pub annotations: Vec<DiffReviewAnnotation>,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceListDirParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+    pub mount_id: MountId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub relative_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub include_ignored: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct WorkspaceListDirResult {
+    pub mount_id: MountId,
+    pub relative_path: String,
+    pub entries: Vec<WorkspaceDirEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceEntryKind {
+    Dir,
+    File,
+    Symlink,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct WorkspaceDirEntry {
+    pub name: String,
+    pub relative_path: String,
+    pub kind: WorkspaceEntryKind,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+    pub ignored: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceReadFileParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_node_id: Option<NodeId>,
+    pub mount_id: MountId,
+    pub relative_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_bytes: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct WorkspaceReadFileResult {
+    pub mount_id: MountId,
+    pub relative_path: String,
+    pub content: String,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+    pub truncated: bool,
+    pub is_binary: bool,
+}

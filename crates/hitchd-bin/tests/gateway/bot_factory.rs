@@ -1,7 +1,7 @@
 use super::*;
 use tool_broker::Mcp;
 
-struct Capture(tokio::sync::mpsc::Sender<Value>);
+struct Capture(tokio::sync::mpsc::Sender<Value>, Mock);
 
 #[async_trait]
 impl EndpointSpawner for Capture {
@@ -11,18 +11,27 @@ impl EndpointSpawner for Capture {
         config: AcpSessionConfig,
         handler: Arc<dyn AcpPermissionHandler>,
     ) -> Result<Box<dyn AcpEndpoint>, AcpError> {
+        if config.mcp_servers.is_empty() {
+            return self.1.spawn(registry, config, handler).await;
+        }
         self.0.send(config.mcp_servers[0].clone()).await.unwrap();
         Mock::default().spawn(registry, config, handler).await
     }
 }
 
-pub(super) async fn setup(peer: Option<&Server>) -> (
+type Setup = (
     Server,
     Client,
     ThreadId,
     hitchd_acp::process_cage::ManagedChild,
     Mcp,
-) {
+);
+
+pub(super) async fn setup(peer: Option<&Server>) -> Setup {
+    setup_with_consult(peer, Mock::default()).await
+}
+
+async fn setup_with_consult(peer: Option<&Server>, consult: Mock) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let home = HitchHomePaths::new(dir.path());
     let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
@@ -33,7 +42,7 @@ pub(super) async fn setup(peer: Option<&Server>) -> (
         .unwrap()
         .with_bots_enabled_for_test();
     let (tx, mut rx) = mpsc::channel(1);
-    state.spawner = Arc::new(Capture(tx));
+    state.spawner = Arc::new(Capture(tx, consult));
     let a = Server::bind(dir, state).await;
     let mut ws = a.connect().await;
     let mut visible = vec![a.node.clone()];
@@ -378,4 +387,169 @@ async fn bot_owner_compact_draft_from_tool_always_needs_approval() {
     .await;
     assert_eq!(approved["result"]["status"], "approved", "{approved}");
     assert_eq!(a.hub.storage.list_bots().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn bot_consult_redacts_registered_secrets_before_local_model_input() {
+    use group_chat::rpc;
+    let consult = Mock {
+        edit_workspace: true,
+        ..Default::default()
+    };
+    let observed = consult.observed.clone();
+    let (server, mut ws, _, _proxy, mut tools) = setup_with_consult(None, consult).await;
+    let key = "fixture-consult-value";
+    rpc(&mut ws, "node.builtin_pi_providers_put", json!({
+        "target_node_id":server.node, "expected_revision":1, "api_keys":{"test":key},
+        "providers":[{"name":"test","base_url":"http://localhost","api":"test","models":[],"has_api_key":false}]
+    })).await;
+    let reviewer = rpc(
+        &mut ws,
+        "bot.create",
+        json!({
+            "name":"Reviewer","adapter":{"slot":"codex"},"visible_nodes":[server.node]
+        }),
+    )
+    .await;
+    tools
+        .tool("capability_load", json!({"pack":"bot_consult"}))
+        .await;
+    let answer = tools
+        .tool(
+            "hitch_action",
+            json!({
+                "pack":"bot_consult","action":"bot_consult",
+                "payload":{"bot":reviewer["bot_id"],"text":format!("review {key} now")}
+            }),
+        )
+        .await;
+    assert_eq!(answer["final_text"], "done");
+    rpc(
+        &mut ws,
+        "bot.send",
+        json!({
+            "bot":reviewer["bot_id"], "mode":"consult", "text":format!("owner {key} now")
+        }),
+    )
+    .await;
+    group_chat::until(|| {
+        observed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.starts_with("Read-only consultation."))
+            .count()
+            == 2
+    })
+    .await;
+    let prompts = observed.lock().unwrap();
+    let inputs: Vec<_> = prompts
+        .iter()
+        .filter(|s| s.starts_with("Read-only consultation."))
+        .collect();
+    assert_eq!(inputs.len(), 2);
+    assert!(!inputs[0].contains(key));
+    assert!(inputs[0].ends_with("review [REDACTED] now"));
+    assert!(!inputs[1].contains(key));
+    assert!(inputs[1].ends_with("owner [REDACTED] now"));
+}
+
+#[tokio::test]
+async fn collaboration_skills_bot_packs() {
+    let (_a, mut ws, _thread, _proxy, mut tools) = setup(None).await;
+    for (pack, action) in [
+        ("skills", "skill_read"),
+        ("room_goal", "goal_set"),
+        ("bot_consult", "bot_consult"),
+    ] {
+        let guide = tools.tool("capability_load", json!({"pack":pack})).await;
+        assert!(guide["actions"][action].is_object(), "{guide}");
+    }
+    let read = tools
+        .tool(
+            "hitch_action",
+            json!({"pack":"skills","action":"skill_read","payload":{"name":"hitch-bots"}}),
+        )
+        .await;
+    assert!(read["content"].as_str().unwrap().contains("bot_consult"));
+    let g = call(&mut ws, "group.create", json!({"name":"outside"})).await["result"]["group_id"]
+        .clone();
+    tools
+        .reject(
+            "hitch_action",
+            json!({"pack":"room_goal","action":"goal_get","payload":{"group_id":g}}),
+            "not_room_member",
+        )
+        .await;
+    tools.reject("hitch_action",json!({"pack":"bot_consult","action":"bot_consult","payload":{"bot":"lead","text":"loop"}}),"consult_forbidden").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn collaboration_skills_bot_remote_consult_and_goal() {
+    use group_chat::rpc;
+    let b = handoff::node_with_tui().await;
+    let (a, mut ws, _, _p, mut tools) = setup(Some(&b)).await;
+    let mut remote = b.connect().await;
+    let target = rpc(
+        &mut remote,
+        "bot.create",
+        json!({"name":"Reviewer","adapter":{"slot":"codex"},"visible_nodes":[a.node,b.node]}),
+    )
+    .await;
+    let id = BotId(target["bot_id"].as_str().unwrap().into());
+    timeout(Duration::from_secs(6), async {
+        while a.state.bots().get_bot(&id).unwrap().is_none()
+            || b.state
+                .bots()
+                .get_bot(&BotId("lead".into()))
+                .unwrap()
+                .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for pack in ["room_goal", "bot_consult"] {
+        tools.tool("capability_load", json!({"pack":pack})).await;
+    }
+    let question =
+        json!({"pack":"bot_consult","action":"bot_consult","payload":{"bot":id,"text":"check"}});
+    assert_eq!(
+        tools.tool("hitch_action", question.clone()).await["final_text"],
+        "done"
+    );
+    let room = rpc(
+        &mut remote,
+        "group.create",
+        json!({"name":"Goal","bot_id":"lead"}),
+    )
+    .await;
+    let group = &room["group_id"];
+    timeout(Duration::from_secs(6),async{
+        while call(&mut ws,"group.get",json!({"group_id":group})).await["result"]["members"][0]["member_id"]!="lead" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let set = json!({"pack":"room_goal","action":"goal_set","payload":{"group_id":group,"goal_md":"verify","request_id":uuid::Uuid::new_v4().to_string(),"expected_revision":0}});
+    assert_eq!(tools.tool("hitch_action", set.clone()).await["revision"], 1);
+    assert_eq!(tools.tool("hitch_action", set.clone()).await["revision"], 1);
+    let mut stale = set;
+    stale["payload"]["request_id"] = json!(uuid::Uuid::new_v4().to_string());
+    tools
+        .reject("hitch_action", stale, "revision_conflict")
+        .await;
+    assert_eq!(
+        rpc(&mut remote, "group.goal_get", json!({"group_id":group})).await["goal_md"],
+        "verify"
+    );
+    rpc(
+        &mut remote,
+        "bot.update",
+        json!({"bot":id,"visible_nodes":[b.node]}),
+    )
+    .await;
+    tools
+        .reject("hitch_action", question, "consult_forbidden")
+        .await;
 }

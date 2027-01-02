@@ -100,19 +100,133 @@ fn resolve_program(mut program: PathBuf, cwd: &Path, path: &str) -> Option<PathB
     })
 }
 
-pub(super) fn guide(command: &mut CommandBuilder, kind: &PtySessionKind, path: &Path) {
-    let PtySessionKind::AgentTuiWorker { adapter, .. } = kind else {
-        return;
+fn positional_prompt(args: &[std::ffi::OsString]) -> Option<usize> {
+    let mut args = args.iter().enumerate().skip(1);
+    while let Some((i, s)) = args.next() {
+        match s.to_str()? {
+            "--" => return args.next().map(|(i, _)| i),
+            "-c"
+            | "--config"
+            | "-m"
+            | "--model"
+            | "--effort"
+            | "--thinking"
+            | "--skill"
+            | "--plugin-dir"
+            | "--append-system-prompt"
+            | "-C"
+            | "--cd"
+            | "-a"
+            | "--ask-for-approval"
+            | "-s"
+            | "--sandbox"
+            | "-p"
+            | "--profile"
+            | "--add-dir"
+            | "--enable"
+            | "--disable"
+            | "-i"
+            | "--image"
+            | "--local-provider"
+            | "--remote"
+            | "--remote-auth-token-env" => {
+                args.next()?;
+            }
+            "--full-auto"
+            | "--no-session"
+            | "--search"
+            | "--no-alt-screen"
+            | "--oss"
+            | "--dangerously-bypass-approvals-and-sandbox" => {}
+            flag if flag.starts_with('-') && flag.contains('=') => {}
+            flag if flag.starts_with('-') => return None,
+            _ => return Some(i),
+        }
+    }
+    None
+}
+
+pub(super) fn guide(
+    command: &mut CommandBuilder,
+    adapter: &AdapterKind,
+    dir: &Path,
+    brief: Option<&Path>,
+    extra: &[String],
+) {
+    let handoff = brief.map(|p| format!("Read the handoff brief at {} and continue.", p.display()));
+    let guide_root = if *adapter == AdapterKind::Claude {
+        dir.join("skills")
+    } else {
+        dir.to_owned()
     };
+    let catalog = format!(
+        "Hitch guides in {}: read hitch-{{orchestration,bots,rooms,cli}}/SKILL.md as needed. Restricted Agent: use only granted tools.",
+        guide_root.display()
+    );
+    let args = command.get_argv_mut();
+    let base = args.len() - extra.len();
     match adapter {
         AdapterKind::CustomAcp { .. } => return,
-        AdapterKind::Antigravity => command.arg("-i"),
-        _ => {}
+        AdapterKind::BuiltinPi | AdapterKind::SystemPi | AdapterKind::Omp => {
+            args.splice(base..base, ["--skill".into(), dir.as_os_str().to_owned()]);
+        }
+        AdapterKind::Claude => {
+            args.splice(
+                base..base,
+                [
+                    "--plugin-dir".into(),
+                    dir.as_os_str().to_owned(),
+                    "--append-system-prompt".into(),
+                    catalog.into(),
+                ],
+            );
+        }
+        AdapterKind::Codex | AdapterKind::Antigravity => {
+            let prompt =
+                handoff.map_or_else(|| catalog.clone(), |text| format!("{catalog} {text}"));
+            if *adapter == AdapterKind::Antigravity {
+                let start = args[..base]
+                    .iter()
+                    .rposition(|a| a == "--")
+                    .map_or(1, |i| i + 1);
+                let end = base + extra.iter().position(|a| a == "--").unwrap_or(extra.len());
+                for i in start..end {
+                    let Some(arg) = args[i].to_str() else {
+                        continue;
+                    };
+                    let (flag, inline) =
+                        arg.split_once('=').map_or((arg, false), |(f, _)| (f, true));
+                    if !matches!(flag, "-i" | "--initial-prompt" | "--interactive") {
+                        continue;
+                    }
+                    let index = if inline { i } else { i + 1 };
+                    if index == end {
+                        args.insert(end, prompt.into());
+                    } else {
+                        args[index].push(" ");
+                        args[index].push(prompt);
+                    }
+                    return;
+                }
+                args.splice(base..base, ["-i".into(), prompt.into()]);
+            } else if let Some(index) = positional_prompt(args) {
+                args[index].push(" ");
+                args[index].push(prompt);
+            } else {
+                command.arg(prompt);
+            }
+            return;
+        }
     }
-    command.arg(format!(
-        "Read the handoff brief at {} and continue.",
-        path.display()
-    ));
+    if let Some(text) = handoff {
+        if let Some(index) = positional_prompt(command.get_argv()) {
+            let value = &mut command.get_argv_mut()[index];
+            value.push(" ");
+            value.push(text);
+        } else {
+            command.arg(text);
+        }
+    }
 }
 
 pub(super) fn launch(
@@ -306,4 +420,193 @@ pub(super) fn launch(
         cmd.env("HITCH_MOUNT_ID", &mount.0);
     }
     Ok((cmd, mirror, display_program))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn guided(adapter: AdapterKind, extra: &[&str]) -> Vec<String> {
+        let mut command = CommandBuilder::new("agent");
+        command.args(["--model", "default"]);
+        let extra = extra.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        command.args(&extra);
+        guide(
+            &mut command,
+            &adapter,
+            Path::new("guides"),
+            Some(Path::new("handoff.md")),
+            &extra,
+        );
+        command.get_argv()[3..]
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn guide_flags_follow_wrapper_and_precede_request_separator() {
+        let extra = ["--".to_owned(), "prior".to_owned()];
+        for (adapter, flag) in [
+            (AdapterKind::BuiltinPi, "--skill"),
+            (AdapterKind::SystemPi, "--skill"),
+            (AdapterKind::Omp, "--skill"),
+            (AdapterKind::Claude, "--plugin-dir"),
+            (AdapterKind::Antigravity, "-i"),
+        ] {
+            let mut cmd = CommandBuilder::new("node");
+            cmd.args(["-e", "...", "--"]);
+            cmd.args(&extra);
+            guide(&mut cmd, &adapter, Path::new("guides"), None, &extra);
+            let args = cmd.get_argv();
+            assert_eq!(args[1..5], ["-e", "...", "--", flag]);
+            assert_eq!(args[args.len() - 2..], ["--", "prior"]);
+        }
+    }
+
+    #[test]
+    fn claude_plugin_options_precede_extra_args_and_separator() {
+        for extra in [&["--", "prior"][..], &["prior"]] {
+            let args = guided(AdapterKind::Claude, extra);
+            assert_eq!(
+                args[..3],
+                ["--plugin-dir", "guides", "--append-system-prompt"]
+            );
+            assert!(args[3].contains("hitch-"));
+            assert_eq!(args.len(), 4 + extra.len());
+            if extra.len() == 2 {
+                assert_eq!(args[4], "--");
+            }
+            let prompt = args.last().unwrap();
+            assert!(prompt.starts_with("prior ") && prompt.contains("handoff.md"));
+        }
+    }
+
+    #[test]
+    fn antigravity_preserves_literal_arguments_after_separator() {
+        for extra in [
+            &["--", "-i", "literal"][..],
+            &["--", "--initial-prompt=literal"],
+            &["prior"],
+        ] {
+            let args = guided(AdapterKind::Antigravity, extra);
+            assert_eq!(args[0], "-i");
+            assert!(args[1].contains("guides") && args[1].contains("handoff.md"));
+            assert_eq!(&args[2..], extra);
+        }
+    }
+
+    #[test]
+    fn antigravity_merges_only_the_option_before_separator() {
+        for option in ["-i", "--initial-prompt", "--interactive"] {
+            let args = guided(
+                AdapterKind::Antigravity,
+                &[option, "prior", "--", "-i=literal"],
+            );
+            assert_eq!(args[0], option);
+            assert!(args[1].starts_with("prior ") && args[1].contains("handoff.md"));
+            assert_eq!(args[2..], ["--", "-i=literal"]);
+        }
+        let args = guided(
+            AdapterKind::Antigravity,
+            &["--initial-prompt=prior", "--", "-i"],
+        );
+        assert!(args[0].starts_with("--initial-prompt=prior ") && args[0].contains("guides"));
+        assert_eq!(args[1..], ["--", "-i"]);
+        let args = guided(AdapterKind::Antigravity, &["-i", "--", "literal"]);
+        assert!(args[1].contains("guides"));
+        assert_eq!(args[2..], ["--", "literal"]);
+    }
+
+    #[test]
+    fn handoff_extends_an_existing_native_prompt_after_flags() {
+        for adapter in [
+            AdapterKind::Codex,
+            AdapterKind::Claude,
+            AdapterKind::Omp,
+            AdapterKind::BuiltinPi,
+            AdapterKind::SystemPi,
+        ] {
+            let mut cmd = CommandBuilder::new("agent");
+            cmd.args(["--model", "default"]);
+            let extra = vec!["prior".to_owned()];
+            cmd.args(&extra);
+            guide(
+                &mut cmd,
+                &adapter,
+                Path::new("guides"),
+                Some(Path::new("handoff.md")),
+                &extra,
+            );
+            let args = cmd.get_argv();
+            let prompt = args[positional_prompt(args).unwrap()].to_str().unwrap();
+            assert!(prompt.starts_with("prior ") && prompt.contains("handoff.md"));
+            assert_eq!(args[2], "default");
+            assert_eq!(
+                args.iter()
+                    .filter(|s| s.to_string_lossy().contains("handoff.md"))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn native_skills_and_handoff_share_one_initial_prompt() {
+        let dir = Path::new("private skills");
+        let file = Path::new("handoff.md");
+        for adapter in [
+            AdapterKind::Antigravity,
+            AdapterKind::Codex,
+            AdapterKind::Claude,
+            AdapterKind::Omp,
+            AdapterKind::SystemPi,
+            AdapterKind::BuiltinPi,
+            AdapterKind::CustomAcp {
+                slot_id: "custom".into(),
+            },
+        ] {
+            let mut cmd = CommandBuilder::new("agent");
+            let extra = match adapter {
+                AdapterKind::Antigravity => vec!["-i".into(), "prior".into()],
+                AdapterKind::Codex => vec!["prior".into()],
+                _ => vec![],
+            };
+            cmd.args(&extra);
+            guide(&mut cmd, &adapter, dir, Some(file), &extra);
+            let args = cmd.get_argv()[1..]
+                .iter()
+                .map(|s| s.to_str().unwrap())
+                .collect::<Vec<_>>();
+            match adapter {
+                AdapterKind::CustomAcp { .. } => assert!(args.is_empty()),
+                AdapterKind::Claude => {
+                    assert_eq!(
+                        args[..3],
+                        ["--plugin-dir", "private skills", "--append-system-prompt"]
+                    );
+                    assert!(args[3].contains("hitch-") && args[4].contains("handoff.md"));
+                    assert_eq!(args.len(), 5);
+                }
+                AdapterKind::Antigravity | AdapterKind::Codex => {
+                    if adapter == AdapterKind::Antigravity {
+                        assert_eq!(args[0], "-i");
+                        assert_eq!(args.len(), 2)
+                    } else {
+                        assert_eq!(args.len(), 1)
+                    }
+                    let text = args.last().unwrap();
+                    assert!(
+                        text.starts_with("prior ")
+                            && text.contains("private skills")
+                            && text.contains("handoff.md")
+                    );
+                }
+                _ => {
+                    assert_eq!(args[..2], ["--skill", "private skills"]);
+                    assert_eq!(args.len(), 3);
+                    assert!(args[2].contains("handoff.md"));
+                }
+            }
+        }
+    }
 }

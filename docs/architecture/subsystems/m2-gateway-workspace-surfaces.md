@@ -51,6 +51,13 @@ applies_to:
 - SQLite 写事务复查保护条件及跨设备控制端互信和挂载写权限，删除该线程的提案和产物元数据，删除线程并级联清理事件、检查点、队列与续跑记录。保留工作区、工作树、Git 引用、索引及用户文件。提交后释放会话、事件流和订阅，向宿主与控制端发布 `event.thread_deleted({ origin_node_id, thread_id })`。
 - Bot 转发不能调用 `thread.delete` 或 `pty.remove`。若远端删除通知丢失，已有订阅在补拉时仅将宿主明确返回的 `404` 且 `data.kind = "thread_missing"` 视为删除。离线或超时继续保留订阅。客户端收到删除通知时一并结束未回包的首次回放。
 
+## 挂载目录和文件预览
+
+`workspace.list_dir` 和 `workspace.read_file` 由主人调用，独立于 Bot 开关。指定 `target_node_id` 时按该节点寻址，空字符串返回 404。省略时沿用本机挂载记录的归属。跨机由目标验证认证来源和当前配对，不再次转发。目标从未删除且归属本机的 `mount_id` 解析目录，允许只读挂载。两种方法均复用 [checked_path](../../../crates/hitchd-workspace/src/lib.rs)，只接受挂载内的相对路径，禁止访问 `.git` 内部或沿链接读取。
+
+- [列目录](../../../crates/hitchd-workspace/src/preview.rs) 省略 `relative_path` 时从根开始。只枚举直接子项，目录优先，同组按名称排序。跳过 `.git`，Git 忽略项、`node_modules` 和 `target` 仅在 `include_ignored` 时返回并标记。链接只展示类型。默认 500 项，最多 1000 项，超限返回 `truncated`。
+- 文件预览只读普通文件。受保护文件名、目录和不安全路径返回 403，缺失路径返回 404。预览默认 64 KiB，最多 256 KiB。按已打开的文件获取原始字节数，前缀含 NUL 或非法 UTF-8 时返回 `is_binary: true` 和空正文。文本按工作区密钥及凭据规则脱敏，截断时保留完整 UTF-8 字符。文件预览和 Bot 心智读取共用前缀脱敏逻辑。截断时即使尚未读到 URL 用户信息的 `@` 或凭据的结束引号，也会遮盖可疑内容。
+
 ## Git 工作区
 
 - [Worktree 制备](../../../crates/hitchd-workspace/src/worktree.rs) 仅复制匹配 `.worktreeinclude` 或自定义模式的已忽略文件。先校验源和目标路径，在公共 Git 目录的 `info/exclude` 加锁追加字面路径，确认目标仍被忽略后再复制。
@@ -88,3 +95,13 @@ Windows 的 daemon 归档和桌面安装包都提供 `hitch.exe` 与 `hitchd.exe
 ## 验证入口
 
 先执行 `pnpm --filter @hitch/web build`，再执行 `pnpm verify`，使网关测试核对实际嵌入的 HTML 和脚本。另跑 `pnpm test` 和 `cargo test --manifest-path packages/desktop/src-tauri/Cargo.toml` 覆盖前端交互与独立桌面宿主。
+
+## 节点协作技能
+
+[内置资源](../../../crates/hitchd-acp/src/skills.rs) 固定嵌入 [四份技能](../../../runtime-assets/skills) 并计算 SHA-256。离线 `hitch skills get <name>` 和会话工具只按白名单读，保留旧主题和无参目录。受限 Agent 无权管理外部安装。
+
+`external_skill_sync` 缺省为 `{ enabled: false, targets: ["shared"] }`。省略该项的 `node.settings_patch` 保留旧值，显式更新沿用目标节点的版本锁、同目录同步与原子发布。设置快照只投影配置。开启后守护进程启动时只刷新选中目标中可验证的过期副本。首次安装和卸载均由主人显式发起。
+
+- `hitch skills status [--node <node>] [--json]` 调用 `node.skills_status` 检查全部目标。安装和卸载使用 `skills install`、`skills uninstall` 及对应的 `node.skills_install`、`node.skills_uninstall`。CLI 先读取目标配置版本。可用 `--target shared,codex` 覆盖当前配置的目标列表。跨机调用要求认证配对及目标匹配，禁止 Bot 转发。
+- [目标节点](../../../crates/hitchd-acp/src/skills/external.rs) 在设置写锁内核对传入的 `expected_revision`。只接受枚举，shared、codex、claude、omp、antigravity 分别对应 `~/.agents/skills`、`$CODEX_HOME/skills`（缺省 `~/.codex/skills`）、`~/.claude/skills`、`~/.omp/agent/skills`、`~/.gemini/config/skills`。Pi 共用 shared，禁止写入 `~/.pi/agent`。
+- 各技能单独报告状态和托管版本。拒绝越界、重定向和非托管同名目录。新文件独占发布，更新经同目录临时文件、fsync 与原子重命名。仅当 `.hitch-skill.json` 的名称及摘要与文件匹配时才允许更新或卸载。用户改动报 `modified`，无有效清单报 `conflict`。若写入中断导致文件与清单不匹配，保留现场。卸载只移除已验证的两个文件及空目录。

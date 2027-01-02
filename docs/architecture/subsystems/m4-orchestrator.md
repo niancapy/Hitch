@@ -38,6 +38,8 @@ quota.status_get 与 quota.cooldown_clear 省略 target_node_id 时查询本机�
 
 [远端执行](../../../crates/hitchd-bin/src/gateway/orchestration/remote.rs) 使用经过认证的 Mesh 事件、旧版交接或 Bot 每次执行独立的传输 ID 和连接世代。无挂载时对端在临时目录执行。旧版交接和 Bot 缺少 Direct 父线程与派发授权，工具权限请求按 reject_once 拒绝。发起端释放任务时发送结束信号，旧流式交接断开连接也会终止远端执行。阶段 3A 的 Direct 子任务改用下述持久派发通道。接收确认限时 30 秒，单次远端执行限时一小时。
 
+[Bot 派发](../../../crates/hitchd-orchestrator/src/worker.rs) 在当前绑定的 BotHome 宿主保存 WorkerRun 子线程和脱敏的首条任务指令。子线程不继承 `bot_id`，通过运行的父线程关联 BotHome。即使执行节点不同，回放仍由 Bot 宿主提供。运行结束写入成功、失败或取消事件，正文取自报告。成功和错误摘要在限长与持久化前先脱敏，包括行内凭据。旧运行没有子线程时仍可列出，标题为空，不补造历史。控制端的只读订阅与 Worker 邮箱、权限处理和编排工具相互独立。
+
 ## 3A · Direct 父线程调度与反馈
 
 [网关](../../../crates/hitchd-bin/src/gateway/orchestration.rs) 通过 OnceLock 惰性创建每个网关唯一的 `Arc<WorkerOrchestrator>`。后端弱引用网关。交接、Bot、Direct 工具、取消、在途任务和等待者共享实例。Direct 和 BotHome 的会话代理只转发请求，不打开数据库。Direct 预热进程在 initialize 阶段不接收代理凭据，领用时才将当次代理绑定到 session/new。Bot 默认开启，原有可见范围、宿主与能力令牌门禁保持生效。
@@ -100,3 +102,9 @@ thread.handoff 提取源工作区差异，HandoffEngine 校验目标与降级链
 - 客户端应在首次发送前生成 `handoff_id`，不传时由网关生成并返回。请求超时或关联写入未确认时，向原控制端用相同 ID 和原参数重试。目标以控制端和 ID 独占登记，重复请求核对摘要并返回原对象键，参数冲突或崩溃后启动结果未明时返回 409。源、目标和控制端在各自 `HITCH_HOME/handoff-links/` 保存关联键、请求摘要和必要的展示元数据。重试补记缺失的关联，不保存预览和简报正文。对象已删除时不重建。
 
 [网关回归](../../../crates/hitchd-bin/tests/gateway/handoff.rs) 在同机、控制端到对端、对端到控制端和两台远端之间分别执行四条路径。
+
+## Direct 根线程的协作工具
+
+[同一会话 Broker](../../../crates/hitchd-bin/src/gateway/collaboration.rs) 为 depth 0 提供 `skill_read` 和 `hosts_list`。设备摘要只投影节点、别名、在线状态、启用的引擎及挂载摘要，排除 SSH 与 Relay 连接参数。关闭 `bots_enabled` 保留这两个工具和原有 Worker 工具，拒绝 Bot、群聊和目标操作。depth 1 仍只可调用 `worker_ask` 与 `worker_done`。
+
+开启 Bot 后可用 `bot_list` 查找对象、`bot_consult` 等待隔离只读答复、`bot_ask` 获取异步回执。`bot_offer` 强制进入主人 Inbox 审批。`room_list` 与 `room_messages` 用于查群和分页读取消息，每页最多 50 条。`room_post` 以主人身份写入，正文标注 Direct 线程，重试须复用请求 UUID。`room_goal_get/set/clear` 沿用共享目标的版本及请求 ID 检查。响应脱敏后按 JSON 编码限制为 128 KiB，截断时返回 `truncated`。

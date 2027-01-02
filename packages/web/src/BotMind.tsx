@@ -1,19 +1,41 @@
-import { useEffect, useRef, useState } from "react";
-import type { BotDetails, BotMemoryHit, BotMindDocuments, BotMindHistoryResult } from "@hitch/protocol";
-import { Button, Input, Sheet, Tabs, Textarea } from "@hitch/ui-core";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { BotDetails, BotMindFileEntry, BotMindTopicGetResult, BotMemoryHit, BotMindDocuments, BotMindHistoryResult } from "@hitch/protocol";
+import { Button, Input, Tabs, Textarea } from "@hitch/ui-core";
 import type { Gateway } from "./Bots";
+import { useEditorMounted } from "./useChatInspector";
 
 const tabs = { soul_md: "SOUL.md", memory_md: "MEMORY.md", search: "检索与遗忘", history: "修订历史" };
 type DocumentKey = "soul_md" | "memory_md";
 
-export function BotMind({ bot, gateway, online, close }: {
+type DraftFields = Partial<Record<DocumentKey, string>>;
+export type MindDraft = { fields: DraftFields; onSaved?: (key: DocumentKey, value: string) => void };
+
+export function BotMind({ bot, gateway, online, close, drafts, file }: {
+  drafts: Map<string, MindDraft>; file: string;
   bot: BotDetails; gateway: Gateway; online: boolean; close: () => void;
 }) {
   const { client } = gateway;
   const { bot_id } = bot;
+  const mounted = useEditorMounted();
   const [docs, setDocs] = useState<BotMindDocuments>();
   const [history, setHistory] = useState<BotMindHistoryResult>();
-  const [draft, setDraft] = useState<Partial<Record<DocumentKey, string>>>({});
+  const [draft, setDraft] = useState<DraftFields>(() => drafts.get(bot_id)?.fields ?? {});
+  const [active, setActive] = useState(file);
+  const [entries, setEntries] = useState<BotMindFileEntry[]>([]);
+  const [preview, setPreview] = useState<BotMindTopicGetResult>();
+  const [previewError, setPreviewError] = useState("");
+  useEffect(() => {
+    setPreviewError("");
+    if (!online || !entries.some(row => row.path === active)) return;
+    let live = true;
+    setPreview(undefined);
+    client.botMindTopicGet({ bot_id, path: active }).then(result => {
+      if (result.bot_id !== bot_id || result.host_node_id !== bot.host_node_id || result.path !== active)
+        throw new Error("文件归属不匹配");
+      if (live) setPreview(result);
+    }).catch(cause => { if (live) setPreviewError(String(cause)); });
+    return () => { live = false; };
+  }, [active, entries, online, client, bot_id, bot.host_node_id]);
   const dirty = Object.keys(draft).length > 0;
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<BotMemoryHit[]>();
@@ -30,8 +52,12 @@ export function BotMind({ bot, gateway, online, close }: {
     setLoading(true);
     setError("");
     setNotice(done);
-    const [files, revisions] = await Promise.allSettled([
+    const [files, revisions, list] = await Promise.allSettled([
       client.botMindGet({ bot_id }), client.botMindHistory({ bot_id }),
+      client.botMindListFiles({ bot_id }).then(result => {
+        if (result.bot_id !== bot_id || result.host_node_id !== bot.host_node_id) throw new Error("文件归属不匹配");
+        return result.files;
+      }),
     ]);
     if (current !== version.current) return;
     setLoading(false);
@@ -39,26 +65,45 @@ export function BotMind({ bot, gateway, online, close }: {
     else setDocs(undefined);
     if (revisions.status === "fulfilled") setHistory(revisions.value);
     else setHistory(undefined);
-    const failure = [files, revisions].find(result => result.status === "rejected");
+    setEntries(list.status === "fulfilled" ? list.value : []);
+    const failure = [files, revisions, list].find(result => result.status === "rejected");
     if (failure) setError("刷新失败，请重试 · " + failure.reason);
   }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (online) void refresh();
     return () => { version.current++; };
   }, [online]);
+
+  // A save can finish after the same Bot has reopened in a new editor.
+  useLayoutEffect(() => {
+    const entry: MindDraft = {
+      fields: draft,
+      onSaved(key, value) {
+        setDraft(entry.fields);
+        if (loading && online) void refresh();
+        else setDocs(prev => prev && { ...prev, [key]: value });
+      },
+    };
+    drafts.set(bot_id, entry);
+    return () => { delete entry.onSaved; };
+  }, [bot_id, drafts, draft, loading, online]);
 
   async function run(action: () => Promise<void>) {
     if (disabled) return;
     setError("");
     setNotice("");
     setBusy(true);
+    const current = version.current;
     try {
       await gateway.requireHost(bot.host_node_id);
+      if (current !== version.current) return;
       await action();
       setConfirm("");
     } catch (cause) {
-      setError(/secret|redact/i.test(String(cause)) ? "检测到密钥或敏感信息，请脱敏后重试。" : String(cause));
+      const message = /secret|redact/i.test(String(cause)) ? "检测到密钥或敏感信息，请脱敏后重试。" : String(cause);
+      if (mounted.current) setError(message);
+      else gateway.setError(message);
     } finally {
       setBusy(false);
     }
@@ -67,34 +112,55 @@ export function BotMind({ bot, gateway, online, close }: {
   async function save(key: DocumentKey) {
     const value = draft[key];
     if (value === undefined) return;
+    const current = version.current;
     const saved = await client.botMindPut({ bot_id, [key]: value });
+    if (saved.bot_id !== bot_id) throw new Error("文件归属不匹配");
+    const latest = drafts.get(bot_id);
+    const next = { ...latest?.fields };
+    delete next[key];
+    if (current !== version.current) {
+      if (saved[key] === value && latest?.fields[key] === value) {
+        latest.fields = next;
+        latest.onSaved?.(key, value);
+      }
+      return;
+    }
     setDocs(saved);
-    setDraft(current => {
-      const next = { ...current };
-      delete next[key];
-      return next;
-    });
+    setDraft(next);
     await refresh(saved[key] === value ? "已保存" : "宿主已处理或脱敏内容，请核对保存结果。");
   }
 
+  const alert = error || previewError;
   const topic = query.trim();
   const blocked = disabled || dirty;
-  return <Sheet title={"SOUL 与记忆 · " + bot.name} side="right" open onOpenChange={() => {
-    if (busy && online) return;
-    if (dirty) setConfirm("discard");
-    else close();
-  }}>
-    <Tabs.Root className="bot-mind" defaultValue="soul_md" onValueChange={() => { setConfirm(""); setNotice(""); }}>
+  const topics = entries.filter(entry => entry.kind === "topic");
+  function entryButton(row: BotMindFileEntry) {
+    const key = row.kind === "soul" ? "soul_md" : row.kind === "memory" ? "memory_md" : row.path;
+    return <button type="button" className="inspector-row" key={row.path} aria-pressed={active === key}
+      onClick={() => { setActive(key); setConfirm(""); }}>{row.path}<small>{row.size_bytes} B</small></button>;
+  }
+  return <Tabs.Root className="bot-mind" value={active} onValueChange={value => { setActive(value); setConfirm(""); setNotice(""); }}>
+      <div className="inspector-list">
+        {entries.filter(row => row.kind !== "topic").map(entryButton)}
+        {!!topics.length && <details open><summary>memory</summary>{topics.map(entryButton)}</details>}
+      </div>
+      {entries.some(row => row.path === active) && <section aria-label="只读预览">
+        <h3>{active} · 只读</h3>
+        {preview?.path === active && <>
+          {preview.truncated && <p>内容已截断</p>}
+          <pre>{preview.content}</pre>
+        </>}
+      </section>}
       <Tabs.List aria-label="SOUL 与记忆">
         {Object.entries(tabs).map(([key, name]) => <Tabs.Trigger key={key} value={key}>{name}</Tabs.Trigger>)}
       </Tabs.List>
       {!online && <p role="alert">宿主设备离线或状态未确认，暂时无法读写。<Button onClick={() => gateway.refreshBots(true)}>刷新设备</Button></p>}
       {online && loading && <p role="status">读取中…</p>}
       {notice && <p role="status">{notice}</p>}
-      {error && <p role="alert">{error} <Button disabled={disabled} onClick={() => refresh()}>刷新</Button></p>}
+      {alert && <p role="alert">{alert} <Button disabled={disabled} onClick={() => refresh()}>刷新</Button></p>}
       {confirm === "discard" && <div className="row flex-wrap">放弃未保存的修改？
         <Button onClick={() => setConfirm("")}>继续编辑</Button>
-        <Button className="danger" onClick={close}>放弃修改</Button>
+        <Button className="danger" onClick={() => { drafts.delete(bot_id); close(); }}>放弃修改</Button>
       </div>}
       {(["soul_md", "memory_md"] as const).map(key => <Tabs.Content key={key} value={key}>
         <Textarea rows={16} aria-label={tabs[key] + " 正文"} value={draft[key] ?? docs?.[key] ?? ""}
@@ -152,7 +218,8 @@ export function BotMind({ bot, gateway, online, close }: {
           </> : <Button disabled={blocked} onClick={() => setConfirm(commit.commit_oid)}>回滚</Button>}
         </article>)}
       </Tabs.Content>
-      {dirty && <small>有未保存的修改。遗忘或回滚前请先保存。</small>}
-    </Tabs.Root>
-  </Sheet>;
+      {dirty && <div>有未保存的修改。遗忘或回滚前请先保存。
+        <Button disabled={busy} onClick={() => setConfirm("discard")}>放弃草稿…</Button>
+      </div>}
+    </Tabs.Root>;
 }

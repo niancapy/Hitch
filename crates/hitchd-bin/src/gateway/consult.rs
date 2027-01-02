@@ -107,6 +107,7 @@ impl GatewayState {
                     created_at_ms: now_ms(),
                 });
             };
+            let text = state.redactor.redact_str(&text);
             let prompt = format!(
                 "Read-only consultation. Answer only. Do not use tools, edit files, send messages or save memories.\n{context}\n{text}"
             );
@@ -180,5 +181,56 @@ impl GatewayState {
             }
         });
         Ok(result)
+    }
+}
+
+impl GatewayState {
+    pub(super) async fn consultation_result(
+        &self,
+        id: &ThreadId,
+        turn: &TurnId,
+        owner: Option<&NodeId>,
+    ) -> RpcResult<Value> {
+        if !id.0.starts_with("consult_") {
+            return Err(super::rpc::invalid());
+        }
+        let owner = owner.cloned().map(super::socket::RemoteOwner::BotOrWorker);
+        let wait = async {
+            let mut cursor = 0;
+            let mut deltas = String::new();
+            loop {
+                let (events, more) = super::socket::page(self, id, owner.as_ref(), cursor).await?;
+                for event in events {
+                    if event.turn_id != *turn {
+                        return Err(super::rpc::invalid());
+                    }
+                    cursor = event.seq;
+                    match event.event_kind {
+                        ThreadEventKind::TurnCompleted => {
+                            let text = event.payload["final_text"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&deltas);
+                            return Ok(super::collaboration::bounded(
+                                json!({"final_text":self.redactor.redact_str(text)}),
+                            ));
+                        }
+                        ThreadEventKind::TurnFailed => {
+                            return Err(error(502, "Consultation failed"));
+                        }
+                        ThreadEventKind::AssistantDelta if deltas.len() < 1024 * 1024 => {
+                            deltas.push_str(event.payload["text"].as_str().unwrap_or_default())
+                        }
+                        _ => {}
+                    }
+                }
+                if !more {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(55), wait)
+            .await
+            .map_err(|_| error(408, "Consultation timed out"))?
     }
 }

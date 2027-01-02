@@ -33,6 +33,7 @@ const baseSlot: NodeAgentSlotConfig = {
 };
 
 const sampleSnapshot: NodeSettingsSnapshot = {
+  external_skill_sync: { enabled: false, targets: ["shared"] },
   node_id: "local",
   display_name: "Workstation",
   os_arch: "darwin-aarch64",

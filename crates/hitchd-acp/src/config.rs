@@ -79,6 +79,8 @@ pub enum ConfigError {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeLocalConfig {
+    #[serde(default)]
+    pub external_skill_sync: hitchd_protocol::ExternalSkillSync,
     #[serde(default = "default_true")]
     pub bots_enabled: bool,
     pub config_revision: u64,
@@ -254,6 +256,7 @@ impl NodeLocalConfig {
 
     fn defaults(home: &HitchHomePaths) -> Self {
         Self {
+            external_skill_sync: Default::default(),
             bots_enabled: true,
             config_revision: 1,
             node_id: uuid::Uuid::new_v4().to_string(),
@@ -337,6 +340,9 @@ impl NodeLocalConfig {
             .config_revision
             .checked_add(1)
             .ok_or(ConfigError::RevisionOverflow)?;
+        if let Some(sync) = patch.external_skill_sync {
+            next.external_skill_sync = sync;
+        }
         if let Some(name) = patch.display_name {
             next.display_name = name;
         }

@@ -38,7 +38,7 @@ static TOOLS: LazyLock<Value> = LazyLock::new(|| {
             }
         })
     };
-    let pack = json!({"type":"string","enum":["board","bot_factory","takeover","group_admin"]});
+    let pack = json!({"type":"string","enum":["board","bot_factory","takeover","group_admin","skills","room_goal","bot_consult"]});
     json!({"tools":[
         tool("mind_read","Read your own mind.",json!({
             "target":{"type":"string","enum":["soul","memory","memory_search","topic","mistakes"]},

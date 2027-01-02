@@ -2973,6 +2973,15 @@ async fn pty_remove_and_thread_delete_reject_valid_bot_dispatch() {
         serde_json::from_value(json!({"method":method,"params":params})).unwrap()
     };
     for call in [
+        rpc("node.skills_status", json!({"target_node_id":node})),
+        rpc(
+            "node.skills_install",
+            json!({"target_node_id":node,"expected_revision":1}),
+        ),
+        rpc(
+            "node.skills_uninstall",
+            json!({"target_node_id":node,"expected_revision":1}),
+        ),
         rpc(
             "node.settings_patch",
             json!({"target_node_id":node,"expected_revision":1,"patch":{"display_name":"hijacked"}}),
@@ -3010,6 +3019,17 @@ async fn pty_remove_and_thread_delete_reject_valid_bot_dispatch() {
         rpc(
             "bot.send",
             json!({"bot":"bot","mode":"ask","text":"illegal"}),
+        ),
+        rpc("bot.worker_runs_list", json!({"bot_id":"bot"})),
+        rpc("bot.mind_list_files", json!({"bot_id":"bot"})),
+        rpc(
+            "bot.mind_topic_get",
+            json!({"bot_id":"bot","path":"SOUL.md"}),
+        ),
+        rpc("workspace.list_dir", json!({"mount_id":"m"})),
+        rpc(
+            "workspace.read_file",
+            json!({"mount_id":"m","relative_path":"README.md"}),
         ),
         rpc("bot.memory_search", json!({"bot":"bot","query":"illegal"})),
         rpc(

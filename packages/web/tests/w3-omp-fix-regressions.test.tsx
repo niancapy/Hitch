@@ -53,6 +53,7 @@ afterEach(() => {
 
 function makeSettings(overrides: Partial<NodeSettingsSnapshot> = {}): NodeSettingsSnapshot {
   return {
+    external_skill_sync: { enabled: false, targets: ["shared"] },
     node_id: "local",
     display_name: "MacBook-Pro",
     os_arch: "macOS arm64",
@@ -680,7 +681,7 @@ describe("Item 83 W3-OMP-Fix structural regressions (5 P0 + 8 P1)", () => {
     const failure = screen.getByText("restore subscribe failed");
     expect(failure.closest('[role="alert"]')?.contains(retry)).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "查看 Diff" }));
-    expect(screen.getByRole("tab", { name: "Diff" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("tab", { name: "Git 更改" }).getAttribute("aria-selected")).toBe("true");
     expect(screen.getByText("restore subscribe failed")).toBe(failure);
     fireEvent.click(screen.getByRole("button", { name: "查看 Diff" }));
 

@@ -37,6 +37,7 @@ const baseSlot: NodeAgentSlotConfig = {
 
 function makeSettings(overrides: Partial<NodeSettingsSnapshot> = {}): NodeSettingsSnapshot {
   return {
+    external_skill_sync: { enabled: false, targets: ["shared"] },
     node_id: "local",
     display_name: "DevHost",
     os_arch: "darwin-aarch64",

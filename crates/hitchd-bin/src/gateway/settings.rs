@@ -261,3 +261,27 @@ impl GatewayState {
         })
     }
 }
+
+impl GatewayState {
+    pub(super) fn skills(&self, call: hitchd_protocol::RpcCall) -> RpcResult<serde_json::Value> {
+        use hitchd_acp::skills::SkillOperation::*;
+        use hitchd_protocol::RpcCall::*;
+        if let Some(node) = super::rpc::target(&call)? {
+            self.local(node)?;
+        }
+        let (op, expected, targets) = match call {
+            NodeSkillsStatus(_) => (Status, None, None),
+            NodeSkillsInstall(p) => (Install, p.expected_revision, p.targets),
+            NodeSkillsUninstall(p) => (Uninstall, p.expected_revision, p.targets),
+            _ => return Err(invalid()),
+        };
+        let result = self
+            .registry
+            .external_skills(op, expected, targets)
+            .map_err(|e| match e {
+                ConfigError::RevisionConflict { actual, .. } => conflict(actual),
+                _ => internal(e),
+            })?;
+        super::rpc::encode(result)
+    }
+}

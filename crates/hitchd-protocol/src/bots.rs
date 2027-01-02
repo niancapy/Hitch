@@ -1,6 +1,7 @@
 use crate::{
     AdapterKind, ArtifactId, BotId, IssueId, MountId, NodeId, PermissionMode, PermissionRequest,
-    ProfileId, ProjectId, TakeoverId, ThreadId, VerifyGateReceipt,
+    ProfileId, ProjectId, TakeoverId, ThreadId, VerifyGateReceipt, WorkerQuestion, WorkerRunId,
+    WorkerRunStatus, WorkerTaskReport,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -411,4 +412,91 @@ pub struct BotMemoryHit {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct BotMemoryForgetResult {
     pub forgotten: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct BotWorkerRunsListParams {
+    pub bot_id: BotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct BotWorkerRunsListResult {
+    pub bot_id: BotId,
+    pub host_node_id: NodeId,
+    pub runs: Vec<BotWorkerRunItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct BotWorkerRunItem {
+    pub run_id: WorkerRunId,
+    pub thread_id: ThreadId,
+    pub title: String,
+    pub node_id: NodeId,
+    pub adapter: AdapterKind,
+    pub status: WorkerRunStatus,
+    pub workspace_path: Option<String>,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub created_at_ms: i64,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub updated_at_ms: i64,
+    #[serde(default, with = "crate::safe_int")]
+    #[ts(type = "number | null")]
+    pub finished_at_ms: Option<i64>,
+    pub report: Option<WorkerTaskReport>,
+    pub pending_question: Option<WorkerQuestion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct BotMindListFilesParams {
+    pub bot_id: BotId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct BotMindListFilesResult {
+    pub bot_id: BotId,
+    pub host_node_id: NodeId,
+    pub files: Vec<BotMindFileEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BotMindFileKind {
+    Soul,
+    Memory,
+    Mistakes,
+    Topic,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct BotMindFileEntry {
+    pub path: String,
+    pub kind: BotMindFileKind,
+    #[serde(with = "crate::safe_int")]
+    #[ts(type = "number")]
+    pub size_bytes: u64,
+    pub editable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct BotMindTopicGetParams {
+    pub bot_id: BotId,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct BotMindTopicGetResult {
+    pub bot_id: BotId,
+    pub host_node_id: NodeId,
+    pub path: String,
+    pub content: String,
+    pub truncated: bool,
+    pub editable: bool,
 }

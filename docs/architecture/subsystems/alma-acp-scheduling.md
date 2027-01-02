@@ -44,3 +44,9 @@ stdio 将 usage_update.used 作为 ContextUsage 传给网关，显式零可清�
 - 后台 Worker 的整条无输出哨兵转为空摘要。Bot 和 Worker 的纯哨兵评论保留在本地评论记录中，跳过 steer、本机通知和 Mesh 广播。带正文、带附件和人工评论照常投递。Inbox 的审批、验收和熔断事件沿用业务状态。
 
 [网关回归](../../../crates/hitchd-bin/tests/gateway/alma_scheduling.rs) 通过本地 Node ACP 替身、WebSocket、SQLite、Git 回滚和可注入时钟验证。运行 `cargo test -p hitchd-bin --test gateway alma_scheduling --locked`。
+
+## 会话工具目录
+
+[运行时](../../../crates/hitchd-bin/src/gateway/runtime.rs) 按新 Endpoint 绑定的 Broker 和功能开关准备约 150 token 的目录。Direct 根线程通过 `skill_read(name)` 读取，BotHome 先加载 `skills` 包。SystemPi 只提供会话私有目录，保持临时镜像与工具凭据隔离。子 Worker、探针、只读咨询和无工具的远端单次执行不注入。
+
+实际业务请求发送前才消费待注入目录，斜杠压缩不消费。目录仅出现在模型输入中，保留 UserMessage、历史事件与交接原文。与冻结的 BotMind 同时发送时，按 UTF-8 边界为目录和闭合标签预留空间，合计不超过 10,200 字节。复用热会话不重复注入，重建和 429 切换按新 Endpoint 重算。

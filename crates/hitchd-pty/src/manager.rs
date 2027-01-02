@@ -331,6 +331,9 @@ impl PtySessionManager {
         registry: Arc<NodeAgentRegistry>,
         storage: Arc<Storage>,
     ) -> Self {
+        if hitchd_acp::skills::sweep(&home).is_err() {
+            eprintln!("Session skill cleanup failed");
+        }
         if crate::brief::sweep(&home).is_err() {
             eprintln!("Handoff brief cleanup failed");
         }
@@ -461,7 +464,8 @@ impl PtySessionManager {
                 Some(self.registry.acquire_session(adapter)?)
             }
         };
-        let id = PtySessionId(Uuid::now_v7().to_string());
+        let session_id = Uuid::now_v7();
+        let id = PtySessionId(session_id.to_string());
         let config = self.registry.config();
         let cwd = match request.cwd.as_deref() {
             Some(path) if Path::new(path).is_absolute() => PathBuf::from(path),
@@ -502,9 +506,28 @@ impl PtySessionManager {
                 .map(|text| crate::brief::write(&home, &cwd, &text))
                 .transpose()?;
             let brief_path = brief.as_ref().map(|(_, name)| name.clone());
-            if let Some((path, _)) = &brief {
-                tui_launcher::guide(&mut command, &request.session_kind, path);
-            }
+            let skills = if let PtySessionKind::AgentTuiWorker {
+                adapter,
+                extra_args,
+                ..
+            } = &request.session_kind
+            {
+                let dir = hitchd_acp::skills::session(
+                    &home,
+                    session_id,
+                    *adapter == hitchd_protocol::AdapterKind::Claude,
+                )?;
+                tui_launcher::guide(
+                    &mut command,
+                    adapter,
+                    dir.path(),
+                    brief.as_ref().map(|(p, _)| p.as_ref()),
+                    extra_args,
+                );
+                Some(dir)
+            } else {
+                None
+            };
             let record = PtySessionRecord {
                 pty_id: id.clone(),
                 origin_node_id: request.target_node_id.clone(),
@@ -563,6 +586,7 @@ impl PtySessionManager {
             }
             spawn_blocking(move || {
                 let status = terminal.supervise(process, frames, requests);
+                drop(skills);
                 drop(brief);
                 drop(lease);
                 let mirror = terminal.state.lock().unwrap().mirror.take();

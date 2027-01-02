@@ -472,3 +472,37 @@ async fn p4_windows_wrapper_forwards_cli_identity_help_and_errors() {
     assert_eq!(err["error"]["nextSteps"][0], "hitch skills get");
     assert_eq!(err["error"]["retryable"], false);
 }
+
+#[tokio::test]
+async fn collaboration_skills_offline_and_agent_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("node.local.toml"), "invalid = [").unwrap();
+    for name in [
+        "hitch-bots",
+        "hitch-orchestration",
+        "hitch-rooms",
+        "hitch-cli",
+    ] {
+        let data = result(
+            cli(dir.path(), &["skills", "get", name]).env("HITCH_AGENT_CONTEXT", "1"),
+            0,
+        )
+        .await;
+        assert_eq!(data["name"], name);
+        assert!(
+            data["content"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("name: {name}"))
+        );
+        assert_eq!(data["sha256"].as_str().unwrap().len(), 64);
+    }
+    for op in ["status", "install", "uninstall"] {
+        let denied = result(
+            cli(dir.path(), &["skills", op]).env("HITCH_AGENT_CONTEXT", "1"),
+            1,
+        )
+        .await;
+        assert_eq!(denied["error"]["code"], "AUTH_FAILED");
+    }
+}

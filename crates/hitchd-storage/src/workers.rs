@@ -1,6 +1,8 @@
 //! The mailbox owns the live question. Run reports retain the historical snapshot.
 use crate::{Result, Storage, StorageError, threads::label};
-use hitchd_protocol::{NodeId, ProfileId, ThreadId, WorkerQuestion, WorkerRunId, WorkerRunSummary};
+use hitchd_protocol::{
+    BotWorkerRunItem, NodeId, ProfileId, ThreadId, WorkerQuestion, WorkerRunId, WorkerRunSummary,
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
 
@@ -95,6 +97,70 @@ impl Storage {
             .prepare(&format!("{RUNS} ORDER BY r.updated_at_ms DESC, r.run_id"))?
             .query_and_then([], run_row)?
             .collect()
+    }
+
+    pub fn bot_worker_runs(&self, home: &ThreadId, limit: u32) -> Result<Vec<BotWorkerRunItem>> {
+        let sql = format!(
+            "SELECT run.*, (
+                SELECT e.payload_json FROM thread_events e JOIN threads t USING(thread_id)
+                WHERE e.thread_id = run.thread_id AND t.thread_kind = 'worker_run'
+                  AND e.event_kind = 'user_message' ORDER BY e.seq LIMIT 1
+             ) FROM ({RUNS}) run WHERE run.parent_thread_id = ?1
+             ORDER BY run.updated_at_ms DESC, run.created_at_ms DESC, run.run_id LIMIT ?2"
+        );
+        self.db()?
+            .prepare(&sql)?
+            .query_and_then(params![home.0, limit], |row| {
+                let run = run_row(row)?;
+                let payload = row
+                    .get::<_, Option<String>>(15)?
+                    .map(|json| serde_json::from_str::<Value>(&json))
+                    .transpose()?
+                    .unwrap_or_default();
+                let text = payload
+                    .as_str()
+                    .or_else(|| payload["text"].as_str())
+                    .or_else(|| payload["prompt"].as_str())
+                    .or_else(|| payload["task"].as_str())
+                    .unwrap_or_default();
+                let title = self
+                    .redactor
+                    .redact_diagnostic(text)
+                    .trim()
+                    .chars()
+                    .take(160)
+                    .collect();
+                Ok(BotWorkerRunItem {
+                    run_id: run.run_id,
+                    thread_id: run.thread_id,
+                    title,
+                    node_id: run.node_id,
+                    adapter: run.adapter,
+                    status: run.status,
+                    workspace_path: run
+                        .workspace_path
+                        .map(|path| self.redactor.redact_str(&path)),
+                    created_at_ms: run.created_at_ms,
+                    updated_at_ms: run.updated_at_ms,
+                    finished_at_ms: run.report.as_ref().and_then(|r| r.finished_at_ms),
+                    report: run.report,
+                    pending_question: run.pending_question,
+                })
+            })?
+            .collect()
+    }
+
+    pub fn worker_parent(&self, child: &ThreadId) -> Result<Option<ThreadId>> {
+        Ok(self
+            .db()?
+            .query_row(
+                "SELECT parent_thread_id FROM worker_runs WHERE thread_id = ?1
+             GROUP BY thread_id HAVING count(*) = 1",
+                [&child.0],
+                |row| Ok(row.get::<_, Option<String>>(0)?.map(ThreadId)),
+            )
+            .optional()?
+            .flatten())
     }
 
     fn save_question(

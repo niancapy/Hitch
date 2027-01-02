@@ -13,6 +13,7 @@ pub mod process_cage;
 pub mod quirks;
 pub mod registry;
 pub mod scheduling;
+pub mod skills;
 pub mod stdio_acp;
 mod system_pi;
 pub mod tool_broker;

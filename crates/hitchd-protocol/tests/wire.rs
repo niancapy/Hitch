@@ -594,3 +594,135 @@ fn planning_versions_and_utc_times_are_safe_in_both_directions() {
     goal.updated_at_ms = i64::MAX;
     assert!(to_value(goal).is_err());
 }
+
+#[test]
+fn skill_routes_are_typed_bounded_and_reject_paths() {
+    for method in [
+        "node.skills_status",
+        "node.skills_install",
+        "node.skills_uninstall",
+    ] {
+        for params in [json!({}), json!({"target_node_id":"lab"})] {
+            let wire = json!({"method":method,"params":params});
+            let call = from_value::<RpcCall>(wire.clone()).unwrap();
+            assert_eq!(to_value(call).unwrap(), wire);
+        }
+        assert!(from_value::<RpcCall>(json!({"method":method,"params":{"path":"/tmp"}})).is_err());
+    }
+    let mut p = NodeSkillsChangeParams {
+        target_node_id: Some(NodeId("lab".into())),
+        expected_revision: Some(9_007_199_254_740_991),
+        targets: Some(vec![ExternalSkillTarget::Shared]),
+    };
+    let mut wire = to_value(&p).unwrap();
+    assert_eq!(wire["targets"], json!(["shared"]));
+    p.expected_revision = Some(9_007_199_254_740_992);
+    wire["expected_revision"] = json!(9_007_199_254_740_992_u64);
+    assert!(to_value(p).is_err());
+    assert!(from_value::<NodeSkillsChangeParams>(wire).is_err());
+    for target in ["../shared", "pi", "~/.pi/agent", "/tmp", ""] {
+        assert!(from_value::<NodeSkillsChangeParams>(json!({"targets":[target]})).is_err());
+    }
+}
+
+#[test]
+fn skill_result_revision_is_an_unsigned_safe_integer() {
+    let mut result = NodeSkillsResult {
+        node_id: NodeId("lab".into()),
+        config_revision: 0,
+        targets: vec![],
+    };
+    for valid in [0, 9_007_199_254_740_991] {
+        result.config_revision = valid;
+        let wire = to_value(&result).unwrap();
+        assert_eq!(wire["config_revision"], valid);
+        assert_eq!(from_value::<NodeSkillsResult>(wire).unwrap(), result);
+    }
+    let mut wire = to_value(&result).unwrap();
+    for invalid in [json!(-1), json!(9_007_199_254_740_992_u64), json!(u64::MAX)] {
+        wire["config_revision"] = invalid;
+        assert!(from_value::<NodeSkillsResult>(wire.clone()).is_err());
+    }
+    for invalid in [9_007_199_254_740_992, u64::MAX] {
+        result.config_revision = invalid;
+        assert!(to_value(&result).is_err());
+    }
+}
+
+#[test]
+fn inspector_requests_round_trip() {
+    for wire in [
+        json!({"method":"bot.worker_runs_list","params":{"bot_id":"b","limit":3}}),
+        json!({"method":"bot.mind_list_files","params":{"bot_id":"b"}}),
+        json!({"method":"bot.mind_topic_get","params":{"bot_id":"b","path":"memory/t.md"}}),
+        json!({"method":"workspace.list_dir","params":{"mount_id":"m"}}),
+        json!({"method":"workspace.list_dir","params":{"mount_id":"m","target_node_id":"h","relative_path":"src","limit":10,"include_ignored":true}}),
+        json!({"method":"workspace.read_file","params":{"mount_id":"m","relative_path":"x"}}),
+        json!({"method":"workspace.read_file","params":{"mount_id":"m","relative_path":"x","max_bytes":9,"target_node_id":"h"}}),
+    ] {
+        assert_eq!(
+            to_value(from_value::<RpcCall>(wire.clone()).unwrap()).unwrap(),
+            wire
+        );
+    }
+}
+
+#[test]
+fn inspector_rejects_unscoped_paths_and_bot_target_overrides() {
+    for wire in [
+        json!({"method":"workspace.list_dir","params":{"mount_id":"m","path":"/tmp"}}),
+        json!({"method":"workspace.read_file","params":{"relative_path":"file"}}),
+        json!({"method":"bot.worker_runs_list","params":{"bot_id":"b","target_node_id":"other"}}),
+    ] {
+        assert!(from_value::<RpcCall>(wire).is_err());
+    }
+}
+
+#[test]
+fn inspector_times_and_sizes_require_safe_integers_in_both_directions() {
+    let max = MAX_SAFE_INTEGER as i64;
+    for sign in [-1, 1] {
+        let wire = json!({"run_id":"r","thread_id":"t","node_id":"n","adapter":{"slot":"codex"},
+            "title":"task","workspace_path":null,"status":"completed","report":null,"pending_question":null,
+            "created_at_ms":sign*max,"updated_at_ms":sign*max,"finished_at_ms":sign*max});
+        let run = from_value::<BotWorkerRunItem>(wire.clone()).unwrap();
+        assert_eq!(to_value(&run).unwrap(), wire);
+        for field in ["created_at_ms", "updated_at_ms", "finished_at_ms"] {
+            let mut bad = wire.clone();
+            let mut item = run.clone();
+            let value = sign * (max + 1);
+            bad[field] = json!(value);
+            match field {
+                "created_at_ms" => item.created_at_ms = value,
+                "updated_at_ms" => item.updated_at_ms = value,
+                _ => item.finished_at_ms = Some(value),
+            }
+            assert!(from_value::<BotWorkerRunItem>(bad).is_err());
+            assert!(to_value(item).is_err());
+        }
+    }
+    macro_rules! check_size {
+        ($ty:ty, $data:expr) => {{
+            let mut wire = $data;
+            wire["size_bytes"] = json!(MAX_SAFE_INTEGER);
+            let mut item = from_value::<$ty>(wire.clone()).unwrap();
+            assert_eq!(to_value(&item).unwrap(), wire);
+            item.size_bytes += 1;
+            wire["size_bytes"] = json!(MAX_SAFE_INTEGER + 1);
+            assert!(from_value::<$ty>(wire).is_err());
+            assert!(to_value(item).is_err());
+        }};
+    }
+    check_size!(
+        BotMindFileEntry,
+        json!({"kind":"soul","path":"SOUL.md","editable":true})
+    );
+    check_size!(
+        WorkspaceDirEntry,
+        json!({"kind":"file","name":"x","relative_path":"x","ignored":false})
+    );
+    check_size!(
+        WorkspaceReadFileResult,
+        json!({"mount_id":"m","relative_path":"x","content":"x","truncated":true,"is_binary":false})
+    );
+}

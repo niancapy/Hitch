@@ -97,6 +97,7 @@ const prefs: UiSurfacePreferences = {
 };
 
 const snapshot: NodeSettingsSnapshot = {
+  external_skill_sync: { enabled: false, targets: ["shared"] },
   node_id: "linux-dev",
   display_name: "Linux-DevBox",
   os_arch: "linux-x86_64",

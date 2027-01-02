@@ -36,6 +36,7 @@ pub mod acp_pool;
 mod bot_factory;
 mod bot_owner;
 mod planning;
+mod collaboration;
 mod consult;
 mod discovery;
 mod groups;
@@ -123,6 +124,7 @@ pub struct GatewayState {
     workspaces: runtime::ActiveWorkspaces,
     mesh: mesh::Mesh,
     requests: requests::Requests,
+    worker_hosts: Mutex<std::collections::VecDeque<(ThreadId, hitchd_protocol::NodeId)>>,
     consultations: Mutex<HashMap<ThreadId, consult::Consultation>>,
     bots_enabled: bool,
     bots: hitchd_orchestrator::bot_host::BotHostManager,
@@ -189,6 +191,7 @@ impl GatewayState {
             ssh_bridge: Arc::new(ManagedChild::spawn),
             mesh: mesh::Mesh::open(&home, &hub, redactor.clone())?,
             requests: Default::default(),
+            worker_hosts: Mutex::default(),
             consultations: Mutex::default(),
             bots_enabled: registry.config().bots_enabled(),
             bots,
@@ -268,6 +271,16 @@ impl GatewayServer {
         }
         let state = Arc::new(state);
         state.mesh.bind(&state)?;
+        if state.registry.config().external_skill_sync.enabled {
+            let registry = state.registry.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = registry.external_skills(
+                    hitchd_acp::skills::SkillOperation::Refresh,
+                    None,
+                    None,
+                );
+            });
+        }
         if let Some(workspace) = &state.workspace {
             workspace.bind(Arc::downgrade(&state))?;
         }

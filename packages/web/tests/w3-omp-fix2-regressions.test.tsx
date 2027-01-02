@@ -1,3 +1,4 @@
+import { openTabHandoff } from "./testHelpers";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -49,6 +50,7 @@ afterEach(() => {
 
 function makeSettings(overrides: Partial<NodeSettingsSnapshot> = {}): NodeSettingsSnapshot {
   return {
+    external_skill_sync: { enabled: false, targets: ["shared"] },
     node_id: "local",
     display_name: "MacBook-Pro",
     os_arch: "macOS arm64",
@@ -422,7 +424,7 @@ describe("Item 83 W3-OMP-Fix2 structural regressions (3 P0 + 4 Web P1)", () => {
     expect((screen.getByLabelText("消息") as HTMLTextAreaElement).value).toBe("unsent draft on A");
 
     // Open Handoff dialog and submit handoff to Claude Code (creates thr-hand-b)
-    fireEvent.click(screen.getByRole("button", { name: "换引擎接力" }));
+    await openTabHandoff();
     const dialog = await screen.findByRole("dialog", { name: "换引擎接力" });
     const adapterSelect = within(dialog).getByLabelText("目标引擎") as HTMLSelectElement;
     fireEvent.change(adapterSelect, { target: { value: "claude" } });

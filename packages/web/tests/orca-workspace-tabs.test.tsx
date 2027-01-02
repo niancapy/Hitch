@@ -41,6 +41,7 @@ const baseSlot: NodeAgentSlotConfig = {
 
 function makeSettings(node_id = "local", display_name = "MacBook-Pro"): NodeSettingsSnapshot {
   return {
+    external_skill_sync: { enabled: false, targets: ["shared"] },
     node_id,
     display_name,
     os_arch: "darwin-aarch64",

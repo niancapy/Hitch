@@ -359,6 +359,19 @@ impl GatewayState {
                 .dispatch_owner_bot(call, Some(&route.origin_node_id))
                 .await;
         }
+        if matches!(
+            call,
+            RpcCall::WorkspaceListDir(_)
+                | RpcCall::WorkspaceReadFile(_)
+                | RpcCall::NodeSkillsStatus(_)
+                | RpcCall::NodeSkillsInstall(_)
+                | RpcCall::NodeSkillsUninstall(_)
+        ) {
+            if !(route.is_direct() || route.is_origin_verified()) {
+                return Err(error(403, "Unverified node controller"));
+            }
+            self.require_bot_peer(&route.origin_node_id)?;
+        }
         // Message sync is restricted to the authenticated origin.
         if let RpcCall::GroupSyncSince(p) = call {
             if !(route.is_direct() || route.is_origin_verified()) {
@@ -426,7 +439,7 @@ impl GatewayState {
         self.home.state_sqlite().parent().unwrap().to_owned()
     }
 
-    async fn server_entry(&self, peer: TrustedPeer) -> RemoteDaemonServerEntry {
+    pub(super) async fn server_entry(&self, peer: TrustedPeer) -> RemoteDaemonServerEntry {
         let node_id = peer.peer_node_id;
         let start = Instant::now();
         let call = RpcCall::NodeSettingsGet(NodeTarget {

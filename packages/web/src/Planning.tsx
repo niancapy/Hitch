@@ -1,22 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BotDetails, GroupGetParams } from "@hitch/protocol";
-import { Button, Sheet } from "@hitch/ui-core";
+import { Button } from "@hitch/ui-core";
 import type { Gateway } from "./Bots";
 import { requestId } from "./uuid";
-
-export function PlanningButton({ label, name, children }: { label: string; name: string; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  const trigger = useRef<HTMLButtonElement | null>(null);
-  useEffect(() => {
-    if (!open) trigger.current?.focus();
-  }, [open]);
-  return <>
-    <Button aria-haspopup="dialog" onClick={event => { trigger.current = event.currentTarget; setOpen(true); }}>{label}</Button>
-    {open && <Sheet side="right" title={label + " · " + name} open onOpenChange={setOpen}>
-      <div className="room-drawer planning">{children}</div>
-    </Sheet>}
-  </>;
-}
 
 function failure(cause: unknown) {
   const code = (cause as { code?: number })?.code;

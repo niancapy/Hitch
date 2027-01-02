@@ -634,3 +634,608 @@ async fn expired_consult_notifies_resumed_subscriber() {
     tokio::time::resume();
     expect_subscription_end(&mut ws, &a, &id).await;
 }
+
+async fn inspector_bot(host: &Server) -> Value {
+    ok(
+        &mut host.connect().await,
+        "bot.create",
+        json!({
+            "name":"Inspector", "adapter":{"slot":"codex"}, "soul":"Read code"
+        }),
+    )
+    .await
+}
+
+fn inspector_run(host: &Server, parent: &ThreadId, id: &str, created: i64, updated: i64) {
+    let mut child = host.hub.storage.get_thread(parent).unwrap().unwrap();
+    child.thread_kind = ThreadKind::WorkerRun;
+    child.thread_id = ThreadId(id.into());
+    child.bot_id = None;
+    child.last_seq = 0;
+    let turn = TurnId("task".into());
+    host.hub
+        .storage
+        .create_thread_with_message(
+            &child,
+            &turn,
+            &json!({"text":format!("review password=private_value {}", "界".repeat(190))}),
+        )
+        .unwrap();
+    host.hub
+        .append(
+            &child.thread_id,
+            &turn,
+            ThreadEventKind::UserMessage,
+            &json!({"text":"later"}),
+        )
+        .unwrap();
+    host.hub
+        .storage
+        .upsert_worker_run(&WorkerRunSummary {
+            run_id: WorkerRunId(id.into()),
+            thread_id: child.thread_id,
+            parent_thread_id: Some(parent.clone()),
+            profile_id: None,
+            node_id: NodeId("executor".into()),
+            adapter: child.adapter,
+            depth: 1,
+            status: WorkerRunStatus::Running,
+            workspace_path: None,
+            pending_question: None,
+            report: None,
+            created_at_ms: created,
+            updated_at_ms: updated,
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn inspector_worker_writes_are_rejected_before_any_side_effect() {
+    let host = node_with_tui().await;
+    let mut ws = host.connect().await;
+    let bot = inspector_bot(&host).await;
+    let home = serde_json::from_value(bot["home_thread_id"].clone()).unwrap();
+    inspector_run(&host, &home, "child", 1, 2);
+    for (method, mut params) in [
+        ("thread.steer", json!({"text":"write"})),
+        ("thread.prompt", json!({"text":"write"})),
+        ("thread.cancel", json!({"turn_id":"task"})),
+        ("thread.rollback", json!({"turn_id":"task"})),
+        ("thread.delete", json!({"force":true})),
+        (
+            "thread.set_model",
+            json!({"adapter":{"slot":"codex"},"model":"other"}),
+        ),
+        ("thread.handoff", json!({"target_adapter":{"slot":"codex"}})),
+        ("thread.queue_enqueue", json!({"text":"write"})),
+        ("turn.continuation_cancel", json!({})),
+        (
+            "workspace.submit_review_batch",
+            json!({"turn_id":"task","git_tree_oid":"oid","annotations":[]}),
+        ),
+    ] {
+        params["thread_id"] = json!("child");
+        let response = call(&mut ws, method, params).await;
+        assert_eq!(response["error"]["code"], 403, "{method} {response}");
+    }
+    assert_eq!(
+        subscribe(&mut ws, &ThreadId("child".into()), 0).await.len(),
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inspector_worker_runs_replay_only_from_the_authoritative_home() {
+    let host = node_with_tui().await;
+    let controller = node_with_tui().await;
+    let mut remote = controller.connect().await;
+    mesh::pair(&mut remote, &host).await;
+    let bot = inspector_bot(&host).await;
+    let home = serde_json::from_value(bot["home_thread_id"].clone()).unwrap();
+    for (name, created, updated) in [("first", 1, 12), ("second", 5, 10), ("third", 3, 10)] {
+        inspector_run(&host, &home, name, created, updated);
+    }
+    let mut local = host.connect().await;
+    let other = ok(
+        &mut local,
+        "bot.create",
+        json!({"name":"Other","adapter":{"slot":"codex"}}),
+    )
+    .await;
+    inspector_run(
+        &host,
+        &serde_json::from_value(other["home_thread_id"].clone()).unwrap(),
+        "other",
+        8,
+        20,
+    );
+    for ws in [&mut local, &mut remote] {
+        let page = ok(
+            ws,
+            "bot.worker_runs_list",
+            json!({"bot_id":bot["bot_id"],"limit":2}),
+        )
+        .await;
+        assert_eq!(page["host_node_id"], host.node);
+        assert_eq!(page["bot_id"], bot["bot_id"]);
+        let runs = page["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0]["run_id"], "first");
+        assert_eq!(runs[1]["run_id"], "second");
+        assert_eq!(runs[0]["node_id"], "executor");
+        let title = runs[0]["title"].as_str().unwrap();
+        assert!(title.starts_with("review [REDACTED]"), "{title}");
+        assert_eq!(title.chars().count(), 160);
+        let events = subscribe(ws, &ThreadId("first".into()), 1).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].seq, 2);
+        assert_eq!(events[0].payload["text"], "later");
+    }
+    let child = ThreadId("first".into());
+    host.hub
+        .append(
+            &child,
+            &TurnId("task".into()),
+            ThreadEventKind::AssistantDelta,
+            &json!({"text":"progress"}),
+        )
+        .unwrap();
+    for ws in [&mut local, &mut remote] {
+        let delta = timeout(Duration::from_secs(3), async {
+            loop {
+                let msg = next(ws).await;
+                if msg["method"] == "event.thread_event"
+                    && msg["params"]["event"]["thread_id"] == "first"
+                {
+                    break msg["params"]["event"].clone();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(delta["seq"], 3);
+        assert_eq!(delta["payload"]["text"], "progress");
+    }
+    for method in [
+        "thread.prompt",
+        "thread.steer",
+        "thread.delete",
+        "thread.rollback",
+    ] {
+        let r = call(
+            &mut remote,
+            method,
+            json!({"thread_id":"first","text":"bad","turn_id":"task"}),
+        )
+        .await;
+        assert!(
+            matches!(r["error"]["code"].as_i64(), Some(403 | 404)),
+            "{method} {r}"
+        );
+    }
+    let all = ok(
+        &mut remote,
+        "bot.worker_runs_list",
+        json!({"bot_id":bot["bot_id"]}),
+    )
+    .await;
+    assert_eq!(all["runs"].as_array().unwrap().len(), 3);
+    host.hub
+        .storage
+        .update_thread_target(
+            &ThreadId("first".into()),
+            &NodeId("foreign".into()),
+            &AdapterKind::Codex,
+        )
+        .unwrap();
+    for ws in [&mut local, &mut remote] {
+        let r = call(
+            ws,
+            "thread.subscribe",
+            json!({"thread_id":"first","after_seq":0}),
+        )
+        .await;
+        assert_eq!(r["error"]["code"], 403);
+    }
+    let mut moved = host
+        .hub
+        .storage
+        .get_worker_run(&WorkerRunId("third".into()))
+        .unwrap()
+        .unwrap();
+    moved.parent_thread_id = Some(ThreadId("first".into()));
+    host.hub.storage.upsert_worker_run(&moved).unwrap();
+    for ws in [&mut local, &mut remote] {
+        let r = call(
+            ws,
+            "thread.subscribe",
+            json!({"thread_id":"third","after_seq":0}),
+        )
+        .await;
+        assert!(
+            matches!(r["error"]["code"].as_i64(), Some(403 | 404)),
+            "{r}"
+        );
+    }
+    ok(&mut local, "bot.delete", json!({"bot_id":bot["bot_id"]})).await;
+    for ws in [&mut local, &mut remote] {
+        let r = call(
+            ws,
+            "thread.subscribe",
+            json!({"thread_id":"second","after_seq":0}),
+        )
+        .await;
+        assert!(
+            matches!(r["error"]["code"].as_i64(), Some(403 | 404)),
+            "{r}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inspector_mind_files_are_limited_to_existing_public_documents() {
+    use std::fs;
+    let host = node_with_tui().await;
+    let controller = node_with_tui().await;
+    let mut remote = controller.connect().await;
+    mesh::pair(&mut remote, &host).await;
+    let bot = inspector_bot(&host).await;
+    let id = &bot["bot_id"];
+    let root = host.dir.path().join("mind/bots").join(id.as_str().unwrap());
+    let memory = root.join("memory");
+    fs::create_dir_all(&memory).unwrap();
+    fs::write(root.join("MEMORY.md"), "facts").unwrap();
+    fs::write(root.join("MISTAKES.md"), "history").unwrap();
+    fs::write(memory.join("work.md"), "intro sk-fixture123456").unwrap();
+    fs::write(memory.join("bad.name.md"), "no").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("MEMORY.md"), memory.join("link.md")).unwrap();
+    let mut local = host.connect().await;
+    for ws in [&mut local, &mut remote] {
+        let page = ok(ws, "bot.mind_list_files", json!({"bot_id":id})).await;
+        assert_eq!(page["host_node_id"], host.node);
+        let files = page["files"].as_array().unwrap();
+        assert_eq!(files.len(), 4, "{page}");
+        for (path, kind, editable) in [
+            ("SOUL.md", "soul", true),
+            ("MEMORY.md", "memory", true),
+            ("MISTAKES.md", "mistakes", false),
+            ("memory/work.md", "topic", false),
+        ] {
+            let entry = files.iter().find(|e| e["path"] == path).unwrap();
+            assert_eq!(entry["kind"], kind);
+            assert_eq!(entry["editable"], editable);
+            assert_eq!(
+                entry["size_bytes"],
+                fs::metadata(root.join(path)).unwrap().len()
+            );
+            let doc = ok(ws, "bot.mind_topic_get", json!({"bot_id":id,"path":path})).await;
+            assert_eq!(doc["path"], path);
+            assert_eq!(doc["editable"], editable);
+            assert_eq!(doc["host_node_id"], host.node);
+            assert_eq!(doc["truncated"], false);
+            if kind == "topic" {
+                assert_eq!(doc["content"], "intro [REDACTED]");
+            }
+        }
+        for path in [
+            "../SOUL.md",
+            "memory/../SOUL.md",
+            "memory//work.md",
+            "memory/link.md",
+            "memory/bad.name.md",
+            "memory/CON.md",
+            "memory/mistakes/a.md",
+            ".tombstones.jsonl",
+            "/MEMORY.md",
+        ] {
+            let r = call(ws, "bot.mind_topic_get", json!({"bot_id":id,"path":path})).await;
+            assert!(r.get("error").is_some(), "{path} {r}");
+        }
+    }
+    fs::write(memory.join("big.md"), "界".repeat(50000)).unwrap();
+    let big = ok(
+        &mut local,
+        "bot.mind_topic_get",
+        json!({"bot_id":id,"path":"memory/big.md"}),
+    )
+    .await;
+    assert_eq!(big["truncated"], true);
+    assert_eq!(big["content"].as_str().unwrap().len(), 131070);
+    #[cfg(unix)]
+    {
+        fs::rename(&memory, root.join("hidden")).unwrap();
+        std::os::unix::fs::symlink(root.join("hidden"), &memory).unwrap();
+        let r = call(
+            &mut remote,
+            "bot.mind_topic_get",
+            json!({"bot_id":id,"path":"memory/work.md"}),
+        )
+        .await;
+        assert!(r.get("error").is_some(), "{r}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inspector_workspace_reads_are_mount_scoped_even_without_bots() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let mut config = hitchd_acp::config::NodeLocalConfig::load_or_default(&home).unwrap();
+    config.agents.codex.enabled = true;
+    config.save_atomic(&home).unwrap();
+    let state = GatewayState::open(home)
+        .unwrap()
+        .with_bots_disabled_for_test();
+    let host = Server::bind(dir, state).await;
+    let controller = node_with_tui().await;
+    let mut remote = controller.connect().await;
+    let mut local = host.connect().await;
+    mesh::pair(&mut remote, &host).await;
+    let root = host.dir.path().join("repo");
+    m5::init_git_repo(&root);
+    ok(
+        &mut local,
+        "project.upsert",
+        json!({"project_id":"p","name":"Repo"}),
+    )
+    .await;
+    ok(
+        &mut local,
+        "mount.upsert",
+        json!({"project_id":"p","mount_id":"m","node_id":host.node,
+        "role":"readonly-spec","local_path":root,"strategy_kind":"read_only"}),
+    )
+    .await;
+    fs::create_dir(root.join("src")).unwrap();
+    fs::create_dir(root.join("target")).unwrap();
+    fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+    fs::write(root.join("src/a"), "hi sk-fixture123456").unwrap();
+    fs::write(root.join(".env.local"), "API_KEY=workspace-private-fixture").unwrap();
+    fs::write(root.join("echo"), "echo workspace-private-fixture").unwrap();
+    fs::write(root.join("src/b.log"), "ignored").unwrap();
+    fs::write(root.join("src/c"), "界a").unwrap();
+    fs::write(root.join("nul"), b"x\0y").unwrap();
+    fs::write(root.join("invalid"), [0xff]).unwrap();
+    for name in [".env", "key.pem", "id_rsa.test"] {
+        fs::write(root.join(name), "no").unwrap();
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(host.dir.path(), root.join("escape")).unwrap();
+        std::os::unix::fs::symlink(root.join(".env"), root.join("alias")).unwrap();
+    }
+    for (method, path) in [
+        ("workspace.list_dir", "src"),
+        ("workspace.read_file", "src/a"),
+    ] {
+        let reply = call(
+            &mut local,
+            method,
+            json!({"mount_id":"m","relative_path":path,"target_node_id":""}),
+        )
+        .await;
+        assert_eq!(reply["error"]["code"], 404, "{method}");
+    }
+    for (ws, remote) in [(&mut local, false), (&mut remote, true)] {
+        let mut p = json!({"mount_id":"m","limit":1});
+        if remote {
+            p["target_node_id"] = json!(host.node);
+        }
+        let page = ok(ws, "workspace.list_dir", p.clone()).await;
+        assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(page["entries"][0]["name"], "src");
+        assert_eq!(page["entries"][0]["kind"], "dir");
+        assert_eq!(page["truncated"], true);
+        p["limit"] = json!(1000);
+        let page = ok(ws, "workspace.list_dir", p.clone()).await;
+        let entries = page["entries"].as_array().unwrap();
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e["name"] == "target" || e["name"] == ".git")
+        );
+        #[cfg(unix)]
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["name"] == "escape" && e["kind"] == "symlink")
+        );
+        p["relative_path"] = json!("src");
+        let page = ok(ws, "workspace.list_dir", p.clone()).await;
+        assert_eq!(page["entries"].as_array().unwrap().len(), 2);
+        p["include_ignored"] = json!(true);
+        let page = ok(ws, "workspace.list_dir", p.clone()).await;
+        assert_eq!(
+            page["entries"][1],
+            json!({"name":"b.log","relative_path":"src/b.log","kind":"file","ignored":true,"size_bytes":7})
+        );
+        assert_eq!(page["truncated"], false);
+        p.as_object_mut().unwrap().remove("limit");
+        p.as_object_mut().unwrap().remove("include_ignored");
+        for path in ["../repo", "/tmp", "C:/work", "..\\repo", ".git", "escape"] {
+            p["relative_path"] = json!(path);
+            assert!(
+                call(ws, "workspace.list_dir", p.clone())
+                    .await
+                    .get("error")
+                    .is_some(),
+                "{path}"
+            );
+        }
+        for path in [
+            "src",
+            "../repo/README.md",
+            "/tmp/x",
+            ".git/config",
+            "escape/repo/README.md",
+            "alias",
+            ".env",
+            "key.pem",
+            "id_rsa.test",
+        ] {
+            p["relative_path"] = json!(path);
+            let r = call(ws, "workspace.read_file", p.clone()).await;
+            assert!(
+                matches!(r["error"]["code"].as_i64(), Some(403 | -32602 | 404)),
+                "{path} {r}"
+            );
+        }
+        for path in ["nul", "invalid"] {
+            p["relative_path"] = json!(path);
+            let r = ok(ws, "workspace.read_file", p.clone()).await;
+            assert_eq!(r["is_binary"], true);
+            assert_eq!(r["content"], "");
+        }
+        p["relative_path"] = json!("echo");
+        let r = ok(ws, "workspace.read_file", p.clone()).await;
+        assert_eq!(r["content"], "echo [REDACTED]");
+        p["relative_path"] = json!("src/a");
+        let r = ok(ws, "workspace.read_file", p.clone()).await;
+        assert_eq!(r["content"], "hi [REDACTED]");
+        assert_eq!(r["is_binary"], false);
+        assert_eq!(r["truncated"], false);
+        p["max_bytes"] = json!(6);
+        let r = ok(ws, "workspace.read_file", p.clone()).await;
+        assert_eq!(r["truncated"], true);
+        assert!(!r["content"].as_str().unwrap().contains("sk-"));
+        p["relative_path"] = json!("src/c");
+        p["max_bytes"] = json!(2);
+        let r = ok(ws, "workspace.read_file", p.clone()).await;
+        assert_eq!(
+            r,
+            json!({"mount_id":"m","relative_path":"src/c","size_bytes":4,"content":"","truncated":true,"is_binary":false})
+        );
+        p["mount_id"] = json!("missing");
+        assert!(
+            call(ws, "workspace.read_file", p)
+                .await
+                .get("error")
+                .is_some()
+        );
+    }
+    revoke(&host, &controller);
+    for (method, path) in [
+        ("workspace.read_file", "README.md"),
+        ("workspace.list_dir", "src"),
+    ] {
+        let r = call(
+            &mut remote,
+            method,
+            json!({"target_node_id":host.node,"mount_id":"m","relative_path":path}),
+        )
+        .await;
+        assert_eq!(r["error"]["code"], 403, "{method} {r}");
+    }
+}
+
+#[tokio::test]
+async fn inspector_worker_page_limits_preserve_legacy_runs_without_events() {
+    let host = node_with_tui().await;
+    let bot = inspector_bot(&host).await;
+    let home = serde_json::from_value(bot["home_thread_id"].clone()).unwrap();
+    inspector_run(&host, &home, "new", 210, 210);
+    let db = &host.hub.storage;
+    let mut run = db
+        .get_worker_run(&WorkerRunId("new".into()))
+        .unwrap()
+        .unwrap();
+    for i in 1..=200 {
+        run.thread_id = ThreadId(format!("old-{i}"));
+        run.run_id = WorkerRunId(format!("old-{i}"));
+        run.created_at_ms = i;
+        run.updated_at_ms = i;
+        db.upsert_worker_run(&run).unwrap();
+    }
+    let mut ws = host.connect().await;
+    let mut params = json!({"bot_id":bot["bot_id"]});
+    let page = ok(&mut ws, "bot.worker_runs_list", params.clone()).await;
+    assert_eq!(page["runs"].as_array().unwrap().len(), 50);
+    assert_eq!(page["runs"][1]["title"], "");
+    params["limit"] = json!(500);
+    let page = ok(&mut ws, "bot.worker_runs_list", params).await;
+    assert_eq!(page["runs"].as_array().unwrap().len(), 200);
+    assert_eq!(page["runs"][199]["run_id"], "old-2");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inspector_worker_hints_reject_reserved_ids() {
+    let host = node_with_tui().await;
+    let controller = node_with_tui().await;
+    let mut ws = controller.connect().await;
+    mesh::pair(&mut ws, &host).await;
+    let bot = inspector_bot(&host).await;
+    let home = serde_json::from_value(bot["home_thread_id"].clone()).unwrap();
+    inspector_run(&host, &home, "child", 1, 2);
+    let mut run = host
+        .hub
+        .storage
+        .get_worker_run(&WorkerRunId("child".into()))
+        .unwrap()
+        .unwrap();
+    for id in ["chat_forged", "home_x", "consult_x", "room_seat_x", ""] {
+        run.thread_id = ThreadId(id.into());
+        host.hub.storage.upsert_worker_run(&run).unwrap();
+        let reply = call(
+            &mut ws,
+            "bot.worker_runs_list",
+            json!({"bot_id":bot["bot_id"]}),
+        )
+        .await;
+        assert_eq!(reply["error"]["code"], 403, "accepted {id:?}");
+    }
+    let reply = call(
+        &mut ws,
+        "thread.subscribe",
+        json!({"thread_id":"chat_forged","after_seq":0}),
+    )
+    .await;
+    assert_eq!(reply["error"]["code"], 404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inspector_worker_hints_stay_with_paired_host_until_revoked() {
+    let controller = node_with_tui().await;
+    let first = node_with_tui().await;
+    let second = node_with_tui().await;
+    let mut ws = controller.connect().await;
+    let child = ThreadId("shared".into());
+    let mut bots = vec![];
+    for (host, name) in [(&first, "First"), (&second, "Second")] {
+        mesh::pair(&mut ws, host).await;
+        let bot = ok(
+            &mut ws,
+            "bot.create",
+            json!({"name":name,"target_node_id":host.node}),
+        )
+        .await;
+        let home = serde_json::from_value(bot["home_thread_id"].clone()).unwrap();
+        inspector_run(host, &home, &child.0, 1, 2);
+        host.hub
+            .append(
+                &child,
+                &TurnId("task".into()),
+                ThreadEventKind::AssistantDelta,
+                &json!({"text":name}),
+            )
+            .unwrap();
+        bots.push(json!({"bot_id":bot["bot_id"]}));
+    }
+    ok(&mut ws, "bot.worker_runs_list", bots[0].clone()).await;
+    let conflict = call(&mut ws, "bot.worker_runs_list", bots[1].clone()).await;
+    let events = subscribe(&mut ws, &child, 2).await;
+    assert_eq!(events[0].payload["text"], "First");
+    assert_eq!(conflict["error"]["code"], 403);
+    revoke(&controller, &first);
+    expect_subscription_end(&mut ws, &first, &child).await;
+    let reply = call(
+        &mut ws,
+        "thread.subscribe",
+        json!({"thread_id":child,"after_seq":0}),
+    )
+    .await;
+    assert_eq!(reply["error"]["code"], 403);
+    ok(&mut ws, "bot.worker_runs_list", bots[1].clone()).await;
+    let events = subscribe(&mut ws, &child, 2).await;
+    assert_eq!(events[0].payload["text"], "Second");
+}

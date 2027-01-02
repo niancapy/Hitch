@@ -37,6 +37,7 @@ const baseSlot: NodeAgentSlotConfig = {
 
 function makeSettings(overrides: Partial<NodeSettingsSnapshot> = {}): NodeSettingsSnapshot {
   return {
+    external_skill_sync: { enabled: false, targets: ["shared"] },
     node_id: "local",
     display_name: "DevHost",
     os_arch: "windows-x86_64",
@@ -380,6 +381,7 @@ describe("Item 69 Package 3 (dogfood-web-ux) end-to-end web flows", () => {
     expect(settingsPage.textContent).not.toContain("设备原生");
     expect(settingsPage.textContent).toContain("就绪");
     expect(settingsPage.textContent).toContain("健康");
+    expect(settingsPage.textContent).not.toContain(".pi/agent");
   });
 
   it("P1-1 & P1-7: Composer workspace capsule passes workspace_path to thread.create, wires capability models, and allows effort without model", async () => {

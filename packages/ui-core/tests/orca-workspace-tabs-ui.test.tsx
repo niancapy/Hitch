@@ -15,6 +15,7 @@ afterEach(() => {
 });
 
 const baseSnapshot: NodeSettingsSnapshot = {
+  external_skill_sync: { enabled: false, targets: ["shared"] },
   node_id: "node-local",
   display_name: "MacBook Pro",
   os_arch: "darwin-aarch64",

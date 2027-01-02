@@ -56,8 +56,12 @@ function notifyDesktop({ request_id, thread_id, tool_name }: PermissionRequest) 
   }
 }
 
+function isProposal(item: InboxItem): item is ProposalItem {
+  return item.kind === "bot_draft_confirm" || item.kind === "takeover_confirm" || item.kind === "decision_gate";
+}
+
 export function isWorkspaceThread(thread: ThreadSummary): boolean {
-  return thread.thread_kind !== "bot_home" && !thread.bot_id;
+  return thread.thread_kind !== "bot_home" && thread.thread_kind !== "worker_run" && !thread.bot_id;
 }
 
 function modelChangeAdapter({ thread_id, payload }: ThreadEvent): AdapterKind | undefined {
@@ -813,7 +817,7 @@ export function useGateway(
   }
 
   function applyProposal(item: InboxItem, pending: boolean) {
-    if (item.kind !== "bot_draft_confirm" || !acceptingProposals.current) return;
+    if (!isProposal(item) || !acceptingProposals.current) return;
     const id = item.proposal_id;
     proposalOverlay.current?.set(id, pending ? item : null);
     setInboxAlerts(rows => {
@@ -1378,6 +1382,14 @@ export function useGateway(
       return payload.config_revision;
     }
     return undefined;
+  }
+
+  async function nodeSkills(action: "status" | "install" | "uninstall") {
+    if (!settings || settingsIdRef.current !== settings.node_id) throw new Error("请先选择设备");
+    const target_node_id = settings.node_id;
+    if (action === "status") return client.nodeSkillsStatus({ target_node_id });
+    const params = { target_node_id, expected_revision: settings.config_revision, targets: settings.external_skill_sync.targets };
+    return action === "install" ? client.nodeSkillsInstall(params) : client.nodeSkillsUninstall(params);
   }
 
   function updateSettings(node: NodeSettingsSnapshot, config?: BuiltinPiProvidersSnapshot) {
@@ -2238,7 +2250,7 @@ export function useGateway(
     proposalOverlay.current = overlay;
     void client.inboxListProposals().then(items => {
       if (proposalOverlay.current !== overlay) return;
-      const pending = items.filter(item => item.kind === "bot_draft_confirm");
+      const pending = items.filter(isProposal);
       setInboxAlerts([...pending.filter(item => !overlay.has(item.proposal_id)),
         ...Array.from(overlay.values()).filter(item => item !== null)]);
     }).catch(error => { if (proposalOverlay.current === overlay) report(error); })
@@ -2414,7 +2426,7 @@ export function useGateway(
     snapshot, loadNode, prepareNodeLoad, setDesiredNode, getCommittedNodeId, nodes, online, local, hosts, getLatestHosts: () => latestHostsRef.current, refreshHosts,
     setSshTransport, configureRelay, inviteRelay, pairRelay, revokeRelay,
     bootstrap, connect,
-    settings, settingsId, providers, setProviders, updateProviders, selectSettings, updateSettings, applyAgentProbes,
+    settings, settingsId, providers, setProviders, updateProviders, selectSettings, updateSettings, nodeSkills, applyAgentProbes,
     capabilitiesByNode, degradedCapabilitiesByNode, clearDegradedCapabilities, loadNodeCapabilities, getCapabilitiesConfigSig,
     loadingCapabilities, snapshotsByNode, loadProfileNode,
     selfUpgrade, upgradeResults, upgradeErrors, upgradingNodeId,

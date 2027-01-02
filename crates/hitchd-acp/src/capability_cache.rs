@@ -404,21 +404,21 @@ impl Sha256 {
     }
 }
 
+pub(crate) fn sha256_hex(input: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(input);
+    let digest = h.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sha256_hex(input: &[u8]) -> String {
-        let mut h = Sha256::new();
-        h.update(input);
-        let digest = h.finalize();
-        let mut out = String::with_capacity(64);
-        for byte in digest {
-            use std::fmt::Write;
-            let _ = write!(&mut out, "{byte:02x}");
-        }
-        out
-    }
 
     #[test]
     fn sha256_matches_nist_fips_180_4_vectors() {

@@ -1,16 +1,21 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
-import type { BotDetails, BotRoutineActionParams } from "@hitch/protocol";
+import type { BotDetails, BotRoutineActionParams, BotWorkerRunItem } from "@hitch/protocol";
 import {
   adapterDisplayName, adapterKey, Button, type ContextMenuEntry, Dialog, IconMoreHorizontal, IconPlus,
-  IconRefresh, Input, ModelEffortFields, Textarea,
+  ContextInspector, Input, ModelEffortFields, Textarea, IconRefresh, Switch, ProposalCard, ThreadApprovalBar, type ThreadApprovalBarProps,
 } from "@hitch/ui-core";
 import type { useGateway } from "./useGateway";
 import { BotChat, type BotConversation } from "./BotChat";
-import { BotMind } from "./BotMind";
+import { BotMind, type MindDraft } from "./BotMind";
+import { Files, House, MessagesSquare, Settings, Trash2 } from "lucide-react";
+import { useChatInspector, useEditorMounted } from "./useChatInspector";
+import { BotRoutines } from "./BotRoutines";
+import { BotBindings } from "./BotBindings";
+import { BotWorkers } from "./BotWorkers";
 
 export type Gateway = ReturnType<typeof useGateway>;
 type MenuEvent = MouseEvent | KeyboardEvent;
-type BotDialog = { kind: "create" } | { kind: "edit" | "delete" | "mind"; id: string };
+type BotDialog = { kind: "create" } | { kind: "delete"; id: string };
 
 export function hostIdentity(gateway: Gateway, hostId: string) {
   const host = gateway.nodes.find(node => node.id === hostId);
@@ -21,16 +26,26 @@ export function hostIdentity(gateway: Gateway, hostId: string) {
   return { online, hostLabel: label + (online ? " · 在线" : reachable ? " · 未确认" : " · 离线") };
 }
 
-export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: boolean) => void,
+export function useBotViews(gateway: Gateway,
+  approvals: Pick<ThreadApprovalBarProps, "drafts" | "onDraft" | "onResolve" | "pendingRequestIds">, active: boolean, navigate: (open: boolean) => void,
   openMenu: (e: MenuEvent, items: ContextMenuEntry[], label: string, target: { botId: string }) => void) {
   const [conversations, setConversations] = useState(new Map<string, BotConversation>());
   const [selected, setSelected] = useState("");
+  const panel = useChatInspector(active, "home");
+  const [worker, setWorker] = useState<BotWorkerRunItem>();
+  const [file, setFile] = useState("soul_md");
+  const mindDrafts = useRef(new Map<string, MindDraft>());
   const [dialog, setDialog] = useState<BotDialog>();
   const { bots, botsEnabled, botsReady, client, busy, applyBot, requireHost } = gateway;
   const current = bots.find(bot => bot.bot_id === selected);
   const target = dialog && "id" in dialog ? bots.find(bot => bot.bot_id === dialog.id) : undefined;
   const close = () => setDialog(undefined);
   const open = (id: string) => {
+    if (id !== selected) {
+      panel.setTab("home");
+      setFile("soul_md");
+    }
+    setWorker(undefined);
     setSelected(id);
     navigate(true);
   };
@@ -45,6 +60,7 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
   useLayoutEffect(() => {
     const live = new Set(botsEnabled ? bots.map(row => row.bot_id) : []);
     liveBotIds.current = live;
+    for (const id of mindDrafts.current.keys()) if (!live.has(id)) mindDrafts.current.delete(id);
     for (const [id, run] of routineRuns.current) if (!live.has(run.bot)) routineRuns.current.delete(id);
     setConversations(previous => {
       if (Array.from(previous.keys()).every(id => live.has(id))) return previous;
@@ -60,6 +76,11 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
     });
   }
 
+  function inspect(id: string, tab: string) {
+    if (!active || id !== selected) open(id);
+    panel.show(tab);
+  }
+
   function menu(event: MenuEvent, bot: BotDetails) {
     openMenu(event, [], "Bot · " + bot.name + " 菜单", { botId: bot.bot_id });
   }
@@ -72,23 +93,24 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
     return [
       { type: "item", id: "dm", label: "打开对话", onSelect: select(() => open(id)) },
       { type: "item", id: "wake", label: bot.sleep_status === "awake" ? "休眠" : "唤醒", disabled, onSelect: select(() => toggle(bot)) },
-      { type: "item", id: "edit", label: "编辑设置", onSelect: select(() => setDialog({ kind: "edit", id })) },
-      { type: "item", id: "mind", label: "SOUL 与记忆", onSelect: select(() => setDialog({ kind: "mind", id })) },
+      { type: "item", id: "edit", label: "编辑设置", onSelect: select(() => inspect(id, "settings")) },
+      { type: "item", id: "mind", label: "SOUL 与记忆", onSelect: select(() => inspect(id, "files")) },
       { type: "separator" },
       { type: "item", id: "delete", label: "删除 Bot", disabled, danger: true, onSelect: select(() => setDialog({ kind: "delete", id })) },
     ];
   }
 
-  if (!botsEnabled) return {};
+  if (!botsEnabled) return null;
+  const actions = <>
+    <button type="button" aria-label="刷新 Bots" title="刷新 Bots"
+      disabled={!botsReady} onClick={() => gateway.refreshBots(true)}><IconRefresh size={13} /></button>
+    <button type="button" data-close-sidebar disabled={!botsReady} aria-label="新建 Bot" title="新建 Bot"
+      onClick={() => setDialog({ kind: "create" })}><IconPlus size={15} /></button>
+  </>;
+  const preview = bots.map(bot => <button type="button" key={bot.bot_id} title={bot.name} data-close-sidebar
+    aria-label={"打开对话 " + bot.name} aria-current={active && selected === bot.bot_id}
+    onClick={() => open(bot.bot_id)}>{Array.from(bot.name)[0]}</button>);
   const sidebar = <section className="bot-list" aria-label="Bots 列表">
-    <div className="orca-section-bar">
-      <strong>Bots</strong>
-      <button type="button" className="ml-auto" aria-label="刷新 Bots" title="刷新 Bots"
-        disabled={!botsReady} onClick={() => gateway.refreshBots(true)}><IconRefresh size={13} /></button>
-      <button type="button" data-close-sidebar disabled={!botsReady} onClick={() => setDialog({ kind: "create" })}>
-        <IconPlus size={13} />新建 Bot
-      </button>
-    </div>
     {gateway.botsError && <p role="alert">{gateway.botsError}</p>}
     {bots.map(bot => {
       const { hostLabel, online } = hostIdentity(gateway, bot.host_node_id);
@@ -109,15 +131,11 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
     })}
   </section>;
 
-  const online = target && hostIdentity(gateway, target.host_node_id).online;
-  const modal = dialog?.kind === "mind" && target
-    ? <BotMind key={target.bot_id} bot={target} gateway={gateway} online={!!online} close={close} />
-    : dialog?.kind === "delete" && target
-      ? <DeleteBot bot={target} gateway={gateway} online={!!online} close={close} />
-      : (dialog?.kind === "create" || (dialog?.kind === "edit" && target)) &&
-        <BotForm key={target?.bot_id} bot={target} gateway={gateway} close={close} open={open} />;
+  const modal = dialog?.kind === "delete" && target
+    ? <DeleteBot bot={target} gateway={gateway} online={hostIdentity(gateway, target.host_node_id).online} close={close} />
+    : dialog?.kind === "create" && <BotForm gateway={gateway} close={close} open={open} />;
   const chat = active && current && <BotChat key={"chat/" + current.bot_id} bot={current} gateway={gateway}
-    routineRuns={routineRuns.current}
+    worker={worker} back={() => setWorker(undefined)} show={panel.show}
     conversation={conversations.get(selected)} update={(patch, settledId) => {
       if (!liveBotIds.current.has(selected)) return;
       setConversations(previous => {
@@ -127,8 +145,72 @@ export function useBotViews(gateway: Gateway, active: boolean, navigate: (open: 
       });
     }}
     {...hostIdentity(gateway, current.host_node_id)} onToggle={() => toggle(current)}
-    onMind={() => setDialog({ kind: "mind", id: current.bot_id })} />;
-  return { sidebar, modal, chat, menuItems };
+    />;
+  if (!current || !active) return { sidebar, actions, preview, modal, chat, menuItems, ...panel, inspector: null };
+  const { online, hostLabel } = hostIdentity(gateway, current.host_node_id);
+  const settings = panel.tab === "settings";
+  const proposals = gateway.inboxAlerts.filter(item =>
+    (item.kind === "bot_draft_confirm" ? item.proposer_bot_id : item.bot_id) === selected);
+  const requests = gateway.requests.filter(row => row.thread_id === current.home_thread_id && row.node_id === current.host_node_id);
+  const pending = requests.length + proposals.length;
+  const content = <ContextInspector key={selected} tabs={[
+    { id: "home", label: "主页", icon: <House size={15} />, badge: pending || undefined },
+    { id: "chat", label: "聊天", icon: <MessagesSquare size={15} /> },
+    { id: "files", label: "文件", icon: <Files size={15} /> },
+  ]} activeTab={settings ? "home" : panel.tab} onSelectTab={panel.setTab} onClose={panel.close}
+    subHeader={settings ? { parentLabel: current.name, title: "设置", onBack: () => panel.setTab("home") } : undefined}>
+    <div className="bot-inspector">
+      {(settings || panel.tab === "home") && <>
+        <div className="inspector-group"><div className="inspector-card">
+          <div className="inspector-row">
+            <span className="bot-avatar">{Array.from(current.name)[0]}</span>
+            <div className="grow"><strong>{current.name}</strong><small>@{current.slug || current.bot_id}</small>
+              <p>{settings ? current.description : hostLabel}</p></div>
+          </div>
+        </div></div>
+        {settings ? <>
+          <section className="inspector-group"><h2>智能体</h2>
+            <BotForm bot={current} gateway={gateway} close={() => panel.setTab("home")} open={open} />
+            <div className="inspector-card"><label className="inspector-row">运行状态
+              <Switch aria-label="运行状态" disabled={busy || !online} checked={current.sleep_status === "awake"} onCheckedChange={() => toggle(current)} />
+            </label></div>
+          </section>
+          <BotBindings gateway={gateway} bot={current} online={online} />
+        </> : <section className="inspector-group"><h2>待处理 · {pending}</h2>
+          {!pending && <p>暂无事项需要你</p>}
+          {!!requests.length && <ThreadApprovalBar requests={requests} adapter={current.default_adapter ?? undefined}
+            busy={!online || busy} {...approvals} />}
+          {proposals.map(item => <ProposalCard key={item.proposal_id} item={item} onResolve={gateway.resolveProposal} busy={busy} />)}
+        </section>}
+        <section className="inspector-group"><h2>计划</h2>
+          <div className="room-drawer planning"><BotRoutines bot={current} gateway={gateway} online={online}
+            runs={routineRuns.current} onManage={settings ? () => panel.setTab("home") : undefined} /></div>
+        </section>
+        {settings && <>
+          <section className="inspector-group"><h2>灵魂与记忆</h2>
+            <div className="inspector-card">
+              {Object.entries({ soul_md: "SOUL.md", memory_md: "MEMORY.md", search: "检索与遗忘", history: "修订历史" })
+                .map(([key, name]) => <button key={key} type="button" className="inspector-row"
+                  onClick={() => { setFile(key); panel.setTab("files"); }}>{name}<span>›</span></button>)}
+            </div>
+          </section>
+          <button type="button" className="inspector-danger-btn" disabled={!online || busy}
+            onClick={() => setDialog({ kind: "delete", id: selected })}><Trash2 size={15} />删除 Bot…</button>
+        </>}
+      </>}
+      {panel.tab === "chat" && <BotWorkers bot={current} gateway={gateway} online={online} setWorker={setWorker} onSelect={() => {
+        if (window.matchMedia("(max-width: 1000px)").matches) panel.close();
+      }} />}
+      {panel.tab === "files" && <BotMind bot={current} gateway={gateway} online={online} file={file}
+        drafts={mindDrafts.current} close={panel.close} />}
+    </div>
+  </ContextInspector>;
+  const inspector = <div className="bot-context" onKeyDown={panel.onKeyDown}>
+    {content}
+    {!settings && <button type="button" className="bot-settings-button" aria-label="Bot 设置" title="Bot 设置"
+      onClick={() => panel.setTab("settings")}><Settings size={15} /></button>}
+  </div>;
+  return { sidebar, actions, preview, modal, chat, menuItems, ...panel, inspector };
 }
 
 function DeleteBot({ bot, gateway, online, close }: {
@@ -170,6 +252,9 @@ function BotForm({ bot: initial, gateway, close, open }: {
   const handle = slug ?? (name.toLowerCase().match(/[a-z0-9]+/g)?.join("-").slice(0, 64) || (name.trim() ? fallback : ""));
   const originalSlot = bot?.default_adapter ? adapterKey(bot.default_adapter) : "";
   const [slot, setSlot] = useState(originalSlot);
+  const mounted = useEditorMounted();
+  const [initialVisible] = useState(() => bot ? Array.from(new Set([host, ...bot.visible_nodes])) : []);
+  const [visible, setVisible] = useState(initialVisible);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const online = gateway.botsReady && !gateway.unconfirmed.has(host) && gateway.nodes.some(n => n.id === host && n.online);
@@ -196,6 +281,7 @@ function BotForm({ bot: initial, gateway, close, open }: {
       const result = bot
         ? await gateway.client.botUpdate({
           bot: bot.bot_id,
+          visible_nodes: visible.length === initialVisible.length && visible.every(id => initialVisible.includes(id)) ? undefined : visible,
           name: name.trim() === bot.name ? undefined : name.trim(),
           description: description === bot.description ? undefined : description,
           adapter: key === originalSlot ? undefined : adapter,
@@ -206,17 +292,20 @@ function BotForm({ bot: initial, gateway, close, open }: {
           model: model || undefined, effort: effort || undefined, soul: soul.trim() ? soul : undefined });
       if ("proposal_id" in result) throw new Error("创建已转为提案，请在审批中处理。");
       gateway.applyBot(result);
+      if (!mounted.current) return;
       close();
       if (!bot) open(result.bot_id);
     } catch (cause) {
-      setError(/secret/i.test(String(cause)) ? "检测到敏感信息，请移除密钥再提交。" : String(cause));
+      const message = /secret/i.test(String(cause)) ? "检测到敏感信息，请移除密钥再提交。" : String(cause);
+      if (!mounted.current) return gateway.setError(message);
+      setError(message);
       setSaving(false);
     }
   }
 
-  return <Dialog title={bot ? "编辑 Bot" : "新建 Bot"} open onOpenChange={() => { if (!saving) close(); }}>
+  const form = (
     <form className="bot-form" onSubmit={e => { e.preventDefault(); void save(e.currentTarget); }}>
-      <fieldset disabled={saving}>
+      <fieldset className={bot ? "inspector-card" : undefined} disabled={saving}>
         <label>名称<Input required value={name} onChange={e => setName(e.target.value)} /></label>
         <label>@slug<Input disabled={!!bot} maxLength={64} value={handle}
           onChange={e => setSlug(e.target.value.toLowerCase().replace(/^@/, ""))} /></label>
@@ -242,6 +331,13 @@ function BotForm({ bot: initial, gateway, close, open }: {
           online={online} capabilitiesByNode={gateway.capabilitiesByNode}
           degradedCapabilitiesByNode={gateway.degradedCapabilitiesByNode} loadingCapabilities={gateway.loadingCapabilities}
           onLoadCapabilities={gateway.loadNodeCapabilities} onRefreshCapabilities={id => gateway.loadNodeCapabilities(id, true)} />}
+        {bot && <div>可见设备范围
+          {Array.from(new Set([...gateway.nodes.map(node => node.id), ...initialVisible])).map(id => <label className="row" key={id}>
+            <input type="checkbox" disabled={id === host} checked={visible.includes(id)} onChange={e =>
+              setVisible(e.target.checked ? [...visible, id] : visible.filter(value => value !== id))} />
+            {gateway.nodes.find(node => node.id === id)?.name ?? id}
+          </label>)}
+        </div>}
         {!bot && <label className="col-span-full">初始 SOUL.md<Textarea name="soul" rows={4} placeholder="可选，描述角色和工作习惯" /></label>}
       </fieldset>
       {!online ? <p role="alert">宿主设备离线或状态未确认，暂时无法提交。<Button onClick={() => gateway.refreshBots(true)}>刷新设备</Button></p> : !snapshot
@@ -253,5 +349,6 @@ function BotForm({ bot: initial, gateway, close, open }: {
         <Button type="submit" className="primary" disabled={disabled}>{bot ? "保存设置" : "创建 Bot"}</Button>
       </div>
     </form>
-  </Dialog>;
+  );
+  return bot ? form : <Dialog title="新建 Bot" open onOpenChange={() => { if (!saving) close(); }}>{form}</Dialog>;
 }

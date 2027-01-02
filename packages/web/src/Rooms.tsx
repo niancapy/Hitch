@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import type { RoomRecord } from "@hitch/protocol";
-import { Button, type ContextMenuEntry, IconMoreHorizontal, IconPlus, IconRefresh } from "@hitch/ui-core";
+import { ListChecks, Settings, Users, UsersRound } from "lucide-react";
+import { RoomGoals } from "./RoomGoals";
+import { useChatInspector } from "./useChatInspector";
+import { ContextInspector, Button, type ContextMenuEntry, IconMoreHorizontal, IconPlus, IconRefresh } from "@hitch/ui-core";
 import type { Gateway } from "./Bots";
 import { RoomChat, type RoomDraft } from "./RoomChat";
 import { RoomDialog, type RoomAction } from "./RoomDialog";
@@ -90,6 +93,7 @@ function useRooms({ client, botsEnabled, botsReady, roomEvents, reconnectEpoch, 
 export function useRoomViews(gateway: Gateway, active: boolean, navigate: (open: boolean) => void,
   openMenu: (event: MouseEvent | KeyboardEvent, items: ContextMenuEntry[], label: string, target: { roomId: string }) => void) {
   const [selected, setSelected] = useState("");
+  const panel = useChatInspector(active, "goals");
   const [dialog, setDialog] = useState<{ kind: RoomAction; id?: string }>();
   const [drafts, setDrafts] = useState(new Map<string, RoomDraft>());
   const { botsEnabled, botsReady, client } = gateway;
@@ -97,7 +101,12 @@ export function useRoomViews(gateway: Gateway, active: boolean, navigate: (open:
   const current = rooms.get(selected);
   const target = dialog?.id ? rooms.get(dialog.id) : undefined;
   const close = () => setDialog(undefined);
+  function inspect(id: string, tab: string) {
+    if (!active || id !== selected) open(id);
+    panel.show(tab);
+  }
   function open(id: string) {
+    if (id !== selected) panel.setTab("goals");
     setSelected(id);
     navigate(true);
   }
@@ -123,26 +132,29 @@ export function useRoomViews(gateway: Gateway, active: boolean, navigate: (open:
       { type: "item", id: "open", label: "打开群聊", onSelect: select(() => open(id)) },
       { type: "item", id: "pause", label: room.paused ? "恢复" : "暂停", disabled: !botsReady || gateway.busy,
         onSelect: select(() => toggle(room)) },
-      { type: "item", id: "edit", label: "编辑群设置", onSelect: select(() => setDialog({ kind: "edit", id })) },
-      { type: "item", id: "members", label: "成员管理", onSelect: select(() => setDialog({ kind: "members", id })) },
+      { type: "item", id: "edit", label: "编辑群设置", onSelect: select(() => inspect(id, "edit")) },
+      { type: "item", id: "members", label: "成员管理", onSelect: select(() => inspect(id, "members")) },
       { type: "separator" },
       { type: "item", id: "delete", label: "删除群组", danger: true, disabled: !botsReady,
         onSelect: select(() => setDialog({ kind: "delete", id })) },
     ];
   }
 
-  if (!botsEnabled) return {};
+  if (!botsEnabled) return null;
+  const groups = Array.from(rooms.values()).filter(row => !row.deleted);
+  const actions = <button type="button" data-close-sidebar aria-label="新建群组" title="新建群组" disabled={!botsReady}
+    onClick={() => setDialog({ kind: "create" })}><UsersRound size={14} /><IconPlus size={10} /></button>;
+  const preview = groups.map(group => <button type="button" key={group.group_id} title={group.name} data-close-sidebar
+    aria-label={"打开群聊 " + group.name} aria-current={active && selected === group.group_id}
+    onClick={() => open(group.group_id)}><Users size={14} /></button>);
   const sidebar = <section className="bot-list room-list" aria-label="群组">
     <div className="orca-section-bar">
       <strong>群组</strong>
       <button type="button" className="ml-auto" disabled={!botsReady} aria-label="刷新群组" title="刷新群组"
         onClick={refresh}><IconRefresh size={13} /></button>
-      <button type="button" data-close-sidebar disabled={!botsReady} onClick={() => setDialog({ kind: "create" })}>
-        <IconPlus size={13} />新建群组
-      </button>
     </div>
     {listError && <p role="alert">{listError}</p>}
-    {Array.from(rooms.values()).filter(row => !row.deleted).map(room => {
+    {groups.map(room => {
       const id = room.group_id;
       const menu = (event: MouseEvent | KeyboardEvent) => openMenu(event, [], "群组 · " + room.name + " 菜单", { roomId: id });
       return <div className="bot-row" key={id} data-active={active && selected === id} onContextMenu={menu}
@@ -159,7 +171,7 @@ export function useRoomViews(gateway: Gateway, active: boolean, navigate: (open:
   const modal = dialog && (!dialog.id || (target && !target.deleted)) &&
     <RoomDialog key={dialog.kind + "/" + dialog.id} kind={dialog.kind} room={target} gateway={gateway} write={write} close={close} open={open} />;
   const chat = active && current && !current.deleted && <RoomChat key={"room/" + selected} room={current} gateway={gateway}
-    sync={sync} refresh={refresh} toggle={() => toggle(current)} show={kind => setDialog({ kind, id: selected })}
+    sync={sync} refresh={refresh} toggle={() => toggle(current)} show={panel.show}
     draft={drafts.get(selected)} update={(draft, settled) => setDrafts(previous => {
       if (settled && previous.get(selected)?.attempt?.request_id !== settled) return previous;
       const next = new Map(previous);
@@ -167,5 +179,18 @@ export function useRoomViews(gateway: Gateway, active: boolean, navigate: (open:
       else next.delete(selected);
       return next;
     })} />;
-  return { sidebar, modal, chat, menuItems };
+  const inspector = current && !current.deleted ? <div className="bot-context" onKeyDown={panel.onKeyDown}>
+    <ContextInspector key={selected} tabs={[
+      { id: "goals", label: "目标与任务", icon: <ListChecks size={15} /> },
+      { id: "members", label: "成员", icon: <Users size={15} /> },
+      { id: "edit", label: "群设置", icon: <Settings size={15} /> },
+    ]} activeTab={panel.tab} onSelectTab={panel.setTab} onClose={panel.close}>
+      <div className="inspector-group">
+        {panel.tab === "goals" ? <div className="room-drawer planning"><RoomGoals room={current} gateway={gateway} /></div> :
+          <RoomDialog key={panel.tab} kind={panel.tab === "members" ? "members" : "edit"} room={current}
+            gateway={gateway} write={write} close={panel.close} open={open} />}
+      </div>
+    </ContextInspector>
+  </div> : null;
+  return { sidebar, actions, preview, modal, chat, menuItems, inspector, ...panel };
 }

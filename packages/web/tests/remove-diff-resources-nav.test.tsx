@@ -36,6 +36,7 @@ const baseSlot: NodeAgentSlotConfig = {
 
 function makeSettings(): NodeSettingsSnapshot {
   return {
+    external_skill_sync: { enabled: false, targets: ["shared"] },
     node_id: "local",
     display_name: "MacBook-Pro",
     os_arch: "darwin-aarch64",
@@ -366,7 +367,7 @@ describe("1B + 2A + 3B: Remove top-level Diff & Observability nav while keeping 
     expect(screen.getByRole("button", { name: "从此处换引擎接力" })).toBeTruthy();
 
     expect(screen.getByRole("button", { name: "切换检查器" }).getAttribute("aria-expanded")).toBe("false");
-    expect(screen.queryByRole("tab", { name: /^Diff/ })).toBeNull();
+    expect(screen.queryByRole("tab", { name: /^Git 更改/ })).toBeNull();
 
     // 1. Clicking Timeline touched file opens Studio Inspector Diff tab and focuses src/beta.ts
     await act(async () => {
@@ -374,27 +375,27 @@ describe("1B + 2A + 3B: Remove top-level Diff & Observability nav while keeping 
     });
     expect(await screen.findByLabelText("工作区变更")).toBeTruthy();
     expect(screen.getByRole("button", { name: "工作区" }).getAttribute("aria-pressed")).toBe("true");
-    expect(screen.getByRole("tab", { name: /^Diff/ }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("tab", { name: /^Git 更改/ }).getAttribute("aria-selected")).toBe("true");
     expect(screen.getByRole("button", { name: "src/beta.ts" }).getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByText("export const beta = 'new';")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "展开审阅" })).toBeNull();
 
     // 2. Collapse Inspector, then right-click workspace tab -> 查看变更 reopens Inspector Diff tab in Studio
     fireEvent.click(screen.getByRole("button", { name: "切换检查器" }));
-    expect(screen.queryByRole("tab", { name: /^Diff/ })).toBeNull();
+    expect(screen.queryByRole("tab", { name: /^Git 更改/ })).toBeNull();
 
     const wsTab = document.querySelector(".ws-tab") as HTMLElement;
     fireEvent.contextMenu(wsTab, { clientX: 80, clientY: 40 });
     await act(async () => {
       fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "查看变更" }));
     });
-    await waitFor(() => expect(screen.getByRole("tab", { name: /^Diff/ }).getAttribute("aria-selected")).toBe("true"));
+    await waitFor(() => expect(screen.getByRole("tab", { name: /^Git 更改/ }).getAttribute("aria-selected")).toBe("true"));
     expect(screen.getByRole("button", { name: "工作区" }).getAttribute("aria-pressed")).toBe("true");
     expect(screen.queryByRole("button", { name: "展开审阅" })).toBeNull();
 
     // 3. Collapse Inspector, then right-click background thread tab -> 查看变更 switches thread and opens Studio Inspector Diff tab
     fireEvent.click(screen.getByRole("button", { name: "切换检查器" }));
-    expect(screen.queryByRole("tab", { name: /^Diff/ })).toBeNull();
+    expect(screen.queryByRole("tab", { name: /^Git 更改/ })).toBeNull();
 
     const wsTabs = document.querySelectorAll(".ws-tab");
     expect(wsTabs.length).toBe(2);
@@ -402,7 +403,7 @@ describe("1B + 2A + 3B: Remove top-level Diff & Observability nav while keeping 
     await act(async () => {
       fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "查看变更" }));
     });
-    await waitFor(() => expect(screen.getByRole("tab", { name: /^Diff/ }).getAttribute("aria-selected")).toBe("true"));
+    await waitFor(() => expect(screen.getByRole("tab", { name: /^Git 更改/ }).getAttribute("aria-selected")).toBe("true"));
     expect(screen.getByRole("button", { name: "工作区" }).getAttribute("aria-pressed")).toBe("true");
     expect(calls).toContainEqual({
       method: "workspace.diff",
@@ -565,13 +566,13 @@ describe("1B + 2A + 3B: Remove top-level Diff & Observability nav while keeping 
 
     // (a) Windows \\?\C:\Users\dev\repo root + lowercase c:\users\dev\repo\src\Beta.ts focuses src/Beta.ts
     expect(screen.getByRole("button", { name: "切换检查器" }).getAttribute("aria-expanded")).toBe("false");
-    expect(screen.queryByRole("tab", { name: /^Diff/ })).toBeNull();
+    expect(screen.queryByRole("tab", { name: /^Git 更改/ })).toBeNull();
 
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "c:\\users\\dev\\repo\\src\\Beta.ts" }));
     });
     expect(await screen.findByLabelText("工作区变更")).toBeTruthy();
-    expect(screen.getByRole("tab", { name: /^Diff/ }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("tab", { name: /^Git 更改/ }).getAttribute("aria-selected")).toBe("true");
     expect(screen.getByRole("button", { name: "src/Beta.ts" }).getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByText("export const Beta = 'new';")).toBeTruthy();
 
@@ -591,7 +592,7 @@ describe("1B + 2A + 3B: Remove top-level Diff & Observability nav while keeping 
     });
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "工作区" }).getAttribute("aria-pressed")).toBe("true");
-      expect(screen.getByRole("tab", { name: /^Diff/ }).getAttribute("aria-selected")).toBe("true");
+      expect(screen.getByRole("tab", { name: /^Git 更改/ }).getAttribute("aria-selected")).toBe("true");
       expect(screen.getByRole("button", { name: "src/Beta.ts" }).getAttribute("aria-pressed")).toBe("true");
     });
     expect(screen.getByText("export const Beta = 'new';")).toBeTruthy();

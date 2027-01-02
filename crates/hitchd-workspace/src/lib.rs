@@ -12,6 +12,7 @@ pub mod checkpoint;
 pub mod diff;
 pub mod inspect;
 pub mod lease;
+pub mod preview;
 pub mod verify;
 pub mod worktree;
 

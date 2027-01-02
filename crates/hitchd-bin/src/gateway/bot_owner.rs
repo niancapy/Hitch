@@ -14,6 +14,14 @@ use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
+fn valid_worker_id(id: &ThreadId) -> bool {
+    !id.0.trim().is_empty()
+        && !super::events::is_room_seat(id)
+        && !["chat_", "home_", "consult_"]
+            .iter()
+            .any(|prefix| id.0.starts_with(prefix))
+}
+
 pub(super) fn handles(call: &RpcCall) -> bool {
     matches!(
         call,
@@ -26,6 +34,9 @@ pub(super) fn handles(call: &RpcCall) -> bool {
             | RpcCall::BotSleep(_)
             | RpcCall::BotWake(_)
             | RpcCall::BotSend(_)
+            | RpcCall::BotWorkerRunsList(_)
+            | RpcCall::BotMindListFiles(_)
+            | RpcCall::BotMindTopicGet(_)
             | RpcCall::BotMindGet(_)
             | RpcCall::BotMindPut(_)
             | RpcCall::BotMindHistory(_)
@@ -214,6 +225,9 @@ impl GatewayState {
                     RpcCall::BotMemorySearch(p) => &mut p.bot,
                     RpcCall::BotMemoryForget(p) => &mut p.bot,
                     RpcCall::BotGet(p) | RpcCall::BotMindGet(p) => &mut p.bot_id.0,
+                    RpcCall::BotWorkerRunsList(p) => &mut p.bot_id.0,
+                    RpcCall::BotMindListFiles(p) => &mut p.bot_id.0,
+                    RpcCall::BotMindTopicGet(p) => &mut p.bot_id.0,
                     RpcCall::BotWake(p) => &mut p.bot_id.0,
                     RpcCall::BotSleep(p) => &mut p.bot_id.0,
                     RpcCall::BotDelete(p) => &mut p.bot_id.0,
@@ -233,7 +247,42 @@ impl GatewayState {
                 return Err(error(403, "Wrong bot host"));
             }
             self.require_bot_peer(&target)?;
-            return self.mesh.request(&target, JsonRpcId::Null, call).await;
+            let workers = matches!(call, RpcCall::BotWorkerRunsList(_));
+            let reply = self.mesh.request(&target, JsonRpcId::Null, call).await?;
+            if workers {
+                let page: BotWorkerRunsListResult =
+                    serde_json::from_value(reply).map_err(internal)?;
+                if page.host_node_id != target
+                    || Some(&page.bot_id) != resolved.as_ref()
+                    || page.runs.len() > 200
+                    || page.runs.iter().any(|run| !valid_worker_id(&run.thread_id))
+                {
+                    return Err(error(403, "Invalid worker list origin"));
+                }
+                // Opaque worker IDs carry no host. Hints only route reads, never authorize them.
+                self.require_bot_peer(&target)?;
+                let mut ids: std::collections::HashSet<_> =
+                    page.runs.iter().map(|r| &r.thread_id).collect();
+                let mut hosts = self.worker_hosts.lock().unwrap();
+                for (id, node) in hosts.iter() {
+                    if node != &target
+                        && ids.contains(id)
+                        && self.mesh.peers.get_peer(node).map_err(internal)?.is_some()
+                    {
+                        return Err(error(403, "Worker thread belongs to another paired host"));
+                    }
+                }
+                hosts.retain(|(id, _)| !ids.contains(id));
+                for run in page.runs.iter().rev() {
+                    if ids.remove(&run.thread_id) {
+                        hosts.push_front((run.thread_id.clone(), target.clone()));
+                    }
+                }
+                hosts.truncate(4096);
+                drop(hosts);
+                return encode(page);
+            }
+            return Ok(reply);
         }
         let bot = resolved.as_ref().map(|id| self.local_bot(id)).transpose()?;
         if origin.is_some()
@@ -310,6 +359,48 @@ impl GatewayState {
                 self.publish_mind_update(&bot_id)?;
                 encode(BotMemoryForgetResult { forgotten: true })
             }
+            RpcCall::BotWorkerRunsList(p) => {
+                let record = bot.unwrap().record;
+                let runs = if let Some(home) = record.home_thread_id.clone() {
+                    self.check_bot_home(&self.thread(&home)?, &record)?;
+                    let storage = self.hub.storage.clone();
+                    let limit = p.limit.unwrap_or(50).min(200);
+                    tokio::task::spawn_blocking(move || storage.bot_worker_runs(&home, limit))
+                        .await
+                        .map_err(internal)?
+                        .map_err(internal)?
+                } else {
+                    Vec::new()
+                };
+                encode(BotWorkerRunsListResult {
+                    bot_id: p.bot_id,
+                    host_node_id: host.clone(),
+                    runs,
+                })
+            }
+            RpcCall::BotMindListFiles(p) => {
+                let store = self.tool_mind.clone();
+                let id = p.bot_id.clone();
+                let files = tokio::task::spawn_blocking(move || store.list_mind_files(&id))
+                    .await
+                    .map_err(internal)?
+                    .map_err(lody_bot_error)?;
+                encode(BotMindListFilesResult {
+                    bot_id: p.bot_id,
+                    host_node_id: host.clone(),
+                    files,
+                })
+            }
+            RpcCall::BotMindTopicGet(p) => {
+                let store = self.tool_mind.clone();
+                let node = host.clone();
+                encode(
+                    tokio::task::spawn_blocking(move || store.get_mind_file(p, node))
+                        .await
+                        .map_err(internal)?
+                        .map_err(lody_bot_error)?,
+                )
+            }
             RpcCall::BotMindGet(_) => {
                 let docs = self.dispatch_m5(call).await?;
                 Ok(self.redactor.redact_json(&docs))
@@ -332,12 +423,7 @@ impl GatewayState {
                 let row = bot.unwrap().record;
                 let _guard = if let Some(id) = &row.home_thread_id {
                     let thread = self.thread(id)?;
-                    if thread.bot_id.as_ref() != Some(&row.bot_id)
-                        || thread.thread_kind != ThreadKind::BotHome
-                        || thread.origin_node_id != *host
-                    {
-                        return Err(error(403, "Invalid BotHome"));
-                    }
+                    self.check_bot_home(&thread, &row)?;
                     Some(self.stop_bot_home(&thread).await?)
                 } else {
                     None
@@ -364,12 +450,7 @@ impl GatewayState {
             .clone()
             .ok_or_else(|| error(409, "Missing BotHome"))?;
         let thread = self.thread(&id)?;
-        if thread.thread_kind != ThreadKind::BotHome
-            || thread.bot_id.as_ref() != Some(&bot.record.bot_id)
-            || thread.origin_node_id != bot.record.host_node_id
-        {
-            return Err(error(403, "Invalid BotHome"));
-        }
+        self.check_bot_home(&thread, &bot.record)?;
         let _admission = self.admit_thread(&id)?;
         p.request_id = p
             .request_id
@@ -449,7 +530,24 @@ impl GatewayState {
             Some(node) => Some(NodeId(node)),
             None => self.hub.storage.bot_thread_host(id).map_err(internal)?,
         };
-        Ok(host.filter(|node| self.remote(node)))
+        if let Some(host) = host {
+            return Ok(self.remote(&host).then_some(host));
+        }
+        if !valid_worker_id(id) {
+            return Ok(None);
+        }
+        let hint = self
+            .worker_hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(thread, _)| thread == id)
+            .map(|(_, node)| node.clone());
+        if hint.is_some() && self.hub.storage.get_thread(id).map_err(internal)?.is_none() {
+            self.require_bots()?;
+            return Ok(hint);
+        }
+        Ok(None)
     }
 
     pub(super) fn authorize_bot_subscription(&self, id: &ThreadId, peer: &NodeId) -> RpcResult<()> {
@@ -463,12 +561,36 @@ impl GatewayState {
             };
         }
         let thread = self.thread(id).map_err(|_| denied())?;
-        if thread.thread_kind != ThreadKind::BotHome || self.remote(&thread.origin_node_id) {
-            return Err(denied());
-        }
-        let bot = self.local_bot(thread.bot_id.as_ref().ok_or_else(denied)?)?;
-        if bot.record.home_thread_id.as_ref() != Some(id) {
-            return Err(denied());
+        let home = if thread.thread_kind == ThreadKind::WorkerRun {
+            let parent = self
+                .hub
+                .storage
+                .worker_parent(id)
+                .map_err(internal)?
+                .ok_or_else(denied)?;
+            let home = self.thread(&parent).map_err(|_| denied())?;
+            if !valid_worker_id(id)
+                || thread.origin_node_id != home.origin_node_id
+                || (thread.bot_id.is_some() && thread.bot_id != home.bot_id)
+            {
+                return Err(denied());
+            }
+            home
+        } else {
+            thread
+        };
+        let bot = self.local_bot(home.bot_id.as_ref().ok_or_else(denied)?)?;
+        self.check_bot_home(&home, &bot.record)
+    }
+
+    fn check_bot_home(&self, home: &ThreadSummary, bot: &BotRecord) -> RpcResult<()> {
+        if home.thread_kind != ThreadKind::BotHome
+            || home.bot_id.as_ref() != Some(&bot.bot_id)
+            || bot.home_thread_id.as_ref() != Some(&home.thread_id)
+            || home.origin_node_id != bot.host_node_id
+            || home.origin_node_id != *self.mesh.identity.node_id()
+        {
+            return Err(error(403, "Invalid BotHome"));
         }
         Ok(())
     }
