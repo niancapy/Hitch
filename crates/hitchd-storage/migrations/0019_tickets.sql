@@ -104,7 +104,7 @@ WITH legacy AS (
         SELECT actor_node_id FROM mesh_oplog WHERE entity_kind='bot_group' AND op_action='upsert'
           AND entity_id=t.group_id AND coalesce(json_extract(payload_json,'$.last_hlc_key'),'')=''
         ORDER BY hlc_physical_ms,hlc_logical,actor_node_id LIMIT 1
-    ),'') AS host FROM room_goal_tasks t JOIN bot_groups g USING(group_id)
+    ),'') AS host FROM room_goal_tasks t LEFT JOIN bot_groups g USING(group_id)
 ), numbered AS (
     SELECT *,row_number() OVER(PARTITION BY host ORDER BY created_at_ms,task_id) AS n FROM legacy
 )
@@ -126,6 +126,17 @@ UPDATE tickets SET latest_artifact_id=(
     SELECT json_extract(delivery,'$.artifact.artifact_id') FROM worker_deliveries WHERE run_id=tickets.linked_run_id
 ) WHERE linked_run_id IS NOT NULL;
 
+-- Unverified deliveries can reference unrelated cached artifacts. Keep both mirror paths fenced.
+CREATE VIEW ticket_verified_patches AS
+    SELECT t.ticket_id,d.run_id,a.artifact_id FROM tickets t
+    JOIN worker_deliveries d ON d.run_id=t.linked_run_id AND d.parent_thread_id=t.linked_parent_thread_id
+        AND d.task_id=t.linked_orch_task_id
+    JOIN worker_runs w ON w.run_id=d.run_id AND w.parent_thread_id=d.parent_thread_id
+    JOIN run_artifacts a ON a.artifact_id=json_extract(d.delivery,'$.artifact.artifact_id')
+        AND a.thread_id=d.parent_thread_id AND a.origin_node_id=w.node_id
+        AND a.file_name=d.run_id||'.patch' AND a.mime_type='text/x-diff'
+    WHERE json_extract(d.delivery,'$.verified')=1 AND json_extract(d.delivery,'$.retained')=0;
+
 -- The trace index is the thread's issue_id. A shared parent keeps its first association.
 CREATE TRIGGER ticket_link_issue AFTER INSERT ON ticket_events
 WHEN EXISTS(SELECT 1 FROM tickets WHERE ticket_id=NEW.ticket_id AND linked_run_id IS NOT NULL) BEGIN
@@ -135,15 +146,14 @@ WHEN EXISTS(SELECT 1 FROM tickets WHERE ticket_id=NEW.ticket_id AND linked_run_i
             WHERE t.ticket_id=NEW.ticket_id
     );
     UPDATE run_artifacts SET issue_id=NEW.ticket_id WHERE issue_id IS NULL AND artifact_id=(
-        SELECT latest_artifact_id FROM tickets t JOIN worker_deliveries d ON d.run_id=t.linked_run_id
-        WHERE t.ticket_id=NEW.ticket_id AND coalesce(json_extract(d.delivery,'$.retained'),0)=0
+        SELECT artifact_id FROM ticket_verified_patches WHERE ticket_id=NEW.ticket_id
     );
 END;
 -- While retained, the dispatch verifier compares the entire immutable wire metadata.
 CREATE TRIGGER ticket_patch_ack AFTER UPDATE OF delivery ON worker_deliveries
-WHEN json_extract(NEW.delivery,'$.retained')=0 AND json_extract(NEW.delivery,'$.artifact.artifact_id') IS NOT NULL BEGIN
+WHEN json_extract(NEW.delivery,'$.retained')=0 AND json_extract(NEW.delivery,'$.verified')=1 BEGIN
     UPDATE run_artifacts SET issue_id=(SELECT ticket_id FROM tickets WHERE linked_run_id=NEW.run_id)
-        WHERE artifact_id=json_extract(NEW.delivery,'$.artifact.artifact_id') AND issue_id IS NULL;
+        WHERE issue_id IS NULL AND artifact_id=(SELECT artifact_id FROM ticket_verified_patches WHERE run_id=NEW.run_id);
 END;
 INSERT INTO ticket_root_budgets(root_ticket_id,host_node_id,updated_at_ms)
     SELECT ticket_id,host_node_id,updated_at_ms FROM tickets;

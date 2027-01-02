@@ -1381,3 +1381,30 @@ fn v19_absorbs_every_room_status_atomically_and_reopens() {
     );
     assert!(db.execute("DELETE FROM ticket_events", []).is_err());
 }
+
+#[test]
+fn v19_never_discards_a_task_with_a_missing_group() {
+    let dir = tempdir().unwrap();
+    let db = Connection::open(dir.path().join("state.sqlite")).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    for sql in &migrations::MIGRATIONS[..18] {
+        db.execute_batch(sql).unwrap();
+    }
+    db.execute_batch("PRAGMA user_version=18;
+        INSERT INTO room_goal_tasks VALUES('orphan','gone','keep','text','ready',NULL,NULL,'[]',NULL,NULL,NULL,1,1,1)").unwrap();
+    assert!(Storage::open(dir.path(), SecretRedactor::default()).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
+            .unwrap(),
+        18
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT title FROM room_goal_tasks WHERE task_id='orphan'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "keep"
+    );
+}

@@ -84,6 +84,12 @@ impl Storage {
         TicketTx { tx, store: self }
     }
 
+    fn visible<T: DeserializeOwned + serde::Serialize>(&self, data: T) -> Result<T> {
+        Ok(serde_json::from_value(
+            self.redactor.redact_json(&serde_json::to_value(data)?),
+        )?)
+    }
+
     pub fn ticket(&self, id: &TicketId) -> Result<TicketGetResult> {
         self.transaction(|tx| {
             let tickets = self.tickets(tx);
@@ -93,7 +99,7 @@ impl Storage {
                 .prepare("SELECT * FROM ticket_reviews WHERE ticket_id=? ORDER BY round")?
                 .query_and_then([&id.0], decode)?
                 .collect::<Result<_>>()?;
-            Ok(TicketGetResult {
+            self.visible(TicketGetResult {
                 ticket,
                 budget,
                 reviews,
@@ -119,7 +125,7 @@ impl Storage {
                     p.limit.unwrap_or(30).clamp(1, 200),
                     p.offset.unwrap_or_default()
                 ],
-                decode,
+                |row| self.visible(decode(row)?),
             )?
             .collect()
     }
@@ -137,7 +143,7 @@ impl Storage {
                     p.host_node_id.as_ref().map(|v| &v.0),
                     p.limit.clamp(1, 200)
                 ],
-                decode,
+                |row| self.visible(decode(row)?),
             )?
             .collect()
     }

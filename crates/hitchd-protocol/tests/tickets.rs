@@ -90,3 +90,33 @@ fn ticket_integer_limits_apply_in_both_directions() {
     assert!(serde_json::to_value(&event).is_err());
     assert!(serde_json::from_value::<TicketEventRecord>(wire).is_err());
 }
+
+#[test]
+fn ticket_changes_and_cursors_reject_unsafe_outbound_integers() {
+    let params =
+        json!({"ticket_id":"t","request_id":"request","expected_revision":MAX_SAFE_INTEGER});
+    let mut claim: TicketClaimParams = serde_json::from_value(params).unwrap();
+    claim.expected_revision += 1;
+    assert!(serde_json::to_value(claim).is_err());
+    let mut sync = TicketSyncSinceParams {
+        host_node_id: NodeId("host".into()),
+        after_host_seq: MAX_SAFE_INTEGER,
+        limit: 1,
+    };
+    let mut events = TicketEventsParams {
+        host_node_id: None,
+        ticket_id: TicketId("t".into()),
+        after_seq: MAX_SAFE_INTEGER,
+        limit: 1,
+    };
+    let mut sync_wire = serde_json::to_value(&sync).unwrap();
+    let mut events_wire = serde_json::to_value(&events).unwrap();
+    sync.after_host_seq += 1;
+    events.after_seq += 1;
+    assert!(serde_json::to_value(sync).is_err());
+    assert!(serde_json::to_value(events).is_err());
+    sync_wire["after_host_seq"] = json!(MAX_SAFE_INTEGER + 1);
+    events_wire["after_seq"] = json!(MAX_SAFE_INTEGER + 1);
+    assert!(serde_json::from_value::<TicketSyncSinceParams>(sync_wire).is_err());
+    assert!(serde_json::from_value::<TicketEventsParams>(events_wire).is_err());
+}

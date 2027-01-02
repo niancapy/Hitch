@@ -121,7 +121,33 @@ pub fn apply(
     {
         return Err(Conflict);
     }
+    if actor.kind == TicketActorKind::Bot
+        && db.bot(&actor.id, t.group_id.as_ref())?.0 != actor.origin_node_id
+    {
+        return Err(InvalidPlan);
+    }
+    if t.assignee_kind == TicketAssigneeKind::Bot
+        && !matches!(
+            call,
+            RpcCall::TicketCancel(_)
+                | RpcCall::TicketAssign(_)
+                | RpcCall::TicketTransfer(_)
+                | RpcCall::TicketHoldSet(_)
+        )
+    {
+        let bot = t.assignee_id.as_deref().ok_or(InvalidPlan)?;
+        if Some(db.bot(bot, t.group_id.as_ref())?.0) != t.assignee_node_id {
+            return Err(InvalidPlan);
+        }
+    }
+    // The Room client can still correct labels on a linked Worker after dispatch.
+    let room_metadata = room.is_some()
+        && t.linked_run_id.is_some()
+        && t.claimed_by_id.is_none()
+        && matches!(t.status, InProgress | Done)
+        && matches!(call, RpcCall::TicketUpdate(_) | RpcCall::TicketAssign(_));
     if matches!(t.status, Done | Cancelled)
+        && !room_metadata
         && !matches!(call, RpcCall::TicketReopen(_) | RpcCall::TicketHoldSet(_))
     {
         return Err(Conflict);
@@ -132,7 +158,13 @@ pub fn apply(
     match call {
         RpcCall::TicketCreate(_) => set_dependencies(db, &mut t)?,
         RpcCall::TicketUpdate(p) => {
-            if !owner || t.status == InReview {
+            let own_direct = actor.kind == TicketActorKind::Direct
+                && t.creator_kind == actor.kind
+                && t.creator_id == actor.id
+                && t.creator_node_id == actor.origin_node_id
+                && p.max_total_subtickets.is_none()
+                && p.require_heterogeneous_review.is_none();
+            if !(owner || own_direct) || t.status == InReview {
                 return Err(Conflict);
             }
             if let Some(n) = p.max_total_subtickets {
@@ -175,7 +207,7 @@ pub fn apply(
         }
         RpcCall::TicketAssign(p) => {
             if !owner
-                || !matches!(t.status, Open | Blocked)
+                || (!room_metadata && !matches!(t.status, Open | Blocked))
                 || t.claimed_by_id.is_some()
                 || t.block_kind == Some(TicketBlockKind::ReworkExhausted)
             {

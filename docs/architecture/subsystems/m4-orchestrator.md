@@ -111,7 +111,7 @@ thread.handoff 提取源工作区差异，HandoffEngine 校验目标与降级链
 
 ## 工单内核（阶段 1）
 
-[工单协议](../../../crates/hitchd-protocol/src/tickets.rs) 和 [Rust 方法表](../../../crates/hitchd-protocol/src/rpc.rs) 按[方案](../../plans/2027-01-02-ticket-system.md)逐项注册 4 个查询、14 个写方法和两个通知。阶段 1 的原生 WebSocket 入口统一返回 `-32601 ticket RPC not implemented yet`。宿主路由、游标补拉、验证命令和 Inbox 联动在阶段 2 接入。内核本身不要求启用 Bot，关停 Bot 时拒绝 Bot 身份写入、指派和 Bot 审阅。Human、Direct 与 WorkerRun 关联仍可使用。
+[工单协议](../../../crates/hitchd-protocol/src/tickets.rs) 和 [Rust 方法表](../../../crates/hitchd-protocol/src/rpc.rs) 按[方案](../../plans/2027-01-02-ticket-system.md)逐项注册 4 个查询、14 个写方法和两个通知。阶段 1 的原生 WebSocket 入口统一返回 `-32601 ticket RPC not implemented yet`。宿主路由、游标补拉、验证命令和 Inbox 联动在阶段 2 接入。内核本身不要求启用 Bot，关停 Bot 时拒绝 Bot 身份写入、指派和 Bot 审阅。Human、Direct 与 WorkerRun 关联仍可使用。Direct 仅可编辑本节点该根线程创建的工单，审阅豁免和配额变更仅限主人。
 
 [状态机](../../../crates/hitchd-orchestrator/src/tickets.rs) 接受宿主提供的身份，在 [SQLite 写事务](../../../crates/hitchd-storage/src/tickets.rs)内先核对来源节点、请求 UUID 和摘要。同参重试返回首次脱敏回执，同键异参、版本落后或抢单失败返回冲突（409）。事件流按单内 `seq` 和宿主内 `host_seq` 排序。迁入旧任务的首次事件序号为 1，沿用原任务版本。
 

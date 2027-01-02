@@ -13,7 +13,7 @@ use hitchd_bin::watchdog::{
     promote_and_watch, stage_and_promote_and_watch, validate_observation_window_ms,
 };
 use hitchd_protocol::{DEFAULT_SELF_UPGRADE_OBSERVATION_WINDOW_MS, NodeId};
-use hitchd_storage::{SecretRedactor, Storage, StorageError};
+use hitchd_storage::{Storage, StorageError};
 use sha2::{Digest, Sha256};
 use std::{
     env,
@@ -289,7 +289,10 @@ pub async fn run(command: &str, mut args: impl Iterator<Item = OsString>) -> Res
             }
             match Storage::open(
                 home.state_sqlite().parent().unwrap(),
-                SecretRedactor::default(),
+                hitchd_bin::gateway::GatewayState::storage_redactor(
+                    &home,
+                    &NodeLocalConfig::load_readonly_or_default(&home)?,
+                )?,
             ) {
                 Ok(storage) => operation.apply(
                     &peer,

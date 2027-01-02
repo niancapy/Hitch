@@ -407,7 +407,8 @@ fn direct_link_mirrors_the_issue_after_delivery_ack_and_never_cancels_a_live_run
           INSERT INTO worker_runs(run_id,thread_id,parent_thread_id,node_id,adapter_json,depth,status,created_at_ms,updated_at_ms)
           VALUES ('r','w','p','host','{}',1,'running',1,1);
           INSERT INTO run_artifacts VALUES('patch',NULL,'p','host','r.patch','text/x-diff',1,'hash','patch',1);
-          INSERT INTO worker_deliveries VALUES('r','p','task',json_object('artifact',json_object('artifact_id','patch'),'retained',1))")?;
+          INSERT INTO run_artifacts VALUES('foreign',NULL,'other','peer','report','text/plain',1,'other','note',1);
+          INSERT INTO worker_deliveries VALUES('r','p','task',json_object('artifact',json_object('artifact_id','foreign'),'retained',0,'verified',0))")?;
         Ok(())
     }).unwrap();
     let a = TicketActor {
@@ -437,11 +438,15 @@ fn direct_link_mirrors_the_issue_after_delivery_ack_and_never_cancels_a_live_run
         Some(&issue)
     );
     db.transaction(|tx| {
-        tx.execute_batch("UPDATE orchestration_tasks SET status='succeeded' WHERE run_id='r'")?;
-        assert!(
-            tx.prepare("SELECT 1 FROM run_artifacts WHERE issue_id IS NULL")?
-                .exists([])?
-        );
+        let untouched = || tx.query_row("SELECT count(*) FROM run_artifacts WHERE issue_id IS NOT NULL", [],|r| r.get::<_,i32>(0));
+        assert_eq!(untouched()?,0);
+        tx.execute_batch("UPDATE worker_deliveries SET delivery=json_set(delivery,'$.verified',1)")?;
+        assert_eq!(untouched()?,0);
+        tx.execute_batch("UPDATE worker_deliveries SET delivery=json_set(delivery,'$.artifact.artifact_id','patch','$.verified',0)")?;
+        assert_eq!(untouched()?,0);
+        tx.execute_batch("UPDATE worker_deliveries SET delivery=json_set(delivery,'$.retained',1,'$.verified',1);
+            UPDATE orchestration_tasks SET status='succeeded' WHERE run_id='r'")?;
+        assert_eq!(untouched()?,0);
         tx.execute_batch(
             "UPDATE worker_deliveries SET delivery=json_set(delivery,'$.retained',0)",
         )?;
@@ -493,4 +498,90 @@ fn manually_blocked_open_ticket_can_be_released_and_claimed() {
     let t = change(&db, &t, "reopen", json!({})).unwrap();
     let t = change(&db, &t, "claim", json!({})).unwrap();
     assert_eq!(t.status, TicketStatus::Claimed);
+}
+
+#[test]
+fn retiring_bot_invalidates_assignment_but_owner_can_reassign() {
+    let (_dir, db) = store();
+    bots(&db);
+    let first = change(&db, &create(&db, json!({})).unwrap(), "assign", assign("a")).unwrap();
+    let second = change(&db, &create(&db, json!({})).unwrap(), "assign", assign("a")).unwrap();
+    let claimed = edit(&db, &bot("a"), &second, "claim", json!({})).unwrap();
+    db.transaction(|tx| {
+        tx.execute_batch("UPDATE bots SET deleted=1 WHERE bot_id='a'")?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        edit(&db, &bot("a"), &first, "claim", json!({})),
+        Err(StorageError::InvalidPlan)
+    ));
+    assert!(matches!(
+        edit(&db, &bot("a"), &claimed, "start", json!({})),
+        Err(StorageError::InvalidPlan)
+    ));
+    let new = change(&db, &first, "assign", assign("b")).unwrap();
+    assert_eq!(new.assignee_id.as_deref(), Some("b"));
+    change(&db, &claimed, "cancel", json!({})).unwrap();
+}
+
+#[test]
+fn late_secrets_are_masked_in_ticket_pages_and_replays() {
+    let dir = tempfile::tempdir().unwrap();
+    let redactor = SecretRedactor::default();
+    let db = Storage::open(dir.path(), redactor.clone()).unwrap();
+    let key = Uuid::new_v4().to_string();
+    let p = json!({"description_md":"future-provider-value","request_id":key});
+    let t = create(&db, p.clone()).unwrap();
+    change(
+        &db,
+        &t,
+        "comment",
+        json!({"body_md":"future-provider-value"}),
+    )
+    .unwrap();
+    redactor.register_secret("future-provider-value");
+    let item = db.ticket(&t.ticket_id).unwrap().ticket;
+    assert_eq!(item.description_md, "[REDACTED]");
+    assert_eq!(
+        db.list_tickets(&serde_json::from_value(json!({})).unwrap())
+            .unwrap(),
+        [item]
+    );
+    let history = db
+        .ticket_events(&TicketEventsParams {
+            ticket_id: t.ticket_id,
+            host_node_id: None,
+            after_seq: 1,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(history[0].payload["body_md"], "[REDACTED]");
+    assert_eq!(create(&db, p).unwrap().description_md, "[REDACTED]");
+}
+
+#[test]
+fn direct_can_edit_its_own_contract_but_cannot_grant_a_waiver() {
+    let (_dir, db) = store();
+    let a = TicketActor {
+        kind: TicketActorKind::Direct,
+        bots_enabled: false,
+        ..actor("thread")
+    };
+    let t = call(&db, &a, "create", json!({"title":"Build"})).unwrap();
+    conflict(edit(
+        &db,
+        &a,
+        &t,
+        "update",
+        json!({"require_heterogeneous_review":false}),
+    ));
+    let other = TicketActor {
+        kind: TicketActorKind::Direct,
+        ..actor("other")
+    };
+    conflict(edit(&db, &other, &t, "update", json!({"title":"Bypass"})));
+    let updated = edit(&db, &a, &t, "update", json!({"title":"Checked"})).unwrap();
+    assert_eq!(updated.title, "Checked");
+    assert!(updated.require_heterogeneous_review);
 }

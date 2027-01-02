@@ -129,6 +129,9 @@ async fn disabled_gateway_preserves_sleeping_bots_without_resuming_their_turns()
     state.spawner = Arc::new(recorder.clone());
     let server = Server::bind(dir, state).await;
     let mut ws = server.connect().await;
+    let ticket = call(&mut ws, "ticket.list", json!({})).await;
+    assert_eq!(ticket["error"]["code"], -32601);
+    assert_eq!(ticket["error"]["message"], "ticket RPC not implemented yet");
     for (method, params) in [
         ("group.goal_get",json!({"group_id":"g"})),
         ("group.task_add",json!({})),
@@ -1389,6 +1392,12 @@ async fn p4_goal_authority_races_replay_and_task_dag() {
         json!({"group_id":id,"bot_id":"alpha"}),
     )
     .await;
+    assert_eq!(
+        call(&mut remote, "group.task_update", json!({
+            "group_id":id,"task_id":t,"title":"stale","expected_revision":2,"request_id":request()
+        })).await["error"]["code"],
+        -32602
+    );
     let cancelled = rpc(
         &mut remote,
         "group.task_cancel",
@@ -1636,7 +1645,7 @@ async fn p4_routine_reopen_skip_coalesce_and_duplicate_slot() {
 async fn p4_task_feedback_is_a_projection_not_a_second_dispatch() {
     let a = node("alpha", &Recorder::default()).await;
     let mut ws = a.connect().await;
-    let room = rpc(&mut ws, "group.create", json!({"name":"Tasks"})).await;
+    let room = rpc(&mut ws, "group.create", json!({"name":"Tasks","members":["alpha"]})).await;
     let id = &room["group_id"];
     let parent = rpc(&mut ws, "thread.create", a.create_params()).await;
     let db = rusqlite::Connection::open(a.dir.path().join("state.sqlite")).unwrap();
@@ -1698,6 +1707,17 @@ async fn p4_task_feedback_is_a_projection_not_a_second_dispatch() {
         .unwrap(),
         5
     );
+    let renamed = rpc(&mut ws, "group.task_update", json!({
+        "group_id":id,"task_id":t["task_id"],"expected_revision":3,"title":"Reviewed","request_id":request()
+    })).await;
+    assert_eq!(renamed["title"],"Reviewed");
+    assert_eq!(renamed["status"],"succeeded");
+    let assigned = rpc(&mut ws,"group.task_assign", json!({
+        "group_id":id,"task_id":t["task_id"],"expected_revision":4,"assignee_bot_id":"alpha","request_id":request()
+    })).await;
+    assert_eq!(assigned["linked_run_id"],"retry");
+    assert_eq!(assigned["status"],"succeeded");
+    assert_eq!(assigned["assignee_bot_id"],"alpha");
     assert_eq!(
         db.query_row("SELECT count(*) FROM orchestration_tasks", [], |r| r
             .get::<_, u32>(0))
@@ -1956,4 +1976,33 @@ async fn routine_update_requires_a_change_before_sending() {
     )
     .await;
     assert_eq!(current, r);
+}
+
+#[tokio::test]
+async fn planning_upgrade_registers_provider_keys_before_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let db = rusqlite::Connection::open(home.state_sqlite()).unwrap();
+    for sql in &migrations::MIGRATIONS[..18] {
+        db.execute_batch(sql).unwrap();
+    }
+    db.execute_batch("PRAGMA user_version=18;
+        INSERT INTO bot_groups(group_id,name,created_at_ms) VALUES('g','Group',1);
+        INSERT INTO room_goal_tasks VALUES('legacy','g','keep','sample-future-provider-key','ready',NULL,NULL,'[]',NULL,NULL,NULL,1,1,1)").unwrap();
+    std::fs::create_dir_all(home.builtin_pi_agent_dir()).unwrap();
+    std::fs::write(
+        home.builtin_pi_agent_dir().join("models.json"),
+        r#"{"providers":{"test":{"apiKey":"sample-future-provider-key"}}}"#,
+    )
+    .unwrap();
+    let _state = GatewayState::open(home).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT description_md FROM tickets WHERE ticket_id='legacy'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "[REDACTED]"
+    );
 }

@@ -130,6 +130,7 @@ fn upgrade_v2_preserves_costs_and_replays_migration_safely() {
          DROP INDEX routine_terminal;
          DROP TRIGGER ticket_orchestration_feedback;
          DROP TRIGGER ticket_patch_ack;
+         DROP VIEW ticket_verified_patches;
          DROP TABLE ticket_wakeups;
          DROP TABLE ticket_sync_cursors;
          DROP TABLE ticket_requests;

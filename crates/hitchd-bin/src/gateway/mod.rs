@@ -164,7 +164,8 @@ impl GatewayState {
     }
 
     pub fn open(home: HitchHomePaths) -> Result<Self, Box<dyn std::error::Error>> {
-        let redactor = SecretRedactor::default();
+        let registry = Arc::new(NodeAgentRegistry::load(home.clone())?);
+        let redactor = Self::storage_redactor(&home, &registry.config())?;
         let storage = Storage::open(home.state_sqlite().parent().unwrap(), redactor.clone())?;
         storage.transaction(|tx| {
             // A process handle cannot survive the gateway. Never reclaim a possibly live writer.
@@ -173,7 +174,6 @@ impl GatewayState {
             Self::reset_worker_links(tx, None)
         })?;
         let hub = Arc::new(ThreadEventHub::new(storage));
-        let registry = Arc::new(NodeAgentRegistry::load(home.clone())?);
         let pty = Arc::new(hitchd_pty::PtySessionManager::new(
             home.clone(),
             registry.clone(),
@@ -223,7 +223,6 @@ impl GatewayState {
             sessions: Mutex::default(),
             workspaces: Default::default(),
         };
-        state.register_secrets()?;
         Ok(state)
     }
 }

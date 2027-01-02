@@ -92,7 +92,7 @@ applies_to:
 
 [迁移 0018](../../../crates/hitchd-storage/migrations/0018_goals_and_routines.sql) 随存储升级事务提交。群创建节点独占目标和群内任务。网关从群创建操作的 actor 定位宿主，找不到创建记录时拒绝写入。已认证的配对主人可以经 Mesh 操作，接收节点重新核对来源、群墓碑与归属，拒绝再次转发。目标、任务和例程均不进入 Bot 能力白名单。关闭 Bot 后群与例程 RPC 返回 `-32004`，历史保留。[原生工单内核](m4-orchestrator.md#工单内核阶段-1)独立可用。
 
-[迁移 0019](../../../crates/hitchd-storage/migrations/0019_tickets.sql) 在同一事务将 `room_goal_tasks` 吸收到 `tickets`，建立预算与创建事件后删除旧表。宿主按创建操作定位，缺少创建记录的历史行保留空宿主并禁止写入。白板仍使用 `room_goals`。`group.task_*` 沿用原请求回执和控制权检查，写操作调用工单内核，只读投影回旧格式。
+[迁移 0019](../../../crates/hitchd-storage/migrations/0019_tickets.sql) 在同一事务将 `room_goal_tasks` 吸收到 `tickets`，建立预算与创建事件后删除旧表。宿主按创建操作定位，缺少创建记录的历史行保留空宿主并禁止写入。缺少群实体时外键检查令升级整体回滚。守护进程和离线配对入口在迁移前登记节点与 Provider 密钥，查询和请求回放使用当前密钥重新脱敏。白板仍使用 `room_goals`。`group.task_*` 沿用原请求回执和控制权检查，写操作调用工单内核，只读投影回旧格式。
 
 | 旧任务 | 工单 | 兼容投影 |
 | --- | --- | --- |
@@ -103,10 +103,10 @@ applies_to:
 | failed | blocked(failure) | failed |
 | cancelled | cancelled | cancelled |
 
-`ticket_orchestration_feedback` 跟随控制线程与编排任务的稳定绑定，`ticket_dep_unblock` 仅解除依赖阻塞。两者与事件序号同事务提交。关联时向线程空闲的 `issue_id` 写入工单 ID，沿用 Trace 反查。共享父线程保留第一次关联。补丁交付需核对原始元数据，保留工作树期间延后写入产物的 `issue_id`，确认清理后补写。
+`ticket_orchestration_feedback` 跟随控制线程与编排任务的稳定绑定，`ticket_dep_unblock` 仅解除依赖阻塞。两者与事件序号同事务提交。关联时向线程空闲的 `issue_id` 写入工单 ID，沿用 Trace 反查。共享父线程保留第一次关联。补丁交付需核对原始元数据，保留工作树期间延后写入产物的 `issue_id`，确认清理后只对已验证且来源、线程、文件名和类型均匹配该 Run 的补丁补写。
 
 - [目标](../../../crates/hitchd-bin/src/gateway/planning/goals.rs) 由 `group.goal_get/set/clear` 读写。初始版本为 0。清除保留空正文和递增版本。修改必须提交当前 `expected_revision`，冲突返回 409。用 `hitch room goal show Team` 读取，首次写入可用 `hitch group goal set Team --expected-revision 0 --file -`。
-- `group.task_list/add/assign/update/cancel` 按群隔离。新增按版本 0 创建，后续版本按任务独立递增。分配时验证活跃成员、Bot 和宿主。成员退出后仍可取消未派发任务。依赖只接受同群现有任务，拒绝重复和环。前置全部成功才解除阻塞。用 `hitch room task add Team --title Test --deps ID` 新建，更新时用 `--deps -` 清空依赖。
+- `group.task_list/add/assign/update/cancel` 按群隔离。新增按版本 0 创建，后续版本按任务独立递增。分配时验证活跃成员、Bot 和宿主。已派发或成功的关联任务仍可更正标题、说明或指派，不改变执行状态。成员退出后拒绝沿用旧指派继续操作，主人仍可重新指派或取消未派发任务。依赖只接受同群现有任务，拒绝重复和环。前置全部成功才解除阻塞。用 `hitch room task add Team --title Test --deps ID` 新建，更新时用 `--deps -` 清空依赖。
 - 执行仍走 [Direct 授权入口](m4-orchestrator.md)。创建或更新任务时用 `--linked-task-id` 或 `--linked-run-id` 关联群创建节点已有的调度任务。任务 ID 重名时提供 Run 消歧。远端须为原 Direct 控制者。父线程与任务 ID 唯一绑定，启动重试随原任务切换 Run。原请求重试按持久绑定复核控制者，返回首次回执。状态和 Run 都未变化时，重复反馈不推进版本。群内只展示状态、产物 ID 和有无待答门禁。已关联任务的取消须经原 Worker 入口，避免将取消意图误报成已停止。
 
 ## 主人例程
