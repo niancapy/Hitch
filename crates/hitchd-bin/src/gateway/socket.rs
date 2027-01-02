@@ -41,10 +41,17 @@ fn outbound_limit_includes_json_encoding() {
     assert!(encode_frame(&(text + "x")).is_err());
 }
 
-fn group_notification(event: Result<RpcEvent, broadcast::error::RecvError>) -> Result<Message, ()> {
+fn ticket_notification(event: Result<RpcEvent, broadcast::error::RecvError>) -> Result<Message, ()> {
+    stream_notification(event, RpcEvent::TicketResync(EmptyParams {}))
+}
+
+fn stream_notification(
+    event: Result<RpcEvent, broadcast::error::RecvError>,
+    resync: RpcEvent,
+) -> Result<Message, ()> {
     notification(match event {
         Ok(event) => event,
-        Err(broadcast::error::RecvError::Lagged(_)) => RpcEvent::GroupResync(GroupListParams {}),
+        Err(broadcast::error::RecvError::Lagged(_)) => resync,
         Err(broadcast::error::RecvError::Closed) => return Err(()),
     })
 }
@@ -144,6 +151,7 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
         HashMap::<NodeId, HashSet<ThreadId>>::new(),
     ));
     let mut quotas = state.quota_updates.subscribe();
+    let mut ticket_updates = state.tickets.updates.subscribe();
     let mut group_updates = state.group_updates.subscribe();
     let mut capabilities = state.lody.capability_updates.subscribe();
     let mut bot_updates = state.bots.subscribe();
@@ -283,8 +291,12 @@ pub(super) async fn run(ws: WebSocket, state: Arc<GatewayState>) {
                     }
                     continue;
                 }
+                event = ticket_updates.recv() => {
+                    out.high_priority_tx.send(Some(ticket_notification(event)?)).await.map_err(|_| ())?;
+                    continue;
+                }
                 event = group_updates.recv() => {
-                    out.high_priority_tx.send(Some(group_notification(event)?)).await.map_err(|_| ())?;
+                    out.high_priority_tx.send(Some(stream_notification(event,RpcEvent::GroupResync(GroupListParams {}))?)).await.map_err(|_| ())?;
                     continue;
                 }
                 event = bot_updates.recv() => {
@@ -736,11 +748,27 @@ async fn rooms_slow_subscriber_is_told_to_resync() {
             "group_id":"g","name":"G","description":"","deleted":false,"members":[],"created_at_ms":1,"last_hlc_key":"a"
         })).unwrap())).unwrap();
     }
-    let Message::Text(text) = group_notification(pending.recv().await).unwrap() else {
+    let Message::Text(text) = stream_notification(
+        pending.recv().await,
+        RpcEvent::GroupResync(GroupListParams {}),
+    )
+    .unwrap() else {
         panic!()
     };
     assert_eq!(
         serde_json::from_str::<Value>(&text).unwrap()["method"],
         "event.group_resync"
     );
+}
+
+#[tokio::test]
+async fn ticket_lag_forces_resync() {
+    let (tx, mut rx) = broadcast::channel(1);
+    for _ in 0..2 {
+        tx.send(RpcEvent::GroupResync(GroupListParams {})).unwrap();
+    }
+    let frame = ticket_notification(rx.recv().await).unwrap();
+    let wire: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(wire["method"], "event.ticket_resync");
+    assert_eq!(wire["params"], json!({}));
 }

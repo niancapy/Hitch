@@ -10,6 +10,7 @@ mod handoff;
 mod profiles;
 mod quota;
 pub mod takeover;
+pub mod tickets;
 mod worker;
 pub mod worker_mcp;
 

@@ -41,6 +41,12 @@ impl GatewayState {
         self: &Arc<Self>,
         thread: &ThreadSummary,
     ) -> RpcResult<BotToolBroker> {
+        if thread.thread_kind != ThreadKind::Direct
+            || thread.bot_id.is_some()
+            || self.remote(&thread.origin_node_id)
+        {
+            return Err(error(403, "Direct parent required"));
+        }
         BotToolBroker::start(
             0,
             Arc::new(Root(Arc::downgrade(self), thread.thread_id.clone())),

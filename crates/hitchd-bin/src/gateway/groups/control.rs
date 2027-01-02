@@ -340,7 +340,11 @@ impl GatewayState {
                     if claimed == 0 {
                         return Ok((false, None));
                     }
-                    let mut hint = limit_notice(&g, root);
+                    let body = format!(
+                        "Room turn limit reached ({}). Start a new message to continue.",
+                        g.max_root_turns
+                    );
+                    let mut hint = status_notice(&g, &root.node, Some(root.root_id.clone()), body);
                     if !self.insert_delivery(tx, &mut hint, false, None)? {
                         return Err(StorageError::InvalidGroupMessageId);
                     }
@@ -352,23 +356,39 @@ impl GatewayState {
         }
         Ok(allowed)
     }
+
+    pub(in crate::gateway) fn ticket_status(&self, id: &GroupId, body: String) -> RpcResult<()> {
+        if !self.bots_enabled {
+            return Ok(());
+        }
+        let g = self.group(id)?;
+        let mut d = status_notice(&g, self.mesh.identity.node_id(), None, body);
+        if self.save_delivery(&mut d, false, None)? {
+            self.publish_delivery(&g, &d)?;
+        }
+        Ok(())
+    }
 }
 
-fn limit_notice(g: &RoomRecord, root: &Root) -> Delivery {
+fn status_notice(
+    g: &RoomRecord,
+    node: &NodeId,
+    reply_to_id: Option<GroupMessageId>,
+    body_md: String,
+) -> Delivery {
+    let message_id = GroupMessageId(Uuid::now_v7().to_string());
+    let root_id = reply_to_id.clone().unwrap_or_else(|| message_id.clone());
     let message = BotGroupMessage {
         group_id: g.group_id.clone(),
-        message_id: GroupMessageId(Uuid::now_v7().to_string()),
+        message_id,
         sender_kind: GroupSenderKind::System,
         sender_id: "system".into(),
         sender_name: "Hitch".into(),
-        body_md: format!(
-            "Room turn limit reached ({}). Start a new message to continue.",
-            g.max_root_turns
-        ),
+        body_md,
         mentions: vec![],
-        reply_to_id: Some(root.root_id.clone()),
+        reply_to_id,
         chain_depth: 0,
-        origin_node_id: root.node.clone(),
+        origin_node_id: node.clone(),
         created_at_ms: now_ms(),
     };
     Delivery {
@@ -376,8 +396,8 @@ fn limit_notice(g: &RoomRecord, root: &Root) -> Delivery {
         room: RoomMessage {
             message,
             message_kind: GroupMessageKind::Status,
-            root_id: Some(root.root_id.clone()),
-            root_node_id: Some(root.node.clone()),
+            root_id: Some(root_id),
+            root_node_id: Some(node.clone()),
             seq: 0,
         },
         delegation_chain: vec![],

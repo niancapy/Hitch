@@ -399,3 +399,27 @@ it("keeps disabled chat controls and sidebar actions at full AA contrast in both
     }
   }
 });
+
+it("Tickets bounds every scrolling panel and keeps badges and disabled controls at AA on both palettes", async () => {
+  const { fs, path, repoRoot, lightTokens, darkTokens } = await loadStylesContext();
+  const css = stripComments(fs.readFileSync(path.join(repoRoot, "packages/web/src/style.css"), "utf8"));
+  for (const selector of [".ticket-lane", ".ticket-list", ".ticket-events"]) {
+    const block = extractBlock(css, selector);
+    expect(block).toMatch(/max-height: [^;]*dvh/);
+    expect(block).toContain("overflow-y: auto;");
+  }
+  expect(css).toMatch(/@media \(max-width: 900px\)\s*\{[^@]*\.ticket-lane\[data-active="false"\]\s*\{\s*display: none;/);
+  expect(extractBlock(css, ".ticket-ui :disabled")).toContain("opacity: 1;");
+  for (const selector of [".ticket-badge", ".ticket-ui :disabled"]) {
+    const block = extractBlock(css, selector);
+    expect(block).toContain("color: var(--text-secondary);");
+    expect(block).toContain("background: var(--bg-rail);");
+  }
+  for (const tokens of [lightTokens, darkTokens]) {
+    for (const fg of ["--text-primary", "--text-secondary"]) {
+      for (const bg of ["--bg-canvas", "--bg-popover", "--bg-rail", "--bg-active", "--bg-elevated"]) {
+        expect(contrastRatio(tokens.get(fg)!, tokens.get(bg)!), fg + " / " + bg).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  }
+});

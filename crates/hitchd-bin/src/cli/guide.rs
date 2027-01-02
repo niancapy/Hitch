@@ -4,6 +4,91 @@ pub const GLOBALS: &str = "--home <dir> --listen <addr> --json --full --timeout 
 
 // The parser and the two discovery commands share this list.
 pub const COMMANDS: &[(&str, &str, &str)] = &[
+    (
+        "ticket list",
+        "[--group <id>] [--project <id>] [--status <status>] [--assignee <id>] [--limit <n>] [--offset <n>] [--host <node-id>]",
+        "--status open",
+    ),
+    (
+        "ticket show",
+        "<id> [--watch] [--after-host-seq <n>] [--host <node-id>]",
+        "T --full",
+    ),
+    (
+        "ticket create",
+        "--title <text> [--kind <kind>] [--project <id>] [--group <id>] [--parent <ticket>] [--delivery-mode <mode>] [--description <text>|--file <path|->] [--acceptance <text>] [--mount <id>] [--priority <p0|p1|p2|p3>] [--deps <csv|->] [--allowed-paths <csv|->] [--verify-commands <json-array>] [--require-heterogeneous-review <bool>] [--max-total-subtickets <n>] [--host <node-id>] [--request-id <uuid>]",
+        "--title Test --file -",
+    ),
+    (
+        "ticket update",
+        "<id> [--title <text>] [--description <text>|--file <path|->] [--acceptance <text>] [--mount <id>] [--priority <p0|p1|p2|p3>] [--deps <csv|->] [--allowed-paths <csv|->] [--verify-commands <json-array>] [--require-heterogeneous-review <bool>] [--max-total-subtickets <n>] [--host <node-id>] --expected-revision <n> [--request-id <uuid>]",
+        "T --title Fix --expected-revision 1",
+    ),
+    (
+        "ticket assign",
+        "<id> --assignee <id> [--assignee-kind <human|bot>] [--assignee-node <node>] [--host <node-id>] --expected-revision <n> [--request-id <uuid>]",
+        "T --assignee local --expected-revision 1",
+    ),
+    (
+        "ticket claim",
+        "<id> [--host <node-id>] --expected-revision <n> [--request-id <uuid>]",
+        "T --expected-revision 1",
+    ),
+    (
+        "ticket start",
+        "<id> [--linked-parent-thread-id <id>] [--linked-orch-task-id <id>] [--linked-run-id <id>] [--host <node-id>] --expected-revision <n> [--request-id <uuid>]",
+        "T --expected-revision 1",
+    ),
+    (
+        "ticket comment",
+        "<id> (<body>|--file <path|->) [--host <node-id>] --expected-revision <n> [--request-id <uuid>]",
+        "T --file - --expected-revision 1",
+    ),
+    (
+        "ticket block",
+        "<id> (<reason>|--file <path|->) [--decision-gate] [--host <node-id>] --expected-revision <n> [--request-id <uuid>]",
+        "T --decision-gate \"Approve release?\" --expected-revision 1",
+    ),
+    (
+        "ticket submit",
+        "<id> --reviewer <id> [--reviewer-kind <human|bot>] [--reviewer-node <node>] [--host <node-id>] --expected-revision <n> [--request-id <uuid>]",
+        "T --reviewer NODE --expected-revision 1",
+    ),
+    (
+        "ticket review",
+        "<id> --verdict <approved|rejected> [<findings>|--file <path|->] [--p0-count <n>] [--p1-count <n>] [--host <node-id>] --expected-revision <n> [--request-id <uuid>]",
+        "T --verdict rejected --file - --expected-revision 1",
+    ),
+    (
+        "ticket transfer",
+        "<id> --assignee <id> [--assignee-kind <human|bot>] [--assignee-node <node>] [--host <node-id>] --expected-revision <n> [--request-id <uuid>]",
+        "T --assignee NODE --expected-revision 1",
+    ),
+    (
+        "ticket close",
+        "<id> [--host <node-id>] --expected-revision <n> [--request-id <uuid>]",
+        "T --expected-revision 1",
+    ),
+    (
+        "ticket reopen",
+        "<id> [--host <node-id>] --expected-revision <n> [--request-id <uuid>]",
+        "T --expected-revision 1",
+    ),
+    (
+        "ticket cancel",
+        "<id> [--host <node-id>] --expected-revision <n> [--request-id <uuid>]",
+        "T --expected-revision 1",
+    ),
+    (
+        "ticket hold",
+        "<id> <on|off> [--host <node-id>] --expected-revision <n> [--request-id <uuid>]",
+        "T on --expected-revision 1",
+    ),
+    (
+        "ticket watch",
+        "[<id>] [--after-host-seq <n>] [--watch] [--host <node-id>]",
+        "T --after-host-seq 0",
+    ),
     ("room goal show", "<room>", "Team"),
     (
         "room goal set",
@@ -330,6 +415,7 @@ pub fn help(bin: &str) {
 
 pub fn guide(bin: &str, topic: Option<&str>, bots: bool) -> Result<Value> {
     let topic = topic.map(|t| match t {
+        "tickets" => "ticket",
         "bots" => "bot",
         "rooms" | "groups" | "group" => "room",
         _ => t,
@@ -373,6 +459,6 @@ pub fn guide(bin: &str, topic: Option<&str>, bots: bool) -> Result<Value> {
         "agent_restricted":crate::restricted(),
         "commands":commands,"aliases":{"group":"room","bot routines":"bot routine"},"exit_codes":{"0":"success","1":"error","2":"usage","124":"timeout"},
         "error_codes":["USAGE","FORBIDDEN","UNAVAILABLE","CONFIG","DAEMON_OFFLINE","WRONG_SERVICE","AUTH_FAILED","NODE_OFFLINE","AMBIGUOUS","RPC_ERROR","CONNECTION_CLOSED","TURN_FAILED","TIMEOUT","INPUT"],
-        "guide":format!("Use {bin} skills get hitch-cli offline. Restricted Agents can read guides only. Owners can manage external skills. Use {bin} room or its alias {bin} group for rooms. Read the goal or task revision before editing. Use bot routine or bot routines with UTC milliseconds for at, seconds for every, or five cron fields. Use {bin} hosts list --online, then {bin} mount list --node NODE. Use send --wait for the final reply. Use --file - for stdin. Writes return request_id. Only retry when error.retryable is true, with the same ID and parameters. Lease renew, verify and release require --epoch. Interactive PTY attach/resize/detach are deferred. Bot subsystem {}.", if bots {"enabled"} else {"disabled"})}),
+        "guide":format!("Use {bin} skills get hitch-cli offline. Restricted Agents can read guides only. Owners can manage external skills. Use {bin} skills get tickets for owner tickets. Human IDs are node IDs. Use ticket watch with a ticket ID or --host and resume with --after-host-seq. Use {bin} room or its alias {bin} group for rooms. Read the goal or task revision before editing. Use bot routine or bot routines with UTC milliseconds for at, seconds for every, or five cron fields. Use {bin} hosts list --online, then {bin} mount list --node NODE. Use send --wait for the final reply. Use --file - for stdin. Writes return request_id. Only retry when error.retryable is true, with the same ID and parameters. Lease renew, verify and release require --epoch. Interactive PTY attach/resize/detach are deferred. Bot subsystem {}.", if bots {"enabled"} else {"disabled"})}),
     )
 }

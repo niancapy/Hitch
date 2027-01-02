@@ -420,6 +420,14 @@ async fn bot_tools_bind_cold_start_mind_and_signed_worker_to_home_scope() {
     assert_eq!(matrix.lines().count(), 1);
     assert!(matrix.trim_end().len() <= 120);
     assert!(first.strip_suffix("start").unwrap().len() <= 10_200);
+    assert!(first.contains("hitch-tickets"));
+    assert_eq!(
+        tools.request("tools/list", json!({})).await["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
     assert!(!first.contains("guest-ro"));
     tools
         .reject(

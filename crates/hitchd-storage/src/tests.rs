@@ -85,7 +85,7 @@ fn migration_and_thread_roundtrip() {
     assert_eq!(reopened.list_threads().unwrap(), [first, other]);
     let conn = reopened.connection.lock().unwrap();
     for (pragma, expected) in [
-        ("user_version", 18),
+        ("user_version", 19),
         ("synchronous", 1),
         ("foreign_keys", 1),
         ("busy_timeout", 5000),
@@ -108,13 +108,13 @@ fn migration_and_thread_roundtrip() {
             |row| row.get::<_, i64>(0)
         )
         .unwrap(),
-        44
+        50
     );
     assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_oplog_hlc', 'idx_ssh_canonical_dedup')", [], |row| row.get::<_,i64>(0)).unwrap(), 2);
-    conn.execute_batch("PRAGMA user_version=19").unwrap();
+    conn.execute_batch("PRAGMA user_version=20").unwrap();
     drop(conn);
     drop(reopened);
-    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(19))));
+    assert!(matches!(open(), Err(StorageError::UnsupportedVersion(20))));
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn v14_orchestration_migration_is_atomic_and_reopens_without_gateway() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            18
+            19
         );
         for (kind, names) in [
             (
@@ -251,7 +251,7 @@ fn v12_workspace_upgrade_preserves_legacy_rows_and_mount_filter_across_reopen() 
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        18
+        19
     );
     assert!(
         db.prepare("SELECT 1 FROM pragma_index_list('threads') WHERE name='idx_threads_mount_id'")
@@ -291,7 +291,7 @@ fn v1_migration_preserves_tables_and_data_across_reopen() {
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            18
+            19
         );
         let mode: String = db
             .query_row(
@@ -1295,7 +1295,7 @@ fn v17_goals_routines_upgrade_rolls_back_and_reopens() {
     db.execute_batch("DROP TABLE bot_routine_runs").unwrap();
     for _ in 0..2 {
         let _store = open().unwrap();
-        assert_eq!(version(), 18);
+        assert_eq!(version(), 19);
         assert_eq!(
             db.query_row("SELECT name FROM bots WHERE bot_id='legacy'", [], |r| {
                 r.get::<_, String>(0)
@@ -1303,6 +1303,108 @@ fn v17_goals_routines_upgrade_rolls_back_and_reopens() {
             .unwrap(),
             "Old"
         );
-        assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('room_goals','room_goal_tasks','bot_routines','bot_routine_runs')",[],|r|r.get::<_,i32>(0)).unwrap(),4);
+        assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('room_goals','tickets','bot_routines','bot_routine_runs')",[],|r|r.get::<_,i32>(0)).unwrap(),4);
     }
+}
+
+#[test]
+fn v19_absorbs_every_room_status_atomically_and_reopens() {
+    let dir = tempdir().unwrap();
+    let db = Connection::open(dir.path().join("state.sqlite")).unwrap();
+    for sql in &migrations::MIGRATIONS[..18] {
+        db.execute_batch(sql).unwrap();
+    }
+    db.execute_batch(
+        "PRAGMA user_version=18;
+        INSERT INTO bot_groups(group_id,name,created_at_ms) VALUES('g','Group',1);
+        INSERT INTO mesh_oplog VALUES('op',1,1,'host','bot_group','g','upsert','{}',1);
+        CREATE TRIGGER ticket_dep_unblock AFTER INSERT ON room_goals BEGIN SELECT 1; END;",
+    )
+    .unwrap();
+    let cases = [
+        ("blocked", "blocked", Some("deps")),
+        ("ready", "open", None),
+        ("dispatched", "in_progress", None),
+        ("succeeded", "done", None),
+        ("failed", "blocked", Some("failure")),
+        ("cancelled", "cancelled", None),
+    ];
+    for (old, _, _) in cases {
+        db.execute(
+            "INSERT INTO room_goal_tasks VALUES(?1,'g','Keep','description sk-example12345678',?1,'bot','a',
+          CASE WHEN ?1='blocked' THEN '[\"ready\"]' ELSE '[]' END,'thread',?1,'run-'||?1,7,11,22)",
+            [old],
+        )
+        .unwrap();
+    }
+    let open = || Storage::open(dir.path(), SecretRedactor::default());
+    assert!(matches!(open(), Err(StorageError::Sql(_))));
+    let scalar = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(scalar("PRAGMA user_version"), 18);
+    assert_eq!(scalar("SELECT count(*) FROM room_goal_tasks"), 6);
+    assert_eq!(
+        scalar("SELECT count(*) FROM sqlite_master WHERE name='tickets'"),
+        0
+    );
+    db.execute_batch("DROP TRIGGER ticket_dep_unblock").unwrap();
+    for _ in 0..2 {
+        let _store = open().unwrap();
+        assert_eq!(scalar("PRAGMA user_version"), 19);
+        assert_eq!(scalar("SELECT count(*) FROM tickets WHERE deps_json='[\"ready\"]' AND ticket_id='blocked'"), 1);
+        assert_eq!(
+            scalar("SELECT count(*) FROM sqlite_master WHERE name='room_goal_tasks'"),
+            0
+        );
+        assert_eq!(
+            scalar(
+                "SELECT count(*) FROM ticket_root_budgets WHERE max_total_subtickets=12 AND max_total_hops=24"
+            ),
+            6
+        );
+        assert_eq!(
+            scalar(
+                "SELECT count(DISTINCT host_seq) FROM ticket_events WHERE event_kind='created' AND seq=1"
+            ),
+            6
+        );
+        for (old, status, kind) in cases {
+            assert!(db.prepare("SELECT 1 FROM tickets WHERE ticket_id=?1 AND group_id='g' AND host_node_id='host'
+              AND title='Keep' AND description_md='description [REDACTED]' AND assignee_id='bot' AND assignee_node_id='a'
+              AND linked_parent_thread_id='thread' AND linked_orch_task_id=?1 AND linked_run_id='run-'||?1
+              AND revision=7 AND created_at_ms=11 AND updated_at_ms=22 AND status=?2 AND block_kind IS ?3")
+                .unwrap().exists(rusqlite::params![old,status,kind]).unwrap());
+        }
+    }
+    assert!(
+        db.execute("UPDATE ticket_events SET payload_json='{}'", [])
+            .is_err()
+    );
+    assert!(db.execute("DELETE FROM ticket_events", []).is_err());
+}
+
+#[test]
+fn v19_never_discards_a_task_with_a_missing_group() {
+    let dir = tempdir().unwrap();
+    let db = Connection::open(dir.path().join("state.sqlite")).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    for sql in &migrations::MIGRATIONS[..18] {
+        db.execute_batch(sql).unwrap();
+    }
+    db.execute_batch("PRAGMA user_version=18;
+        INSERT INTO room_goal_tasks VALUES('orphan','gone','keep','text','ready',NULL,NULL,'[]',NULL,NULL,NULL,1,1,1)").unwrap();
+    assert!(Storage::open(dir.path(), SecretRedactor::default()).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
+            .unwrap(),
+        18
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT title FROM room_goal_tasks WHERE task_id='orphan'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "keep"
+    );
 }

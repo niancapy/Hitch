@@ -58,6 +58,7 @@ mod runtime;
 mod settings;
 mod socket;
 pub(crate) mod takeover_flow;
+mod tickets;
 mod tool_router;
 mod workspace;
 
@@ -131,6 +132,7 @@ pub struct GatewayState {
     tool_mind: Arc<hitchd_orchestrator::bot_mind::BotMindStore>,
     takeovers: hitchd_orchestrator::takeover::ProjectTakeoverManager,
     removals: tokio::sync::broadcast::Sender<hitchd_protocol::RpcEvent>,
+    tickets: tickets::Tickets,
     group_updates: tokio::sync::broadcast::Sender<hitchd_protocol::RpcEvent>,
     group_sync: Mutex<groups::SyncLocks>,
     group_turns: Mutex<HashMap<hitchd_protocol::TurnId, groups::BotChain>>,
@@ -164,7 +166,8 @@ impl GatewayState {
     }
 
     pub fn open(home: HitchHomePaths) -> Result<Self, Box<dyn std::error::Error>> {
-        let redactor = SecretRedactor::default();
+        let registry = Arc::new(NodeAgentRegistry::load(home.clone())?);
+        let redactor = Self::storage_redactor(&home, &registry.config())?;
         let storage = Storage::open(home.state_sqlite().parent().unwrap(), redactor.clone())?;
         storage.transaction(|tx| {
             // A process handle cannot survive the gateway. Never reclaim a possibly live writer.
@@ -173,7 +176,6 @@ impl GatewayState {
             Self::reset_worker_links(tx, None)
         })?;
         let hub = Arc::new(ThreadEventHub::new(storage));
-        let registry = Arc::new(NodeAgentRegistry::load(home.clone())?);
         let pty = Arc::new(hitchd_pty::PtySessionManager::new(
             home.clone(),
             registry.clone(),
@@ -198,6 +200,10 @@ impl GatewayState {
             tool_mind,
             takeovers,
             removals: tokio::sync::broadcast::channel(128).0,
+            tickets: tickets::Tickets::new(
+                hub.storage
+                    .ticket_head(&hitchd_protocol::NodeId(registry.config().node_id.clone()))?,
+            ),
             group_updates: tokio::sync::broadcast::channel(256).0,
             group_turns: Mutex::default(),
             group_sync: Mutex::default(),
@@ -223,7 +229,6 @@ impl GatewayState {
             sessions: Mutex::default(),
             workspaces: Default::default(),
         };
-        state.register_secrets()?;
         Ok(state)
     }
 }
@@ -290,6 +295,7 @@ impl GatewayServer {
             .with_state(state.clone());
         let runtime = Arc::new(Runtime::publish(&state, listener.local_addr()?)?);
         state.start_routines();
+        state.start_ticket_wakeups();
         let router = Router::new()
             .route("/health", get(health))
             .route(

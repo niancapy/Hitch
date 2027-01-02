@@ -78,7 +78,8 @@ function Delivery({ value, device }: { value: WorkerDelivery; device: string }) 
   </div>;
 }
 
-export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epoch, onOpenDevice, onWaiting }: {
+export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epoch, onOpenDevice, onWaiting,
+  onPendingChange, onWriteError, linked }: {
   client: HitchRpcClient;
   parentId: string;
   host: string;
@@ -86,13 +87,20 @@ export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epo
   nodes: Device[];
   ready: boolean;
   epoch: number;
-  onOpenDevice: (id: string) => void;
-  onWaiting: (count: number) => void;
+  onOpenDevice?: (id: string) => void;
+  onWaiting?: (count: number) => void;
+  onPendingChange?: (pending: boolean) => void;
+  onWriteError?: (message: string) => void;
+  linked?: { run: string; view?: "WorkerRun" | "Delivery" | "Artifact" };
 }) {
   const [snapshot, setSnapshot] = useState<OrchestratorSnapshot>();
-  const [expanded, setExpanded] = useState<boolean>();
+  const [expanded, setExpanded] = useState<boolean | undefined>(linked ? true : undefined);
   const [readError, setReadError] = useState("");
-  const [writeError, setWriteError] = useState("");
+  const [feedback, setFeedback] = useState<{ message: string; gate?: string }>();
+  const tasks = snapshot?.tasks.filter(t => !linked || t.run_id === linked.run) ?? [];
+  const pendingGate = linked && tasks[0]?.pending_gate;
+  const gateKey = pendingGate ? JSON.stringify([pendingGate.run_id, pendingGate.request_id, pendingGate.content_id]) : undefined;
+  const writeError = feedback?.gate === gateKey ? feedback?.message : "";
   const [synced, setSynced] = useState(false);
   const [pending, setPending] = useState<string[]>([]);
   const sequence = useRef(0);
@@ -150,14 +158,15 @@ export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epo
     };
   }, [client, epoch, host, hostOnline, parentId, ready, refresh]);
 
-  const tasks = snapshot?.tasks ?? [];
   const hold = snapshot?.hold ?? false;
   const waiting = tasks.filter(task => task.pending_gate).length;
   useLayoutEffect(() => {
-    onWaiting(waiting);
-    return () => onWaiting(0);
+    onWaiting?.(waiting);
+    return () => onWaiting?.(0);
   }, [waiting, onWaiting]);
-  if (!hold && !tasks.length && !readError && !writeError) return null;
+  if (!tasks.length && !readError && !writeError && (!hold || linked)) {
+    return linked?.view && linked.view !== "Artifact" ? <p>暂无关联运行记录 · {linked.run}</p> : null;
+  }
 
   const scope = { parent_thread_id: parentId, target_node_id: host };
   const locked = !ready || !synced;
@@ -166,22 +175,25 @@ export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epo
   async function submit(key: string, action: () => Promise<boolean>) {
     if (locked || pending.includes(key)) return false;
     const current = connection.current;
+    onPendingChange?.(true);
     setPending(keys => [...keys, key]);
-    setWriteError("");
+    setFeedback(undefined);
     try {
       if (!await action()) throw new Error("Unconfirmed");
       return true;
     } catch (error) {
-      if (current === connection.current) setWriteError(failure(error));
+      if (current === connection.current) setFeedback({ message: failure(error), gate: gateKey });
+      else onWriteError?.(failure(error));
       return false;
     } finally {
+      onPendingChange?.(false);
       setPending(keys => keys.filter(item => item !== key));
       if (current === connection.current && client.state === "connected") void refresh();
     }
   }
 
   return <section ref={panel} className="subtask-panel" aria-label="子任务">
-    <div className="subtask-head row">
+    {!linked && <div className="subtask-head row">
       <Button aria-expanded={!!expanded} onClick={() => setExpanded(!expanded)}>
         {expanded ? <IconChevronDown size={14} /> : <IconChevronRight size={14} />}
         子任务 {snapshot ? tasks.length : "未同步"}{hold && " · 已急停"}
@@ -192,11 +204,11 @@ export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epo
           const result = await client.orchestratorHoldSet({ ...scope, hold: !hold });
           return result.parent_thread_id === parentId && result.hold === !hold;
         })}>{hold ? "恢复" : "急停"}</Button>}
-    </div>
+    </div>}
     {!ready && <p role="status">宿主离线或正在重连，操作已锁定。</p>}
     {(writeError || readError) && <div role="alert">
       {writeError}{readError !== writeError && readError}
-      <Button disabled={!ready} onClick={() => { setWriteError(""); void refresh(); }}>重新同步</Button>
+      <Button disabled={!ready} onClick={() => { setFeedback(undefined); void refresh(); }}>重新同步</Button>
     </div>}
     {expanded !== undefined && <div hidden={!expanded} className="subtask-list">
       {hold && <p>已急停 · 暂停自动派发和唤醒，仍可接收回执和取消任务。</p>}
@@ -210,10 +222,10 @@ export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epo
         const disabled = locked || pending.includes(dispatch_id) || reachability !== "reachable";
         const active = ["blocked", "ready", "dispatched"].includes(task.status) && !task.circuit_broken;
         return <article key={dispatch_id} aria-label={task_id} className="subtask-row">
-          <div className="row flex-wrap">
+          {(!linked || linked.view === "WorkerRun") && <><div className="row flex-wrap">
             <strong>{task_id}</strong>
             <span>{device(task.node_id)} · {adapterDisplayName(task.adapter)} · 模型未上报</span>
-            {active && <Button aria-label={"取消 " + task_id} disabled={disabled}
+            {!linked && active && <Button aria-label={"取消 " + task_id} disabled={disabled}
               onClick={() => submit(dispatch_id, async () =>
                 (await client.orchestratorTaskCancel({ ...scope, dispatch_id, run_id })).cancelled)}>取消</Button>}
           </div>
@@ -222,24 +234,25 @@ export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epo
           {reachability === "unverifiable" && <strong>无法核实 · 请等待原设备确认，禁止重派</strong>}
           {reachability === "unreachable" && <strong>执行设备离线，无法取消或答复</strong>}
           {task.reason && <p>{task.reason}</p>}
-          <div>依赖 · {task.deps.join("、") || "无"}</div>
+          <div>依赖 · {task.deps.join("、") || "无"}</div></>}
           {gate && <DecisionGate key={JSON.stringify([gate.run_id, gate.request_id, gate.content_id])}
             gate={gate} device={device(gate.node_id)}
             disabled={disabled || task.status !== "dispatched" || gate.dispatch_id !== dispatch_id ||
               gate.run_id !== run_id || gate.node_id !== task.node_id}
-            resolve={(decision, reply) => submit(dispatch_id, async () =>
+            resolve={(decision, reply) => submit(gateKey ?? dispatch_id, async () =>
               (await client.orchestratorGateResolve({
                 ...scope, dispatch_id, run_id, request_id: gate.request_id, content_id: gate.content_id, decision, reply,
               })).resolved)} />}
           {task.last_answer && <p>上次答复 · {task.last_answer}</p>}
-          <div>交付 · {task.delivery_mode}</div>
+          {(!linked || linked.view === "Delivery") && <><div>交付 · {task.delivery_mode}</div>
           {delivery && <Delivery value={delivery} device={device(delivery.exec_node_id)} />}
-          <details className="subtask-details">
+          </>}
+          {(!linked || linked.view === "WorkerRun") && <details open={linked ? true : undefined} className="subtask-details">
             <summary><IconGitBranch size={13} /> {device(task.node_id)} · 运行详情
               {summary && <span>{summary}</span>}
             </summary>
             <div>Run {run_id} · 第 {task.attempt} 次派发</div>
-            {executor && <Button disabled={locked || !executor.online || reachability !== "reachable"}
+            {executor && onOpenDevice && <Button disabled={locked || !executor.online || reachability !== "reachable"}
               onClick={() => onOpenDevice(executor.id)}>查看设备 {executor.name}</Button>}
             {task.target_mount_id && <div>挂载 {task.target_mount_id}</div>}
             <p>{summary || "暂无摘要"}{report?.truncated && " · 已截断"}</p>
@@ -250,7 +263,7 @@ export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epo
               <div>历史交付 · {old.run_id}</div>
               <Delivery value={old} device={device(old.exec_node_id)} />
             </div>)}
-          </details>
+          </details>}
         </article>;
       })}
     </div>}

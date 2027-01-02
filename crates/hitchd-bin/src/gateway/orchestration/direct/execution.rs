@@ -93,7 +93,7 @@ impl BotToolHandler for Reporter {
                 report.changed_files = done.changed_files;
                 report.diff_stats = done.diff_stats;
             }
-            _ => return json!({"error":"forbidden"}),
+            _ => return json!({"error":"forbidden","code":403}),
         }
         if state.redactor.load_workspace_env_files(&self.root).is_err() {
             return json!({"error":"redaction_failed"});

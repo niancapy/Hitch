@@ -98,7 +98,7 @@ Windows 的 daemon 归档和桌面安装包都提供 `hitch.exe` 与 `hitchd.exe
 
 ## 节点协作技能
 
-[内置资源](../../../crates/hitchd-acp/src/skills.rs) 固定嵌入 [四份技能](../../../runtime-assets/skills) 并计算 SHA-256。离线 `hitch skills get <name>` 和会话工具只按白名单读，保留旧主题和无参目录。受限 Agent 无权管理外部安装。
+[内置资源](../../../crates/hitchd-acp/src/skills.rs) 固定嵌入 [五份技能](../../../runtime-assets/skills) 并计算 SHA-256。离线 `hitch skills get <name>` 和会话工具只按白名单读，保留旧主题和无参目录。`hitch skills get hitch-tickets` 和 `hitch skills get tickets` 离线读取同一份正文。后者的 JSON 还保留工单命令目录。受限 Agent 无权管理外部安装。
 
 `external_skill_sync` 缺省为 `{ enabled: false, targets: ["shared"] }`。省略该项的 `node.settings_patch` 保留旧值，显式更新沿用目标节点的版本锁、同目录同步与原子发布。设置快照只投影配置。开启后守护进程启动时只刷新选中目标中可验证的过期副本。首次安装和卸载均由主人显式发起。
 

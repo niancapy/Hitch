@@ -1056,6 +1056,7 @@ async fn handoff_private_brief_lives_only_with_the_tui() {
         "hitch-cli",
         "hitch-bots",
         "hitch-rooms",
+        "hitch-tickets",
         "hitch-orchestration",
     ] {
         assert!(

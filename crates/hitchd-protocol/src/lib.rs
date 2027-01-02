@@ -15,6 +15,7 @@ mod pty_and_surface;
 mod rpc;
 mod safe_int;
 mod thread;
+mod tickets;
 mod workspace;
 
 pub use bots::*;
@@ -31,6 +32,7 @@ pub use pty_and_surface::*;
 pub use rpc::*;
 pub use safe_int::MAX_SAFE_INTEGER;
 pub use thread::*;
+pub use tickets::*;
 pub use workspace::*;
 
 pub const DEFAULT_PORT: u16 = 9400;
@@ -51,6 +53,7 @@ ids!(
     ProposalId,
     MountId,
     IssueId,
+    TicketId,
     BotId,
     GroupId,
     GroupMessageId,

@@ -64,8 +64,8 @@ impl Args {
                 continue;
             };
             let value = match key {
-                "watch" | "offer" | "json" | "full" | "wait" | "force" | "online" | "to-chat"
-                | "to-tui" => String::new(),
+                "decision-gate" | "watch" | "offer" | "json" | "full" | "wait" | "force"
+                | "online" | "to-chat" | "to-tui" => String::new(),
                 _ => args
                     .next()
                     .filter(|s| !s.starts_with("--") && !s.is_empty())
@@ -153,7 +153,25 @@ impl Args {
         }
         let file = a.has("file") || a.has("brief-file");
         let n = a.words.len();
+        if path.starts_with("ticket ")
+            && guide::options(params).any(|key| key == "expected-revision")
+        {
+            a.need("expected-revision")?;
+        }
         let valid = match path {
+            "ticket list" => n == 0,
+            "ticket watch" => n <= 1,
+            "ticket show" => n == 1 && (!a.has("after-host-seq") || a.has("watch")),
+            "ticket create" => n == 0 && a.has("title") && !(a.has("description") && file),
+            "ticket update" => n == 1 && !(a.has("description") && file),
+            "ticket comment" | "ticket block" => n + usize::from(file) == 2,
+            "ticket review" => {
+                n >= 1
+                    && n + usize::from(file) <= 2
+                    && matches!(a.need("verdict")?, "approved" | "rejected")
+            }
+            "ticket hold" => n == 2 && matches!(a.words[1].as_str(), "on" | "off"),
+            path if path.starts_with("ticket ") => n == 1,
             "send" | "project upsert" | "mount upsert" => n + usize::from(file) == 1,
             "workspace sync" => n + usize::from(file) <= 1,
             "mount lease" => {
@@ -315,8 +333,10 @@ impl Args {
     pub fn timeout(&self) -> Result<Duration> {
         let Some(s) = self.get("timeout") else {
             return Ok(
-                if matches!(self.path, "thread watch" | "bot ask" | "bot consult")
-                    || self.has("wait")
+                if matches!(
+                    self.path,
+                    "thread watch" | "ticket watch" | "bot ask" | "bot consult"
+                ) || self.has("wait")
                     || self.has("watch")
                 {
                     Duration::from_secs(3600)

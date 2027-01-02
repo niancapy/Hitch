@@ -22,6 +22,15 @@ impl Storage {
         item: &InboxItem,
         draft: Option<&TakeoverPlanDraft>,
     ) -> Result<()> {
+        self.transaction(|tx| self.insert_proposal_tx(tx, item, draft))
+    }
+
+    pub(crate) fn insert_proposal_tx(
+        &self,
+        tx: &Transaction<'_>,
+        item: &InboxItem,
+        draft: Option<&TakeoverPlanDraft>,
+    ) -> Result<()> {
         let mut payload = serde_json::to_value(item)?;
         // Keep the preflight snapshot local. InboxItem projects only the reviewed preview.
         if let Some(draft) = draft {
@@ -44,7 +53,7 @@ impl Storage {
             }
             _ => return Err(rusqlite::Error::InvalidQuery.into()),
         };
-        self.db()?.execute(
+        tx.execute(
             "INSERT INTO needs_you_proposals
              (proposal_id, kind, status, proposer_bot_id, thread_id, project_id, payload_json, created_at_ms)
              VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7)",

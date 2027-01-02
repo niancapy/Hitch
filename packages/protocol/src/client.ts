@@ -1,5 +1,5 @@
 import type {
-  BotRoutineChanged, GroupGetParams, AgentCapabilitiesRefreshResult, RoomMessage, RoomRecord, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse, NeedsYouProposal,
+  TicketChangedNotification, BotRoutineChanged, GroupGetParams, AgentCapabilitiesRefreshResult, RoomMessage, RoomRecord, BotRecord, InboxItem, JsonRpcNotification, JsonRpcResponse, NeedsYouProposal,
   NodeQuotaSummary, OrchestratorUpdatedNotification, PermissionRequest, ProjectTakeover, PtyAttachResult, PtyDetachParams,
   PtyExitedNotification, PtyRemovedNotification, ThreadDeletedNotification, PtySessionId, PtyWriteInputResult, QueueUpdatedNotification,
   SshBootstrapProgressEvent, ThreadEvent, ThreadSubscribeParams, TurnContinuationUpdatedNotification,
@@ -22,6 +22,8 @@ export interface ClientOptions {
   onSshBootstrapProgress?: (event: SshBootstrapProgressEvent) => void;
   onOrchestratorUpdated?: (orchestrator: OrchestratorUpdatedNotification) => void;
   onQuotaUpdated?: (quota: NodeQuotaSummary) => void;
+  onTicketUpdated?: (change: TicketChangedNotification) => void;
+  onTicketResync?: () => void;
   onGroupGoalUpdated?: (change: GroupGetParams) => void;
   onBotRoutineUpdated?: (change: BotRoutineChanged) => void;
   onGroupResync?: () => void;
@@ -233,6 +235,12 @@ export class HitchRpcClient implements RpcClient {
         case "event.quota_updated":
           this.options.onQuotaUpdated?.(frame.params);
           for (const notify of this.quotaListeners) notify(frame.params);
+          return;
+        case "event.ticket_updated":
+          this.options.onTicketUpdated?.(frame.params);
+          return;
+        case "event.ticket_resync":
+          this.options.onTicketResync?.();
           return;
         case "event.group_goal_updated":
           this.options.onGroupGoalUpdated?.(frame.params);
@@ -735,6 +743,78 @@ export class HitchRpcClient implements RpcClient {
 
   groupList(params: Params<"group.list"> = {}) {
     return this.call("group.list", params);
+  }
+
+  ticketList(params: Params<"ticket.list">) {
+    return this.call("ticket.list", params);
+  }
+
+  ticketGet(params: Params<"ticket.get">) {
+    return this.call("ticket.get", params);
+  }
+
+  ticketEvents(params: Params<"ticket.events">) {
+    return this.call("ticket.events", params);
+  }
+
+  ticketSyncSince(params: Params<"ticket.sync_since">) {
+    return this.call("ticket.sync_since", params);
+  }
+
+  ticketCreate(params: Params<"ticket.create">) {
+    return this.call("ticket.create", params);
+  }
+
+  ticketUpdate(params: Params<"ticket.update">) {
+    return this.call("ticket.update", params);
+  }
+
+  ticketAssign(params: Params<"ticket.assign">) {
+    return this.call("ticket.assign", params);
+  }
+
+  ticketClaim(params: Params<"ticket.claim">) {
+    return this.call("ticket.claim", params);
+  }
+
+  ticketStart(params: Params<"ticket.start">) {
+    return this.call("ticket.start", params);
+  }
+
+  ticketComment(params: Params<"ticket.comment">) {
+    return this.call("ticket.comment", params);
+  }
+
+  ticketBlock(params: Params<"ticket.block">) {
+    return this.call("ticket.block", params);
+  }
+
+  ticketSubmitReview(params: Params<"ticket.submit_review">) {
+    return this.call("ticket.submit_review", params);
+  }
+
+  ticketReview(params: Params<"ticket.review">) {
+    return this.call("ticket.review", params);
+  }
+
+  ticketTransfer(params: Params<"ticket.transfer">) {
+    return this.call("ticket.transfer", params);
+  }
+
+  ticketClose(params: Params<"ticket.close">) {
+    return this.call("ticket.close", params);
+  }
+
+  ticketReopen(params: Params<"ticket.reopen">) {
+    return this.call("ticket.reopen", params);
+  }
+
+  ticketCancel(params: Params<"ticket.cancel">) {
+    return this.call("ticket.cancel", params);
+  }
+
+  ticketHoldSet(params: Params<"ticket.hold_set">) {
+    return this.call("ticket.hold_set", params);
   }
 
   groupGoalGet(params: Params<"group.goal_get">) {
