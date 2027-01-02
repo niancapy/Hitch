@@ -179,16 +179,18 @@ export function useRoomViews(gateway: Gateway, active: boolean, navigate: (open:
       else next.delete(selected);
       return next;
     })} />;
-  const inspector = current && !current.deleted && <ContextInspector key={selected} tabs={[
-    { id: "goals", label: "目标与任务", icon: <ListChecks size={15} /> },
-    { id: "members", label: "成员", icon: <Users size={15} /> },
-    { id: "edit", label: "群设置", icon: <Settings size={15} /> },
-  ]} activeTab={panel.tab} onSelectTab={panel.setTab} onClose={panel.close}>
-    <div onKeyDown={panel.onKeyDown} className="inspector-group">
-      {panel.tab === "goals" ? <div className="room-drawer planning"><RoomGoals room={current} gateway={gateway} /></div> :
-        <RoomDialog key={panel.tab} kind={panel.tab === "members" ? "members" : "edit"} room={current}
-          gateway={gateway} write={write} close={panel.close} open={open} />}
-    </div>
-  </ContextInspector>;
+  const inspector = current && !current.deleted ? <div className="bot-context" onKeyDown={panel.onKeyDown}>
+    <ContextInspector key={selected} tabs={[
+      { id: "goals", label: "目标与任务", icon: <ListChecks size={15} /> },
+      { id: "members", label: "成员", icon: <Users size={15} /> },
+      { id: "edit", label: "群设置", icon: <Settings size={15} /> },
+    ]} activeTab={panel.tab} onSelectTab={panel.setTab} onClose={panel.close}>
+      <div className="inspector-group">
+        {panel.tab === "goals" ? <div className="room-drawer planning"><RoomGoals room={current} gateway={gateway} /></div> :
+          <RoomDialog key={panel.tab} kind={panel.tab === "members" ? "members" : "edit"} room={current}
+            gateway={gateway} write={write} close={panel.close} open={open} />}
+      </div>
+    </ContextInspector>
+  </div> : null;
   return { sidebar, actions, preview, modal, chat, menuItems, inspector, ...panel };
 }

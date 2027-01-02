@@ -14,8 +14,10 @@ export function useChatInspector(active: boolean, initial: string) {
   const [visible, setVisible] = useState(false);
   const trigger = useRef<HTMLElement | null>(null);
   useEffect(() => {
-    if (!active) setVisible(false);
-    else if (!visible) trigger.current?.focus();
+    if (!active) {
+      trigger.current = null;
+      setVisible(false);
+    } else if (!visible) trigger.current?.focus();
   }, [active, visible]);
 
   function show(next: string, source?: HTMLElement) {
@@ -25,7 +27,7 @@ export function useChatInspector(active: boolean, initial: string) {
   }
   function close() { setVisible(false); }
   function onKeyDown(event: KeyboardEvent) {
-    if (event.key === "Escape" && !event.defaultPrevented) {
+    if (event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing) {
       event.preventDefault();
       close();
     }

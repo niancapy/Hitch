@@ -3642,6 +3642,9 @@ it("Bots keeps an unsaved mind open when an apparently online host times out in 
   await click("放弃修改");
   expect(screen.queryByRole("tab", { name: "文件" })).toBeNull();
   expect(screen.queryByRole("dialog")).toBeNull();
+  await click("SOUL 与记忆");
+  expect(screen.queryByRole("button", { name: "放弃草稿…" })).toBeNull();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("SOUL.md 正文").value).not.toBe("不要丢失");
 });
 
 it("Bots closes the mind drawer after tab navigation", async () => {
@@ -5202,4 +5205,115 @@ it("Orca assembly routes decision gates and takeover proposals to the owning Bot
   expect(calls.filter(c => c.method === "inbox.resolve_proposal").map(c => c.params)).toEqual([
     { proposal_id: "gate", action: "approve", option: "继续校对" }, { proposal_id: "take", action: "approve" },
   ]);
+});
+
+it("Inspector closes from the Room members tab and restores focus to its trigger", async () => {
+  await mountRooms();
+  await click("打开群聊 校对组");
+  const trigger = screen.getByRole("button", { name: "成员" });
+  await click("成员");
+  const tab = screen.getByRole("tab", { name: "成员" });
+  tab.focus();
+  fireEvent.keyDown(tab, { key: "Escape" });
+  expect(screen.queryByRole("tablist", { name: "侧边栏" })).toBeNull();
+  expect(document.activeElement).toBe(trigger);
+});
+
+it("Inspector leaves Escape to the IME while composing a mind document", async () => {
+  await mountBots({ "bot.mind_get": mind });
+  await botMenu("SOUL 与记忆");
+  const input = screen.getByLabelText("SOUL.md 正文");
+  expect(fireEvent.keyDown(input, { key: "Escape", isComposing: true })).toBe(true);
+  expect(screen.getByLabelText("SOUL.md 正文")).toBe(input);
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(screen.queryByLabelText("SOUL.md 正文")).toBeNull();
+});
+
+it("Inspector reports a rejected mind save globally after switching tabs and keeps the draft", async () => {
+  let finish!: (result: Error) => void;
+  const { calls } = await mountBots({ "bot.mind_get": mind, "bot.mind_put": new Promise(resolve => { finish = resolve; }) });
+  await botMenu("SOUL 与记忆");
+  typeIn("SOUL.md 正文", "保留这次编辑");
+  await click("保存");
+  expect(calls).toContainEqual({ method: "bot.mind_put", params: { bot_id: bot.bot_id, soul_md: "保留这次编辑" } });
+  await mindTab("主页");
+  await act(async () => finish(new Error("SecretDetected")));
+  expect(screen.getByRole("button", { name: "关闭错误" }).closest('[role="alert"]')?.textContent)
+    .toContain("检测到密钥或敏感信息，请脱敏后重试。");
+  expect(screen.queryByText(/SecretDetected/)).toBeNull();
+  await mindTab("文件");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("SOUL.md 正文").value).toBe("保留这次编辑");
+});
+
+it("Inspector reports a failed binding removal after the Bot settings panel closes", async () => {
+  let finish!: (result: Error) => void;
+  const { calls } = await mountBots({
+    "bot.binding_list": [{ bot_id: bot.bot_id, binding_id: "b", node_id: "remote", local_path: "/repo", deleted: false }],
+    "bot.binding_delete": new Promise(resolve => { finish = resolve; }),
+  });
+  await botMenu("编辑设置");
+  await click("移除绑定");
+  expect(calls).toContainEqual({ method: "bot.binding_delete", params: { binding_id: "b" } });
+  await click("收起侧边栏");
+  await act(async () => finish(new Error("不允许移除此绑定")));
+  expect(screen.getByRole("button", { name: "关闭错误" }).closest('[role="alert"]')?.textContent)
+    .toContain("不允许移除此绑定");
+});
+
+it("Inspector scopes preview errors to the failed mind topic", async () => {
+  const owner = { bot_id: bot.bot_id, host_node_id: bot.host_node_id };
+  const { replies } = await mountBots({ "bot.mind_get": mind,
+    "bot.mind_list_files": { ...owner, files: ["memory/a.md", "memory/b.md"].map(path =>
+      ({ path, kind: "topic", editable: false, size_bytes: 5 })) },
+    "bot.mind_topic_get": new Error("主题不可用"),
+  });
+  await botMenu("SOUL 与记忆");
+  const open = (name: RegExp) => act(async () => fireEvent.click(screen.getByRole("button", { name })));
+  await open(/memory\/a.md/);
+  expect(screen.getByRole("alert").textContent).toContain("主题不可用");
+  replies["bot.mind_topic_get"] = { ...owner, path: "memory/b.md", content: "可读主题", truncated: false };
+  await open(/memory\/b.md/);
+  expect(screen.getByRole("region", { name: "只读预览" }).textContent).toContain("可读主题");
+  expect(screen.queryByText(/主题不可用/)).toBeNull();
+  replies["bot.mind_topic_get"] = new Error("主题不可用");
+  await open(/memory\/a.md/);
+  expect(screen.getByRole("alert").textContent).toContain("主题不可用");
+  await mindTab("MEMORY.md");
+  expect(screen.queryByText(/主题不可用/)).toBeNull();
+});
+
+it.each(["before", "during", "after"])("Inspector clears only the acknowledged draft when reopened %s the save reply", async timing => {
+  let finish!: (result: object) => void;
+  const { replies } = await mountBots({ "bot.mind_get": mind, "bot.mind_put": new Promise(resolve => { finish = resolve; }) });
+  await botMenu("SOUL 与记忆");
+  await mindTab("MEMORY.md");
+  typeIn("MEMORY.md 正文", "独立草稿");
+  await mindTab("SOUL.md");
+  typeIn("SOUL.md 正文", "已提交");
+  await click("保存");
+  await mindTab("主页");
+  let finishRead: ((result: object) => void) | undefined;
+  if (timing === "during") replies["bot.mind_get"] = new Promise(resolve => { finishRead = resolve; });
+  if (timing !== "after") await mindTab("文件");
+  const saved = { ...mind, soul_md: "已提交" };
+  replies["bot.mind_get"] = saved;
+  await act(async () => finish(saved));
+  if (finishRead) await act(async () => finishRead?.(mind));
+  if (timing === "after") await mindTab("文件");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("SOUL.md 正文").value).toBe("已提交");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "保存" }).disabled).toBe(true);
+  await mindTab("MEMORY.md");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("MEMORY.md 正文").value).toBe("独立草稿");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "保存" }).disabled).toBe(false);
+});
+
+it("Inspector counts only enabled unpaused routines in the Bot settings summary", async () => {
+  await mountBots({ "bot.routine_list": [routine,
+    { ...routine, routine_id: "paused", name: "暂停中", paused: true },
+    { ...routine, routine_id: "disabled", name: "已停用", enabled: false },
+  ] });
+  await botMenu("编辑设置");
+  expect(screen.getByRole("button", { name: /管理例程/ }).textContent).toContain("1 / 3 已启用");
+  expect(screen.getByText("每日校对").parentElement?.textContent).toContain("0 9 * * *");
+  for (const name of ["暂停中", "已停用"]) expect(screen.getByText(name).parentElement?.textContent).toContain("已暂停");
 });

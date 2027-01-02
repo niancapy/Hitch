@@ -2,11 +2,13 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BotDetails, BotMindFileEntry, BotMindTopicGetResult, BotMemoryHit, BotMindDocuments, BotMindHistoryResult } from "@hitch/protocol";
 import { Button, Input, Tabs, Textarea } from "@hitch/ui-core";
 import type { Gateway } from "./Bots";
+import { useEditorMounted } from "./useChatInspector";
 
 const tabs = { soul_md: "SOUL.md", memory_md: "MEMORY.md", search: "检索与遗忘", history: "修订历史" };
 type DocumentKey = "soul_md" | "memory_md";
 
-export type MindDraft = Partial<Record<DocumentKey, string>>;
+type DraftFields = Partial<Record<DocumentKey, string>>;
+export type MindDraft = { fields: DraftFields; onSaved?: (key: DocumentKey, value: string) => void };
 
 export function BotMind({ bot, gateway, online, close, drafts, file }: {
   drafts: Map<string, MindDraft>; file: string;
@@ -14,17 +16,16 @@ export function BotMind({ bot, gateway, online, close, drafts, file }: {
 }) {
   const { client } = gateway;
   const { bot_id } = bot;
+  const mounted = useEditorMounted();
   const [docs, setDocs] = useState<BotMindDocuments>();
   const [history, setHistory] = useState<BotMindHistoryResult>();
-  const [draft, updateDraft] = useState<MindDraft>(() => drafts.get(bot_id) ?? {});
-  function setDraft(next: MindDraft) {
-    drafts.set(bot_id, next);
-    updateDraft(next);
-  }
+  const [draft, setDraft] = useState<DraftFields>(() => drafts.get(bot_id)?.fields ?? {});
   const [active, setActive] = useState(file);
   const [entries, setEntries] = useState<BotMindFileEntry[]>([]);
   const [preview, setPreview] = useState<BotMindTopicGetResult>();
+  const [previewError, setPreviewError] = useState("");
   useEffect(() => {
+    setPreviewError("");
     if (!online || !entries.some(row => row.path === active)) return;
     let live = true;
     setPreview(undefined);
@@ -32,7 +33,7 @@ export function BotMind({ bot, gateway, online, close, drafts, file }: {
       if (result.bot_id !== bot_id || result.host_node_id !== bot.host_node_id || result.path !== active)
         throw new Error("文件归属不匹配");
       if (live) setPreview(result);
-    }).catch(cause => { if (live) setError(String(cause)); });
+    }).catch(cause => { if (live) setPreviewError(String(cause)); });
     return () => { live = false; };
   }, [active, entries, online, client, bot_id, bot.host_node_id]);
   const dirty = Object.keys(draft).length > 0;
@@ -74,6 +75,20 @@ export function BotMind({ bot, gateway, online, close, drafts, file }: {
     return () => { version.current++; };
   }, [online]);
 
+  // A save can finish after the same Bot has reopened in a new editor.
+  useLayoutEffect(() => {
+    const entry: MindDraft = {
+      fields: draft,
+      onSaved(key, value) {
+        setDraft(entry.fields);
+        if (loading && online) void refresh();
+        else setDocs(prev => prev && { ...prev, [key]: value });
+      },
+    };
+    drafts.set(bot_id, entry);
+    return () => { delete entry.onSaved; };
+  }, [bot_id, drafts, draft, loading, online]);
+
   async function run(action: () => Promise<void>) {
     if (disabled) return;
     setError("");
@@ -86,7 +101,9 @@ export function BotMind({ bot, gateway, online, close, drafts, file }: {
       await action();
       setConfirm("");
     } catch (cause) {
-      setError(/secret|redact/i.test(String(cause)) ? "检测到密钥或敏感信息，请脱敏后重试。" : String(cause));
+      const message = /secret|redact/i.test(String(cause)) ? "检测到密钥或敏感信息，请脱敏后重试。" : String(cause);
+      if (mounted.current) setError(message);
+      else gateway.setError(message);
     } finally {
       setBusy(false);
     }
@@ -97,15 +114,23 @@ export function BotMind({ bot, gateway, online, close, drafts, file }: {
     if (value === undefined) return;
     const current = version.current;
     const saved = await client.botMindPut({ bot_id, [key]: value });
-    if (current !== version.current) return;
     if (saved.bot_id !== bot_id) throw new Error("文件归属不匹配");
-    setDocs(saved);
-    const next = { ...draft };
+    const latest = drafts.get(bot_id);
+    const next = { ...latest?.fields };
     delete next[key];
+    if (current !== version.current) {
+      if (saved[key] === value && latest?.fields[key] === value) {
+        latest.fields = next;
+        latest.onSaved?.(key, value);
+      }
+      return;
+    }
+    setDocs(saved);
     setDraft(next);
     await refresh(saved[key] === value ? "已保存" : "宿主已处理或脱敏内容，请核对保存结果。");
   }
 
+  const alert = error || previewError;
   const topic = query.trim();
   const blocked = disabled || dirty;
   const topics = entries.filter(entry => entry.kind === "topic");
@@ -132,10 +157,10 @@ export function BotMind({ bot, gateway, online, close, drafts, file }: {
       {!online && <p role="alert">宿主设备离线或状态未确认，暂时无法读写。<Button onClick={() => gateway.refreshBots(true)}>刷新设备</Button></p>}
       {online && loading && <p role="status">读取中…</p>}
       {notice && <p role="status">{notice}</p>}
-      {error && <p role="alert">{error} <Button disabled={disabled} onClick={() => refresh()}>刷新</Button></p>}
+      {alert && <p role="alert">{alert} <Button disabled={disabled} onClick={() => refresh()}>刷新</Button></p>}
       {confirm === "discard" && <div className="row flex-wrap">放弃未保存的修改？
         <Button onClick={() => setConfirm("")}>继续编辑</Button>
-        <Button className="danger" onClick={() => { setDraft({}); close(); }}>放弃修改</Button>
+        <Button className="danger" onClick={() => { drafts.delete(bot_id); close(); }}>放弃修改</Button>
       </div>}
       {(["soul_md", "memory_md"] as const).map(key => <Tabs.Content key={key} value={key}>
         <Textarea rows={16} aria-label={tabs[key] + " 正文"} value={draft[key] ?? docs?.[key] ?? ""}

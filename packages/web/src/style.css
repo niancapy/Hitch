@@ -485,7 +485,7 @@
 .context-inspector .planning-list { max-height: 48dvh; }
 .context-inspector :is(.room-drawer, .bot-mind article, .approval-bar) { max-height: 64dvh; overflow: auto; }
 .context-inspector .approval-bar-header { flex-wrap: wrap; }
-.context-inspector .inspector-list, .context-inspector .file-tree, .context-inspector pre, .worker-report {
+.context-inspector .inspector-list, .context-inspector .inspector-group > .file-tree, .context-inspector pre, .worker-report {
   max-height: min(58dvh, 600px);
   overflow: auto;
   overscroll-behavior: contain;

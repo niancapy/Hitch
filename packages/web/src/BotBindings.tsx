@@ -2,10 +2,12 @@ import { useEffect, useState } from "react";
 import type { AutonomyMode, BotDetails, BotDeviceBinding, ProjectTakeover } from "@hitch/protocol";
 import { Button } from "@hitch/ui-core";
 import type { Gateway } from "./Bots";
+import { useEditorMounted } from "./useChatInspector";
 
 export function BotBindings({ gateway, bot, online }: { gateway: Gateway; bot: BotDetails; online: boolean }) {
   const { client, projects, mounts, reconnectEpoch } = gateway;
   const { bot_id } = bot;
+  const mounted = useEditorMounted();
   const [data, setData] = useState<{ bindings: BotDeviceBinding[]; takeovers: ProjectTakeover[] }>();
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -34,7 +36,9 @@ export function BotBindings({ gateway, bot, online }: { gateway: Gateway; bot: B
       setMountId("");
       reload();
     } catch (cause) {
-      setError(String(cause));
+      const message = String(cause);
+      if (mounted.current) setError(message);
+      else gateway.setError(message);
     } finally {
       setSaving(false);
     }
