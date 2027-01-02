@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { BotRoutine, RoomGoal, RoomGoalTask } from "@hitch/protocol";
 import type { OrchestrationTask, OrchestratorSnapshot, WorkerDelivery, WorkerGate, DiffFile, NodeAgentSlotConfig, NodeSettingsSnapshot, PermissionRequest, ReviewBatchSubmission } from "@hitch/protocol";
 import { App } from "../src/App";
-import { openNewChatDraft, openThreadInWorkspace } from "./testHelpers";
+import { openTabHandoff, openNewChatDraft, openThreadInWorkspace } from "./testHelpers";
 
 const codex: NodeAgentSlotConfig = {
   adapter: { slot: "codex" }, label: "Codex", enabled: true, binary_path: null,
@@ -11,6 +11,7 @@ const codex: NodeAgentSlotConfig = {
   opens_as: "follow_default", tui_command: null, tui_extra_args: [],
 };
 const settings: NodeSettingsSnapshot = {
+  external_skill_sync: { enabled: false, targets: ["shared"] },
   node_id: "local", display_name: "Local", os_arch: "test", daemon_version: "2", config_revision: 7,
   worktree_root: "/test", enable_os_sandbox: false, auto_allow_command_prefixes: [],
   today_api_spent_usd: 0, daily_api_cap_usd: 10, builtin_pi_providers: [],
@@ -62,6 +63,8 @@ async function mount(compact = false, onBackgroundPermission?: (request: Permiss
     "group.list": [],
     "bot.list": [],
     "bot.binding_list": [],
+    "bot.routine_list": [],
+    "bot.mind_list_files": { bot_id: "bot-1", host_node_id: "remote", files: [] },
     "bot.mind_history": ({ bot_id }: { bot_id: string }) => ({ bot_id, session_frozen: false, commits: [] }),
     "takeover.list": [],
     "turn.continuation_list": { continuations: [] },
@@ -166,11 +169,11 @@ function typeIn(label: string, value: string) {
 }
 
 async function openInspectorDiffTab() {
-  if (!screen.queryByRole("tab", { name: /^Diff/ })) {
+  if (!screen.queryByRole("tab", { name: /^Git 更改/ })) {
     await click("切换检查器");
   }
   await act(async () => {
-    fireEvent.mouseDown(screen.getByRole("tab", { name: /^Diff/ }), { button: 0 });
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /^Git 更改/ }), { button: 0 });
   });
 }
 
@@ -498,7 +501,7 @@ it("synchronizes both themes, favicon and browser chrome and opens mobile Inspec
   await click("切换检查器");
   expect(screen.getByRole("dialog", { name: "检查器" })).toBeTruthy();
   await act(async () => {
-    fireEvent.mouseDown(screen.getByRole("tab", { name: "Diff" }), { button: 0 });
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Git 更改" }), { button: 0 });
   });
   expect(screen.getByText(/当前对话未绑定 Git 仓库，暂无代码变更/)).toBeTruthy();
 });
@@ -776,7 +779,7 @@ it("splits Chat, TUI and Shell, sends a review only to the active TUI and detach
   await waitFor(() => expect(calls).toContainEqual({ method: "pty.attach",
     params: { pty_id: "p", target_node_id: "local", last_byte_offset: 0 } }));
   const tabs = screen.getByRole("navigation", { name: "会话标签" }).parentElement!;
-  fireEvent.click(within(tabs).getByRole("button", { name: "Split Right" }));
+  fireEvent.click(within(tabs).getByRole("button", { name: "向右拆分" }));
   expect(screen.getByText("chat text")).toBeTruthy();
   const shell = { ...tui, pty_id: "s", title: "bash", session_kind: { kind: "plain_shell", shell_override: null } };
   replies["pty.spawn"] = shell;
@@ -785,8 +788,9 @@ it("splits Chat, TUI and Shell, sends a review only to the active TUI and detach
   expect(screen.queryByLabelText("终端抽屉")).toBeNull();
   expect(calls).toContainEqual({ method: "pty.spawn", params: expect.objectContaining({ cwd: "/example", session_kind: shell.session_kind }) });
   expect(document.querySelectorAll(".xterm")).toHaveLength(2);
-  fireEvent.click(within(tabs).getByRole("button", { name: "Split Down" }));
-  expect(screen.getByLabelText("Split Down").getAttribute("aria-pressed")).toBe("true");
+  fireEvent.contextMenu(tabs.querySelector(".ws-tab.is-active")!);
+  fireEvent.click(screen.getByRole("menuitem", { name: "向下拆分" }));
+  expect(document.querySelector(".session-grid.down")?.querySelectorAll(".session-pane")).toHaveLength(3);
   // Focus back to TUI tab Pi so review annotation targets p
   await act(async () => { fireEvent.click(within(tabs).getByRole("button", { name: "Pi" })); });
   expect(calls).toContainEqual({ method: "workspace.diff", params: { thread_id: "t", turn_id: "turn" } });
@@ -1224,7 +1228,7 @@ it("retains a rejected handoff and subscribes to the new device thread with stru
     ...remoteReplies, "thread.subscribe": [], "agent.capabilities_refresh": modelCatalog,
   });
   await click("Codex · t");
-  await click("换引擎接力");
+  await openTabHandoff();
   const dialog = within(screen.getByRole("dialog"));
   expect(dialog.queryByRole("option", { name: "Claude" })).toBeNull();
   await act(async () => { fireEvent.change(dialog.getByLabelText("目标设备"), { target: { value: "remote" } }); });
@@ -2930,7 +2934,7 @@ it("Orca keeps the live composer and tab through approvals, hosts, settings and 
   const tabs = screen.getByRole("navigation", { name: "会话标签" });
   expect(document.querySelector("header.topbar")?.contains(tabs)).toBe(true);
   expect(screen.queryByLabelText("终端抽屉")).toBeNull();
-  expect(screen.queryByRole("tab", { name: "Diff" })).toBeNull();
+  expect(screen.queryByRole("tab", { name: "Git 更改" })).toBeNull();
   await click("审批");
   expect(screen.getByLabelText("消息")).toBe(composer);
   expect(screen.getByRole("navigation", { name: "会话标签" })).toBe(tabs);
@@ -2951,7 +2955,7 @@ it("Orca keeps the live composer and tab through approvals, hosts, settings and 
   }
   expect(calls.filter(c => c.method === "thread.subscribe").map(c => c.params)).toEqual([expect.objectContaining({ thread_id: "t" })]);
   await click("查看 Diff");
-  expect(screen.getByRole("tab", { name: "Diff" }).getAttribute("aria-selected")).toBe("true");
+  expect(screen.getByRole("tab", { name: "Git 更改" }).getAttribute("aria-selected")).toBe("true");
   expect(screen.getByRole("separator", { name: "调整检查器宽度" }).getAttribute("aria-valuenow")).toBe("360");
 });
 
@@ -3042,14 +3046,14 @@ it("opens the manual picker from Composer even with a live TUI and keeps its xte
     params: { pty_id: "p", target_node_id: "local", last_byte_offset: 0 } }));
   await click("新建标签页");
   fireEvent.click(screen.getByRole("menuitem", { name: "新建 Agent 对话" }));
-  await click("Split Right");
+  await click("向右拆分");
   typeIn("消息", "保留草稿");
   await click("选择终端或 TUI Agent");
   const dialog = screen.getByRole("dialog", { name: "选择终端或 TUI Agent" });
   expect(within(dialog).getByRole("button", { name: "普通终端 (Shell)" })).toBeTruthy();
   fireEvent.keyDown(dialog, { key: "Escape" });
   expect(screen.getByDisplayValue("保留草稿")).toBeTruthy();
-  expect(screen.getByLabelText("Split Right").getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByLabelText("向右拆分").getAttribute("aria-pressed")).toBe("true");
   expect(calls.filter(c => ["pty.spawn", "pty.attach", "pty.detach"].includes(c.method)).map(c => c.method))
     .toEqual(["pty.spawn", "pty.attach"]);
 });
@@ -3077,6 +3081,11 @@ function panelData(...tasks: OrchestrationTask[]): OrchestratorSnapshot {
   })) };
 }
 
+async function openChecks() {
+  await click("切换检查器");
+  await mindTab("检查项与子任务");
+}
+
 async function mountParent(data: OrchestratorSnapshot) {
   const result = await mount(false, undefined, [], {
     ...remoteReplies, "inbox.list": [], "thread.subscribe": [], "orchestrator.tasks_list": data,
@@ -3085,6 +3094,7 @@ async function mountParent(data: OrchestratorSnapshot) {
     })),
   });
   await click("Codex · t");
+  await openChecks();
   return result;
 }
 
@@ -3228,6 +3238,7 @@ it("routes a mounted parent to its owner and never replaces a newer gate with an
     "thread.list": [{ thread_id, origin_node_id: "remote", thread_kind: "direct", adapter: { slot: "codex" }, workspace_path: "/example" }],
   });
   await click("Codex · chat_loc");
+  await openChecks();
   expect(calls).toContainEqual({ method: "orchestrator.tasks_list", params: scope });
   expandPanel();
   expect(screen.queryByRole("button", { name: "允许本次" })).toBeNull();
@@ -3327,6 +3338,7 @@ it("cancels unstarted work on Hold at the parent and trusts its latest execution
     "orchestrator.task_cancel": { cancelled: true },
   });
   await click("Codex · t");
+  await openChecks();
   expandPanel();
   replies["orchestrator.tasks_list"] = panelData({ ...task, reachability: "unreachable", pending_gate: gate });
   await click("取消 build");
@@ -3347,6 +3359,7 @@ it("recovers missed Mesh updates for an empty remote panel without a WebSocket r
   });
   vi.useFakeTimers();
   await click("Codex · chat_loc");
+  await openChecks();
   expect(screen.queryByRole("region", { name: "子任务" })).toBeNull();
   replies["orchestrator.tasks_list"] = { ...empty, hold: true };
   await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
@@ -3622,9 +3635,16 @@ it("Bots keeps an unsaved mind open when an apparently online host times out in 
   expect(screen.getByLabelText<HTMLTextAreaElement>("SOUL.md 正文").value).toBe("不要丢失");
   expect(calls).toContainEqual({ method: "bot.list", params: { target_node_id: "remote" } });
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "保存" }).disabled).toBe(true);
-  await click("关闭");
+  await click("收起侧边栏");
+  await click("SOUL 与记忆");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("SOUL.md 正文").value).toBe("不要丢失");
+  await click("放弃草稿…");
   await click("放弃修改");
+  expect(screen.queryByRole("tab", { name: "文件" })).toBeNull();
   expect(screen.queryByRole("dialog")).toBeNull();
+  await click("SOUL 与记忆");
+  expect(screen.queryByRole("button", { name: "放弃草稿…" })).toBeNull();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("SOUL.md 正文").value).not.toBe("不要丢失");
 });
 
 it("Bots closes the mind drawer after tab navigation", async () => {
@@ -3632,7 +3652,8 @@ it("Bots closes the mind drawer after tab navigation", async () => {
   await click("打开对话 Scribe");
   await click("SOUL 与记忆");
   await mindTab("修订历史");
-  await click("关闭");
+  await click("收起侧边栏");
+  expect(screen.queryByRole("tab", { name: "修订历史" })).toBeNull();
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
@@ -3922,7 +3943,7 @@ it("Rooms manages membership and mute independently by Bot ID on the bound host"
   const { calls, replies } = await mountRooms({ "group.add_member": both, "group.remove_member": room,
     "group.set_member_muted": { ...room, members: [{ ...scribe, muted: true }, author] } });
   await roomMenu("成员管理");
-  expect(screen.getByRole("dialog").textContent).toMatch(/Scribe.*DevBox.*在线/);
+  expect(screen.getByRole("tabpanel").textContent).toMatch(/Scribe.*DevBox.*在线/);
   await click("添加 Author");
   expect(calls).toContainEqual({ method: "group.add_member", params: { group_id: "r", bot_id: "bot-2", bot_host_node_id: "local" } });
   await click("静音 Scribe");
@@ -4066,13 +4087,15 @@ it("Rooms edits multi-host membership in order without depending on a push for e
   const { calls } = await mountRooms({ "group.add_member": both, "group.update": switched,
     "group.remove_member": { ...switched, members: [author] } });
   await roomMenu("编辑群设置");
-  const form = within(screen.getByRole("dialog"));
+  const form = within(screen.getByRole("tabpanel"));
   fireEvent.click(form.getByRole("checkbox", { name: /Scribe/ }));
   fireEvent.click(form.getByRole("checkbox", { name: /Author/ }));
   typeIn("回复模式", "default_bot");
   typeIn("默认 Bot", "bot-2");
   await click("保存设置");
   expect(calls.filter(c => c.method.startsWith("group.") && c.method !== "group.list")).toEqual([
+    { method: "group.list_messages", params: { group_id: "r", limit: 51, since: 0 } },
+    { method: "group.get", params: { group_id: "r" } },
     { method: "group.add_member", params: { group_id: "r", bot_id: "bot-2", bot_host_node_id: "local" } },
     { method: "group.update", params: expect.objectContaining({ group_id: "r", expected_last_hlc_key: "001",
       reply_mode: "default_bot", default_bot_id: "bot-2" }) },
@@ -4111,7 +4134,7 @@ it("Rooms preserves the committed pause after a stop-confirmation failure and ig
   await act(async () => finish(room));
   await click("成员");
   expect(screen.getByRole("button", { name: "取消静音 Scribe" })).toBeTruthy();
-  await act(async () => fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "关闭" })));
+  await click("收起侧边栏");
   const paused = { ...room, paused: true, last_hlc_key: "002" };
   replies["group.list"] = [paused];
   replies["group.get"] = paused;
@@ -4446,7 +4469,7 @@ it("Planning protects the original goal revision, reloads on conflict and confir
   await click("确认清空");
   expect(calls).toContainEqual({ method: "group.goal_clear", params: { group_id: "r", expected_revision: 5, request_id: uuid } });
   expect(text()).toBe("");
-  await click("关闭");
+  await click("收起侧边栏");
   await waitFor(() => expect(document.activeElement).toBe(trigger));
 });
 
@@ -4585,7 +4608,7 @@ it("Planning edits only changed routine fields, protects drafts, pauses, resumes
   await click("确认删除");
   expect(calls).toContainEqual({ method: "bot.routine_delete", params: { ...base, expected_revision: 8 } });
   expect(screen.queryByRole("article", { name: "每日校对" })).toBeNull();
-  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  fireEvent.keyDown(screen.getByText("暂无事项需要你"), { key: "Escape" });
   await waitFor(() => expect(document.activeElement).toBe(trigger));
 });
 
@@ -4598,7 +4621,7 @@ it("Planning preserves an uncertain run across reopen and reconciles only the cu
   expect(calls.filter(c => c.method === "bot.routine_list").map(c => c.params)).toEqual([{ bot: "bot-1" }]);
   await click("立即运行");
   expect(screen.getByRole("alert").textContent).toContain("timeout");
-  await click("关闭");
+  await click("收起侧边栏");
   await click("例程");
   const runs = () => calls.filter(c => c.method === "bot.routine_run").map(c => c.params);
   expect(runs()).toEqual([{ bot: "bot-1", routine_id: "daily", expected_revision: 4, request_id: uuid }]);
@@ -4700,7 +4723,7 @@ it("Planning rechecks remote host availability before writes and retains the off
   typeIn("提示词", "离线保留");
   replies["hosts.list"] = { ...hosts, servers: [{ ...server, online: false }] };
   await click("保存例程");
-  expect(screen.getByRole("dialog").textContent).toContain("离线");
+  expect(screen.getByRole("tabpanel").textContent).toContain("离线");
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "保存例程" }).disabled).toBe(true);
   expect(screen.getByLabelText<HTMLTextAreaElement>("提示词").value).toBe("离线保留");
   expect(calls.filter(c => planMethod.test(c.method))).toEqual([{ method: "bot.routine_list", params: { bot: "bot-1" } }]);
@@ -4719,7 +4742,7 @@ it("Planning releases an offline save without letting its late reply unlock a la
   await click("保存例程");
   replies["bot.list"] = ({ target_node_id }: { target_node_id?: string }) => target_node_id ? new Error("Host timeout") : [];
   await act(async () => fireEvent.focus(window));
-  expect(screen.getByRole("dialog").textContent).toContain("离线");
+  expect(screen.getByRole("tabpanel").textContent).toContain("离线");
   replies["bot.list"] = [bot];
   await act(async () => fireEvent.focus(window));
   expect(save().disabled).toBe(false);
@@ -4746,9 +4769,9 @@ it.each([["打开群聊 校对组", "目标", "新建任务"], ["打开对话 Sc
     vi.useFakeTimers();
     act(() => socket.onclose!());
     expect(screen.getByRole<HTMLButtonElement>("button", { name: action }).disabled).toBe(true);
-    expect(screen.getByRole("dialog").textContent).toContain("离线");
+    expect(screen.getByRole("tabpanel").textContent).toContain("离线");
     await act(async () => { await vi.advanceTimersByTimeAsync(500); socket.onopen!(); });
-    expect(screen.getByRole("dialog").textContent).toContain(entry === "目标" ? "校对清单" : "每周检查");
+    expect(screen.getByRole("tabpanel").textContent).toContain(entry === "目标" ? "校对清单" : "每周检查");
     const before = calls.filter(c => planMethod.test(c.method));
     vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ node_id: "local", display_name: "Local", bots_enabled: false })));
     act(() => socket.onclose!());
@@ -4757,7 +4780,7 @@ it.each([["打开群聊 校对组", "目标", "新建任务"], ["打开对话 Sc
     push("event.bot_routine_updated", routineEvent);
     push("event.group_resync", {});
     await act(async () => vi.advanceTimersByTimeAsync(60_000));
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("tablist", { name: "侧边栏" })).toBeNull();
     expect(screen.queryByText(entry)).toBeNull();
     expect(calls.filter(c => planMethod.test(c.method))).toEqual(before);
   });
@@ -4773,7 +4796,7 @@ it.each(["目标", "例程"])("Planning removes the %s drawer and ignores update
   }));
   push("event.group_goal_updated", { group_id: "r" });
   push("event.bot_routine_updated", routineEvent);
-  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("tablist", { name: "侧边栏" })).toBeNull();
   expect(screen.getByRole("alert").textContent).toContain(group ? "群组已删除" : "Bot 已删除");
   expect(calls.filter(c => planMethod.test(c.method))).toEqual(before);
 });
@@ -4820,7 +4843,7 @@ it("Planning refuses to clear a newer goal and to delete a changed routine", asy
   await act(async () => push("event.group_goal_updated", { group_id: "r" }));
   expect(screen.getByRole("alert").textContent).toContain("版本冲突");
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "确认清空" }).disabled).toBe(true);
-  await click("关闭");
+  await click("收起侧边栏");
   await click("打开对话 Scribe");
   await click("例程");
   await click("删除例程");
@@ -4852,7 +4875,7 @@ it("Planning binds a visible retry to the original request even if the first rec
   await click("打开对话 Scribe");
   await click("例程");
   await click("立即运行");
-  await click("关闭");
+  await click("收起侧边栏");
   await click("例程");
   let confirm!: (result: typeof hosts) => void;
   replies["hosts.list"] = new Promise<typeof hosts>(resolve => { confirm = resolve; });
@@ -4864,4 +4887,433 @@ it("Planning binds a visible retry to the original request even if the first rec
   const attempts = calls.filter(c => c.method === "bot.routine_run").map(c => c.params);
   expect(attempts[0]).toEqual({ bot: "bot-1", routine_id: "daily", expected_revision: 4, request_id: uuid });
   expect(attempts).toEqual([attempts[0], attempts[0]]);
+});
+
+it("Orca assembly checks skills lazily, patches selection and writes the current revision", async () => {
+  const status = { node_id: "local", config_revision: 7, targets: [
+    { target: "shared", path: "~/.agents/skills", status: "modified", skills: [] },
+  ] };
+  const { calls } = await mount(false, undefined, [], {
+    "agent.capabilities_refresh": modelCatalog,
+    "node.settings_patch": ({ patch, expected_revision }: { patch: object; expected_revision: number }) =>
+      ({ ...settings, ...patch, config_revision: expected_revision + 1 }),
+    "node.skills_status": { ...status, config_revision: 9 }, "node.skills_install": { ...status, config_revision: 9 },
+    "node.skills_uninstall": { ...status, config_revision: 9 },
+  });
+  await click("设备设置");
+  await click("模型与供应商");
+  expect(calls.map(c => c.method)).not.toContain("node.skills_status");
+  const toggle = screen.getByRole("switch", { name: "启用外部终端技能持久化" });
+  expect(toggle.getAttribute("aria-checked")).toBe("false");
+  await act(async () => fireEvent.click(toggle));
+  expect(calls).toContainEqual({ method: "node.settings_patch", params: { target_node_id: "local",
+    expected_revision: 7, patch: { external_skill_sync: { enabled: true, targets: ["shared"] } } } });
+  await act(async () => fireEvent.click(screen.getByRole("checkbox", { name: "Codex" })));
+  expect(calls).toContainEqual({ method: "node.settings_patch", params: { target_node_id: "local",
+    expected_revision: 8, patch: { external_skill_sync: { enabled: true, targets: ["shared", "codex"] } } } });
+  await click("检查状态");
+  expect(calls.at(-1)).toEqual({ method: "node.skills_status", params: { target_node_id: "local" } });
+  expect(screen.getByText("已修改").parentElement?.textContent).toContain("~/.agents/skills");
+  for (const [action, method] of [["安装或更新", "node.skills_install"], ["卸载托管技能", "node.skills_uninstall"]] as const) {
+    await click(action);
+    expect(calls).toContainEqual({ method, params: { target_node_id: "local", expected_revision: 9, targets: ["shared", "codex"] } });
+  }
+});
+
+it("Orca assembly ignores a late skills check after switching devices", async () => {
+  let finish!: (value: unknown) => void;
+  const { replies } = await mount(false, undefined, [], { ...remoteReplies, "agent.capabilities_refresh": modelCatalog,
+    "node.skills_status": new Promise(resolve => { finish = resolve; }) });
+  await click("设备设置");
+  await click("模型与供应商");
+  await click("检查状态");
+  await act(async () => fireEvent.click(within(screen.getByRole("navigation", { name: "设置设备" }))
+    .getByRole("button", { name: /DevBox/ })));
+  replies["node.skills_status"] = { node_id: "remote", config_revision: remote.config_revision,
+    targets: [{ target: "codex", path: "remote-dir", status: "installed", skills: [] }] };
+  await click("检查状态");
+  await act(async () => finish({ node_id: "local", config_revision: 7,
+    targets: [{ target: "codex", path: "local-dir", status: "conflict", skills: [] }] }));
+  expect(screen.getByText("已同步").parentElement?.textContent).toContain("remote-dir");
+  expect(screen.queryByText("冲突")).toBeNull();
+});
+
+it("Orca assembly keeps Home and compact Bot and Room navigation independent", async () => {
+  await mountRooms();
+  await click("收起 Bots");
+  expect(screen.queryByRole("region", { name: "Bots 列表" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Home" })).toBeTruthy();
+  await click("打开对话 Scribe");
+  expect(screen.getByRole("region", { name: "Bot 对话" }).textContent).toContain("@scribe");
+  await click("打开群聊 校对组");
+  await click("成员");
+  expect(screen.getByRole("tab", { name: "成员" }).getAttribute("aria-selected")).toBe("true");
+  expect(screen.getByRole("region", { name: "群聊" }).textContent).toContain("校对组");
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("Orca assembly persists chat width and active pane shortcuts without hijacking input", async () => {
+  const storage = new Map<string, string>();
+  await mount(false, undefined, ["t"], { "thread.subscribe": [] }, false, storage);
+  await click("Codex · t");
+  expect(screen.queryByRole("button", { name: "换引擎接力" })).toBeNull();
+  await click("聊天设置");
+  fireEvent.click(screen.getByRole("menuitemradio", { name: "全宽" }));
+  fireEvent.keyDown(document, { key: "Escape" });
+  const pane = document.querySelector<HTMLElement>(".studio .history")!;
+  fireEvent.keyDown(pane, { key: "=", metaKey: true });
+  fireEvent.keyDown(screen.getByLabelText("消息"), { key: "-", metaKey: true });
+  expect(JSON.parse(storage.get("hitch.chat.display")!)).toEqual({ fontSizePx: 14, readingWidth: "full" });
+  expect(pane.closest<HTMLElement>("[style*='--chat-prose-size']")?.style.getPropertyValue("--chat-prose-size")).toBe("14px");
+  fireEvent.keyDown(pane, { key: "0", metaKey: true });
+  expect(JSON.parse(storage.get("hitch.chat.display")!).fontSizePx).toBe(13);
+});
+
+it("Orca assembly drills into Bot settings and subscribes to a WorkerRun without a composer", async () => {
+  const run = { run_id: "r", thread_id: "child", node_id: "remote", status: "completed", title: "检查构建",
+    created_at_ms: 1, updated_at_ms: 4001, finished_at_ms: 4001, adapter: codex.adapter,
+    workspace_path: "/work", pending_question: null,
+    report: { run_id: "r", status: "completed", executed_node_id: "remote", executed_adapter: codex.adapter,
+      fallback_used: false, truncated: false, pending_question: null, error_summary: null, finished_at_ms: 4001,
+      summary: "已通过", changed_files: ["src/test.ts"], diff_stats: "1 insertion" } };
+  const result = { bot_id: bot.bot_id, host_node_id: "remote", runs: [run] };
+  const { calls, replies } = await mountBots({ "thread.list": [botHome, {
+    ...botHome, bot_id: null, thread_kind: "worker_run", thread_id: "child",
+  }], "bot.worker_runs_list": { ...result,
+    runs: [{ ...run, status: "running", finished_at_ms: null, report: null }] },
+    "bot.routine_list": [routine] });
+  expect(screen.queryByText("Codex · child")).toBeNull();
+  await click("打开对话 Scribe");
+  await click("编辑设置");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByRole("button", { name: "删除 Bot…" })).toBeTruthy();
+  await click("返回 Scribe");
+  await mindTab("聊天");
+  expect(calls).toContainEqual({ method: "bot.worker_runs_list", params: { bot_id: "bot-1", limit: 200 } });
+  replies["thread.subscribe"] = [{ thread_id: "child", turn_id: "work", seq: 1, event_kind: "assistant_delta",
+    item_id: null, payload: { text: "正在检查构建日志" }, created_at_ms: 1 }];
+  await act(async () => fireEvent.click(screen.getByText("检查构建")));
+  expect(screen.getByText("正在检查构建日志")).toBeTruthy();
+  expect(calls).toContainEqual({ method: "thread.subscribe", params: { thread_id: "child", after_seq: 0 } });
+  expect(screen.queryByLabelText("消息")).toBeNull();
+  expect(screen.getByText("暂无交付报告")).toBeTruthy();
+  replies["bot.worker_runs_list"] = result;
+  await click("刷新任务会话");
+  expect(screen.getByText(/src\/test.ts/)).toBeTruthy();
+  replies["thread.subscribe"] = [];
+  await click("返回 Bot 对话");
+  expect(screen.queryByText("正在检查构建日志")).toBeNull();
+  expect(screen.getByLabelText("消息")).toBeTruthy();
+  await click("Bot 设置");
+  expect(screen.getByRole("button", { name: "返回 Scribe" })).toBeTruthy();
+});
+
+it("Orca assembly lists remote directories lazily and drops an old preview on workspace switch", async () => {
+  let finish!: (value: unknown) => void;
+  const source = { mount_id: "m", node_id: "remote", label: "测试挂载", local_path: "/repo", project_id: "p",
+    role: "primary-dev", strategy_kind: "in_place_exclusive", deleted: false, last_hlc_key: "1" };
+  const { calls, replies } = await mount(false, undefined, [], { ...remoteReplies,
+    "project.list": [{ project_id: "p", name: "项目甲", last_hlc_key: "1" }], "mount.list": [source],
+    "workspace.list_dir": ({ relative_path = "" }) => ({ mount_id: "m", relative_path, truncated: !relative_path, entries: relative_path
+      ? ["readme", "data", "denied", "note"].map(name => ({ name, relative_path: "src/" + name, kind: "file" })) : [{ name: "src", relative_path: "src", kind: "dir" }] }),
+    "workspace.read_file": { mount_id: "m", relative_path: "src/data", is_binary: true, content: "不可读内容" },
+  });
+  await click("工作区 测试挂载");
+  expect(calls.map(c => c.method)).not.toContain("workspace.list_dir");
+  await click("切换检查器");
+  expect(screen.getByText(/目录过大/)).toBeTruthy();
+  await click("src");
+  typeIn("筛选文件名", "data");
+  expect(screen.queryByRole("button", { name: "readme" })).toBeNull();
+  await click("data");
+  expect(screen.getByText(/二进制文件/)).toBeTruthy();
+  expect(screen.queryByText("不可读内容")).toBeNull();
+  typeIn("筛选文件名", "");
+  replies["workspace.read_file"] = Object.assign(new Error("Protected workspace path"), { code: 403 });
+  await click("denied");
+  expect(screen.getByText(/访问被拒绝/)).toBeTruthy();
+  replies["workspace.read_file"] = { mount_id: "m", relative_path: "src/note", content: "片段", truncated: true, size_bytes: 999 };
+  await click("note");
+  expect(screen.getByText(/内容已截断.*999 B/)).toBeTruthy();
+  replies["workspace.read_file"] = new Promise(resolve => { finish = resolve; });
+  await click("readme");
+  expect(calls).toContainEqual({ method: "workspace.read_file", params: {
+    mount_id: "m", target_node_id: "remote", relative_path: "src/readme" } });
+  await click("Home");
+  await act(async () => finish({ mount_id: "m", relative_path: "src/readme", content: "错误的旧内容" }));
+  expect(screen.queryByText("错误的旧内容")).toBeNull();
+  expect(screen.queryByRole("button", { name: "src" })).toBeNull();
+});
+
+it("Orca assembly scopes visible nodes, sleep, mounts and takeover to the inspected Bot", async () => {
+  const mount = { mount_id: "m", node_id: "local", project_id: "p", label: "校对工作区", local_path: "/repo", deleted: false };
+  const binding = { ...mount, bot_id: bot.bot_id, binding_id: "b", is_primary: false };
+  const { calls, replies } = await mountBots({
+    "project.list": [{ project_id: "p", name: "项目甲" }], "mount.list": [mount],
+    "bot.sleep": { ...bot, sleep_status: "sleeping" }, "bot.wake": bot, "bot.update": { ...bot, visible_nodes: ["remote", "local"] },
+    "bot.binding_upsert": binding, "bot.binding_delete": { deleted: true },
+    "takeover.bind": { project_id: "p", bot_id: bot.bot_id, takeover_id: "take", role: "owner", autonomy_mode: "supervised" },
+  });
+  await click("打开对话 Scribe");
+  await click("例程");
+  await click("Bot 设置");
+  const toggle = () => screen.getByRole("switch", { name: "运行状态" });
+  await act(async () => fireEvent.click(toggle()));
+  expect(calls).toContainEqual({ method: "bot.sleep", params: { bot_id: bot.bot_id } });
+  expect(toggle().getAttribute("aria-checked")).toBe("false");
+  await act(async () => fireEvent.click(toggle()));
+  expect(calls).toContainEqual({ method: "bot.wake", params: { bot_id: bot.bot_id } });
+  expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "DevBox" }).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("checkbox", { name: "Local" }));
+  typeIn("绑定目录", "m");
+  replies["bot.binding_list"] = [binding];
+  await click("绑定");
+  expect(calls).toContainEqual({ method: "bot.binding_upsert", params: {
+    bot_id: "bot-1", mount_id: "m", project_id: "p", node_id: "local", local_path: "/repo" } });
+  fireEvent.change(screen.getByRole("combobox", { name: /项目甲.*接管模式/ }), { target: { value: "supervised" } });
+  await click("应用接管模式");
+  expect(calls).toContainEqual({ method: "takeover.bind", params: {
+    bot_id: "bot-1", takeover_id: null, project_id: "p", autonomy_mode: "supervised", allowed_profiles: [], role: "owner" } });
+  replies["bot.binding_list"] = [];
+  await click("移除绑定");
+  expect(calls).toContainEqual({ method: "bot.binding_delete", params: { binding_id: "b" } });
+  await click("保存设置");
+  expect(calls).toContainEqual({ method: "bot.update", params: { bot: "bot-1", visible_nodes: ["remote", "local"] } });
+});
+
+it("Orca assembly opens read-only mind topics and ignores a late previous file", async () => {
+  const owner = { bot_id: bot.bot_id, host_node_id: bot.host_node_id };
+  let finish!: (result: object) => void;
+  const { replies, calls } = await mountBots({ "bot.mind_get": mind,
+    "bot.mind_list_files": { ...owner, files: [
+      { path: "MISTAKES.md", kind: "mistakes", editable: false, size_bytes: 42 },
+      { path: "memory/task.md", kind: "topic", editable: false, size_bytes: 333 },
+    ] },
+    "bot.mind_topic_get": new Promise(resolve => { finish = resolve; }),
+  });
+  await botMenu("SOUL 与记忆");
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: /MISTAKES.md/ })));
+  replies["bot.mind_topic_get"] = { ...owner, path: "memory/task.md", truncated: true, content: "文件片段" };
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: /memory\/task.md/ })));
+  expect(calls).toContainEqual({ method: "bot.mind_topic_get", params: { bot_id: "bot-1", path: "memory/task.md" } });
+  await act(async () => finish({ ...owner, path: "MISTAKES.md", content: "旧错题" }));
+  const preview = screen.getByRole("region", { name: "只读预览" });
+  expect(preview.textContent).toContain("文件片段");
+  expect(preview.textContent).toContain("已截断");
+  expect(preview.textContent).not.toContain("旧错题");
+  expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
+});
+
+it("Orca assembly shows checks and preserves the decision draft while inspecting history", async () => {
+  const { calls } = await mountParent(panelData({ ...task, pending_gate: gate }));
+  expect(screen.getByRole("tab", { name: "检查项与子任务" }).textContent).toContain("1");
+  expandPanel();
+  typeIn("答复", "检查草稿");
+  fireEvent.click(screen.getByText(/运行详情/));
+  await click("查看设备 DevBox");
+  await click("工作区");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("答复").value).toBe("检查草稿");
+  await mindTab("会话历史");
+  typeIn("搜索会话", "other");
+  expect(screen.queryByRole("region", { name: "子任务" })).toBeNull();
+  const history = within(screen.getByRole("tabpanel"));
+  expect(history.queryByText("Codex · t")).toBeNull();
+  await mindTab("检查项与子任务");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("答复").value).toBe("检查草稿");
+  await mindTab("会话历史");
+  await act(async () => fireEvent.click(within(screen.getByRole("tabpanel")).getByText("Codex · other")));
+  expect(calls).toContainEqual({ method: "thread.subscribe", params: { thread_id: "other", after_seq: 0 } });
+});
+
+it("Orca assembly preserves newer drafts when an old mind save completes after reopening", async () => {
+  let finish!: (result: object) => void;
+  const { calls } = await mountBots({ "bot.mind_get": mind, "bot.mind_put": new Promise(resolve => { finish = resolve; }) });
+  await botMenu("SOUL 与记忆");
+  typeIn("SOUL.md 正文", "先提交的版本");
+  await click("保存");
+  expect(calls).toContainEqual({ method: "bot.mind_put", params: { bot_id: bot.bot_id, soul_md: "先提交的版本" } });
+  await mindTab("主页");
+  await mindTab("文件");
+  typeIn("SOUL.md 正文", "切页后修改");
+  await mindTab("MEMORY.md");
+  typeIn("MEMORY.md 正文", "未保存的记忆");
+  await act(async () => finish({ ...mind, soul_md: "先提交的版本" }));
+  await mindTab("主页");
+  await mindTab("文件");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("SOUL.md 正文").value).toBe("切页后修改");
+  await mindTab("MEMORY.md");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("MEMORY.md 正文").value).toBe("未保存的记忆");
+});
+
+it("Orca assembly keeps agent settings available on older nodes without skill sync", async () => {
+  const { calls } = await mount(false, undefined, [], {
+    "node.settings_get": { ...settings, external_skill_sync: undefined }, "agent.capabilities_refresh": modelCatalog,
+  });
+  await click("设备设置");
+  await click("模型与供应商");
+  expect(screen.getByText(/请升级所选设备/)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "保存 Codex" })).toBeTruthy();
+  expect(calls.some(c => c.method.startsWith("node.skills_"))).toBe(false);
+});
+
+it("Orca assembly keeps the selected approval when opening and closing checks", async () => {
+  await mount(false, undefined, ["t"], { "thread.subscribe": [], "inbox.list": [request, { ...request, request_id: "r2" }] });
+  await click("Codex · t");
+  await click("下一条待审批");
+  typeIn("审批拒绝理由 r2", "需要审查");
+  await openChecks();
+  expect(within(screen.getByRole("tabpanel")).getByDisplayValue("需要审查")).toBeTruthy();
+  await click("切换检查器");
+  expect(screen.getByLabelText<HTMLInputElement>("审批拒绝理由 r2").value).toBe("需要审查");
+});
+
+it.each(["Bot", "Room"])("Orca assembly keeps the new %s editor open after a late save", async kind => {
+  let finish!: (value: object) => void;
+  const group = kind === "Room";
+  const field = group ? "群名" : "专长简介";
+  const method = group ? "group.update" : "bot.update";
+  const { calls } = await mountRooms({
+    "group.list": [room, otherRoom], "group.get": ({ group_id }: { group_id: string }) => group_id === "r" ? room : otherRoom,
+    [method]: new Promise(resolve => { finish = resolve; }),
+  });
+  await click(group ? "打开群聊 校对组" : "打开对话 Scribe");
+  await click("编辑设置");
+  typeIn(field, "旧编辑器");
+  await click("保存设置");
+  expect(calls.map(c => c.method)).toContain(method);
+  await click(group ? "打开群聊 讨论组" : "打开对话 Author");
+  await click("编辑设置");
+  typeIn(field, "当前草稿");
+  await act(async () => finish({ ...(group ? room : bot), last_hlc_key: "002" }));
+  expect(screen.getByLabelText<HTMLInputElement>(field).value).toBe("当前草稿");
+});
+
+it("Orca assembly routes decision gates and takeover proposals to the owning Bot", async () => {
+  const common = { bot_id: bot.bot_id, thread_id: bot.home_thread_id, created_at_ms: 1 };
+  const gate = { ...common, proposal_id: "gate", kind: "decision_gate", title: "是否继续校对", project_id: null,
+    summary_md: "检查完成", options: ["继续校对", "暂停校对"] };
+  const takeover = { ...common, proposal_id: "take", kind: "takeover_confirm", plan: { project_id: "sample",
+    mounts: [{ node_id: "local", local_path: "/work", strategy_kind: "manual", verify_commands: [] }] } };
+  const { calls, push } = await mountBots({ "inbox.list_proposals": [gate, { ...gate, bot_id: "other", proposal_id: "other" }],
+    "inbox.resolve_proposal": { status: "approved" } });
+  await click("打开对话 Scribe");
+  await click("例程");
+  await act(async () => push("event.inbox_item", takeover));
+  expect(screen.getByRole("tab", { name: "主页" }).textContent).toContain("2");
+  await click("继续校对");
+  await click("确认接管");
+  expect(calls.filter(c => c.method === "inbox.resolve_proposal").map(c => c.params)).toEqual([
+    { proposal_id: "gate", action: "approve", option: "继续校对" }, { proposal_id: "take", action: "approve" },
+  ]);
+});
+
+it("Inspector closes from the Room members tab and restores focus to its trigger", async () => {
+  await mountRooms();
+  await click("打开群聊 校对组");
+  const trigger = screen.getByRole("button", { name: "成员" });
+  await click("成员");
+  const tab = screen.getByRole("tab", { name: "成员" });
+  tab.focus();
+  fireEvent.keyDown(tab, { key: "Escape" });
+  expect(screen.queryByRole("tablist", { name: "侧边栏" })).toBeNull();
+  expect(document.activeElement).toBe(trigger);
+});
+
+it("Inspector leaves Escape to the IME while composing a mind document", async () => {
+  await mountBots({ "bot.mind_get": mind });
+  await botMenu("SOUL 与记忆");
+  const input = screen.getByLabelText("SOUL.md 正文");
+  expect(fireEvent.keyDown(input, { key: "Escape", isComposing: true })).toBe(true);
+  expect(screen.getByLabelText("SOUL.md 正文")).toBe(input);
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(screen.queryByLabelText("SOUL.md 正文")).toBeNull();
+});
+
+it("Inspector reports a rejected mind save globally after switching tabs and keeps the draft", async () => {
+  let finish!: (result: Error) => void;
+  const { calls } = await mountBots({ "bot.mind_get": mind, "bot.mind_put": new Promise(resolve => { finish = resolve; }) });
+  await botMenu("SOUL 与记忆");
+  typeIn("SOUL.md 正文", "保留这次编辑");
+  await click("保存");
+  expect(calls).toContainEqual({ method: "bot.mind_put", params: { bot_id: bot.bot_id, soul_md: "保留这次编辑" } });
+  await mindTab("主页");
+  await act(async () => finish(new Error("SecretDetected")));
+  expect(screen.getByRole("button", { name: "关闭错误" }).closest('[role="alert"]')?.textContent)
+    .toContain("检测到密钥或敏感信息，请脱敏后重试。");
+  expect(screen.queryByText(/SecretDetected/)).toBeNull();
+  await mindTab("文件");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("SOUL.md 正文").value).toBe("保留这次编辑");
+});
+
+it("Inspector reports a failed binding removal after the Bot settings panel closes", async () => {
+  let finish!: (result: Error) => void;
+  const { calls } = await mountBots({
+    "bot.binding_list": [{ bot_id: bot.bot_id, binding_id: "b", node_id: "remote", local_path: "/repo", deleted: false }],
+    "bot.binding_delete": new Promise(resolve => { finish = resolve; }),
+  });
+  await botMenu("编辑设置");
+  await click("移除绑定");
+  expect(calls).toContainEqual({ method: "bot.binding_delete", params: { binding_id: "b" } });
+  await click("收起侧边栏");
+  await act(async () => finish(new Error("不允许移除此绑定")));
+  expect(screen.getByRole("button", { name: "关闭错误" }).closest('[role="alert"]')?.textContent)
+    .toContain("不允许移除此绑定");
+});
+
+it("Inspector scopes preview errors to the failed mind topic", async () => {
+  const owner = { bot_id: bot.bot_id, host_node_id: bot.host_node_id };
+  const { replies } = await mountBots({ "bot.mind_get": mind,
+    "bot.mind_list_files": { ...owner, files: ["memory/a.md", "memory/b.md"].map(path =>
+      ({ path, kind: "topic", editable: false, size_bytes: 5 })) },
+    "bot.mind_topic_get": new Error("主题不可用"),
+  });
+  await botMenu("SOUL 与记忆");
+  const open = (name: RegExp) => act(async () => fireEvent.click(screen.getByRole("button", { name })));
+  await open(/memory\/a.md/);
+  expect(screen.getByRole("alert").textContent).toContain("主题不可用");
+  replies["bot.mind_topic_get"] = { ...owner, path: "memory/b.md", content: "可读主题", truncated: false };
+  await open(/memory\/b.md/);
+  expect(screen.getByRole("region", { name: "只读预览" }).textContent).toContain("可读主题");
+  expect(screen.queryByText(/主题不可用/)).toBeNull();
+  replies["bot.mind_topic_get"] = new Error("主题不可用");
+  await open(/memory\/a.md/);
+  expect(screen.getByRole("alert").textContent).toContain("主题不可用");
+  await mindTab("MEMORY.md");
+  expect(screen.queryByText(/主题不可用/)).toBeNull();
+});
+
+it.each(["before", "during", "after"])("Inspector clears only the acknowledged draft when reopened %s the save reply", async timing => {
+  let finish!: (result: object) => void;
+  const { replies } = await mountBots({ "bot.mind_get": mind, "bot.mind_put": new Promise(resolve => { finish = resolve; }) });
+  await botMenu("SOUL 与记忆");
+  await mindTab("MEMORY.md");
+  typeIn("MEMORY.md 正文", "独立草稿");
+  await mindTab("SOUL.md");
+  typeIn("SOUL.md 正文", "已提交");
+  await click("保存");
+  await mindTab("主页");
+  let finishRead: ((result: object) => void) | undefined;
+  if (timing === "during") replies["bot.mind_get"] = new Promise(resolve => { finishRead = resolve; });
+  if (timing !== "after") await mindTab("文件");
+  const saved = { ...mind, soul_md: "已提交" };
+  replies["bot.mind_get"] = saved;
+  await act(async () => finish(saved));
+  if (finishRead) await act(async () => finishRead?.(mind));
+  if (timing === "after") await mindTab("文件");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("SOUL.md 正文").value).toBe("已提交");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "保存" }).disabled).toBe(true);
+  await mindTab("MEMORY.md");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("MEMORY.md 正文").value).toBe("独立草稿");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "保存" }).disabled).toBe(false);
+});
+
+it("Inspector counts only enabled unpaused routines in the Bot settings summary", async () => {
+  await mountBots({ "bot.routine_list": [routine,
+    { ...routine, routine_id: "paused", name: "暂停中", paused: true },
+    { ...routine, routine_id: "disabled", name: "已停用", enabled: false },
+  ] });
+  await botMenu("编辑设置");
+  expect(screen.getByRole("button", { name: /管理例程/ }).textContent).toContain("1 / 3 已启用");
+  expect(screen.getByText("每日校对").parentElement?.textContent).toContain("0 9 * * *");
+  for (const name of ["暂停中", "已停用"]) expect(screen.getByText(name).parentElement?.textContent).toContain("已暂停");
 });

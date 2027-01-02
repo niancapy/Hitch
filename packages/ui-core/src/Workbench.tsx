@@ -3,6 +3,7 @@ import type { ThreadSummary } from "@hitch/protocol";
 import { DesktopTitleBar } from "./components/DesktopTitleBar";
 import { resolveTabColorHex } from "./components/ContextMenu";
 import { useDesktopWindowState, type DesktopWindowController } from "./desktopWindow";
+import { readDisplayPreference, writeDisplayPreference } from "./displayPreferences";
 import {
   IconChat,
   IconClose,
@@ -29,6 +30,10 @@ export const SIDEBAR_WIDTH_KEY = "hitch.sidebar.width";
 export const SIDEBAR_MIN_WIDTH = 220;
 export const SIDEBAR_MAX_WIDTH = 360;
 export const SIDEBAR_DEFAULT_WIDTH = 256;
+export const INSPECTOR_WIDTH_KEY = "hitch.inspector.width";
+const INSPECTOR_MIN_WIDTH = 260;
+const INSPECTOR_MAX_WIDTH = 900;
+const INSPECTOR_DEFAULT_WIDTH = 360;
 
 export type TimeBucket = "今天" | "昨天" | "近 7 天" | "更早";
 export type ThreadTimeGroup<T> = { label: TimeBucket; items: T[] };
@@ -268,18 +273,10 @@ export function SessionTabs({
   );
 }
 
-function readStoredSidebarWidth(): number {
-  try {
-    const raw = localStorage.getItem(SIDEBAR_WIDTH_KEY);
-    if (!raw) return SIDEBAR_DEFAULT_WIDTH;
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed)) {
-      return Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(parsed)));
-    }
-  } catch {
-    // Ignore storage access errors in restricted environments.
-  }
-  return SIDEBAR_DEFAULT_WIDTH;
+function readStoredWidth(key: string, min: number, max: number, fallback: number): number {
+  const width = readDisplayPreference(key);
+  return typeof width === "number" && Number.isFinite(width)
+    ? Math.min(max, Math.max(min, Math.round(width))) : fallback;
 }
 
 type WorkbenchProps = {
@@ -312,8 +309,10 @@ export function Workbench(props: WorkbenchProps) {
   const [internalCollapsed, setInternalCollapsed] = useState(
     () => window.matchMedia("(max-width: 1000px)").matches,
   );
-  const [sidebarWidth, setSidebarWidth] = useState(readStoredSidebarWidth);
-  const [inspectorWidth, setInspectorWidth] = useState(360);
+  const [sidebarWidth, setSidebarWidth] = useState(() =>
+    readStoredWidth(SIDEBAR_WIDTH_KEY, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH));
+  const [inspectorWidth, setInspectorWidth] = useState(() =>
+    readStoredWidth(INSPECTOR_WIDTH_KEY, INSPECTOR_MIN_WIDTH, INSPECTOR_MAX_WIDTH, INSPECTOR_DEFAULT_WIDTH));
   const [drawerHeight, setDrawerHeight] = useState(260);
   const [resizing, setResizing] = useState("");
   const [autoScrolled, setAutoScrolled] = useState(false);
@@ -352,12 +351,8 @@ export function Workbench(props: WorkbenchProps) {
     function resize(next: number, persist = true) {
       const size = Math.max(min, Math.min(max, Math.round(next)));
       update(size);
-      if (side === "left" && persist) {
-        try {
-          localStorage.setItem(SIDEBAR_WIDTH_KEY, String(size));
-        } catch {
-          // Storage may be restricted in WebViews.
-        }
+      if (vertical && persist) {
+        writeDisplayPreference(side === "left" ? SIDEBAR_WIDTH_KEY : INSPECTOR_WIDTH_KEY, size);
       }
     }
     return <div
@@ -380,9 +375,18 @@ export function Workbench(props: WorkbenchProps) {
         setResizing(side);
         const axis = vertical ? "clientX" : "clientY";
         const start = e[axis];
-        let latest = value;
+        let startSize = value;
+        let dragMax = max;
+        if (side === "right") {
+          // The stage caps the visible inspector at 55% even when a wider preference was saved.
+          const stageWidth = e.currentTarget.parentElement?.getBoundingClientRect().width;
+          const actualWidth = e.currentTarget.nextElementSibling?.getBoundingClientRect().width;
+          if (stageWidth) dragMax = Math.max(min, Math.min(max, Math.floor(stageWidth * 0.55)));
+          startSize = Math.min(value, actualWidth || value, dragMax);
+        }
+        let latest = startSize;
         function move(event: PointerEvent) {
-          latest = value + direction * (event[axis] - start);
+          latest = Math.min(dragMax, startSize + direction * (event[axis] - start));
           resize(latest, false);
         }
         function finish() {
@@ -462,7 +466,8 @@ export function Workbench(props: WorkbenchProps) {
             {props.inspector}
           </Sheet>
         ) : props.inspectorOpen && <>
-          {separator("调整检查器宽度", inspectorWidth, setInspectorWidth, 260, 900, 360, "right")}
+          {separator("调整检查器宽度", inspectorWidth, setInspectorWidth,
+            INSPECTOR_MIN_WIDTH, INSPECTOR_MAX_WIDTH, INSPECTOR_DEFAULT_WIDTH, "right")}
           <aside className="inspector" style={{ width: inspectorWidth }}>{props.inspector}</aside>
         </>}
       </div>

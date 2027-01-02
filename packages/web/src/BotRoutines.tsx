@@ -11,11 +11,16 @@ const results: Record<string, string> = {
   claimed: "已认领", running: "运行中", failed: "失败", completed: "已完成", cancelled: "已取消", unknown: "结果未知",
 };
 
+function scheduled(row: BotRoutine) {
+  return row.enabled && !row.paused;
+}
+
 function time(ms: number | null) {
   return ms === null ? "—" : new Date(ms).toLocaleString();
 }
 
-export function BotRoutines({ gateway, bot, online, runs }: {
+export function BotRoutines({ gateway, bot, online, runs, onManage }: {
+  onManage?: () => void;
   gateway: Gateway; bot: BotDetails; online: boolean; runs: Map<string, BotRoutineActionParams>;
 }) {
   const { client } = gateway;
@@ -31,6 +36,15 @@ export function BotRoutines({ gateway, bot, online, runs }: {
     if (rows.some(row => row.bot_id !== id || row.host_node_id !== host_node_id)) throw new Error("例程归属不匹配");
     return rows;
   });
+  if (onManage) return <div className="inspector-card">
+    <button className="inspector-row" type="button" onClick={onManage}>管理例程
+      <span>{data && data.filter(scheduled).length + " / " + data.length + " 已启用"} ›</span>
+    </button>
+    {data?.slice(0, 3).map(row => <div className="inspector-row" key={row.routine_id}>
+      <span className="truncate">{row.name}</span><small>{scheduled(row) ? row.schedule_expr : "已暂停"}</small>
+    </div>)}
+    {feedback(() => {})}
+  </div>;
   const initial = editing === "new" ? undefined : editing;
   const original = initial ?? deleting;
   const stale = original && data?.find(r => r.routine_id === original.routine_id)?.revision !== original.revision;
@@ -141,7 +155,7 @@ export function BotRoutines({ gateway, bot, online, runs }: {
               <Button disabled={blocked} onClick={() => { setKind(row.schedule_kind); setEditing(row); setNotice(""); }}>编辑例程</Button>
               <Button disabled={blocked || !row.enabled} onClick={() => write(() => row.paused
                 ? client.botRoutineResume(params(row)) : client.botRoutinePause(params(row)), reset)}>{row.paused ? "恢复" : "暂停"}</Button>
-              <Button disabled={blocked || !row.enabled || row.paused || bot.sleep_status === "sleeping" || !bot.home_thread_id}
+              <Button disabled={blocked || !scheduled(row) || bot.sleep_status === "sleeping" || !bot.home_thread_id}
                 onClick={() => run(row, pending)}>{pending ? "重试运行" : "立即运行"}</Button>
               {pending && <Button disabled={busy || !!deleting} onClick={() => {
                 if (runs.get(key) === pending) runs.delete(key);

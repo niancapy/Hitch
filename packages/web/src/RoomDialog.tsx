@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { GroupReplyMode, RoomRecord } from "@hitch/protocol";
-import { Button, Dialog, Input, Sheet, Textarea } from "@hitch/ui-core";
+import { Button, Dialog, Input, Textarea } from "@hitch/ui-core";
+import { useEditorMounted } from "./useChatInspector";
 import { hostIdentity, type Gateway } from "./Bots";
 
 export type RoomAction = "create" | "edit" | "delete" | "members";
@@ -36,6 +37,7 @@ export function RoomDialog({ kind, room, gateway, write, close, open }: {
   close: () => void; open: (id: string) => void;
 }) {
   const { client, botsReady } = gateway;
+  const mounted = useEditorMounted();
   const [initial] = useState(room);
   const [mode, setMode] = useState<GroupReplyMode>(room?.reply_mode ?? "mentions");
   const [defaultId, setDefaultId] = useState(room?.default_bot_id ?? "");
@@ -56,16 +58,16 @@ export function RoomDialog({ kind, room, gateway, write, close, open }: {
     setError("");
     try {
       await action();
-      if (kind !== "members") close();
+      if (mounted.current && kind !== "members") close();
     } catch (cause) {
-      if (kind === "delete") gateway.setError(String(cause));
+      if (!mounted.current || kind === "delete") gateway.setError(String(cause));
       setError(String(cause));
     } finally {
       setSaving(false);
     }
   }
 
-  if (kind === "members" && room) return <Sheet side="right" title={"成员管理 · " + room.name} open onOpenChange={dismiss}>
+  if (kind === "members" && room) return (
     <div className="room-drawer">
       <h3>群成员 · {members.length}</h3>
       <div className="room-members">
@@ -89,7 +91,7 @@ export function RoomDialog({ kind, room, gateway, write, close, open }: {
         {!available.length && <p>暂无可添加的 Bot</p>}
       </div>
     </div>
-  </Sheet>;
+  );
 
   const actions = (label: string, invalid = false) => <div className="row justify-end">
     <Button disabled={saving} onClick={close}>取消</Button>
@@ -133,7 +135,7 @@ export function RoomDialog({ kind, room, gateway, write, close, open }: {
       default_bot_id: fields.default_bot_id ?? "" }));
     for (const bot of bots) if (changes.get(bot.id) === false) await remove(bot.id);
   }
-  return <Dialog title={room ? "编辑群设置" : "新建群组"} open onOpenChange={dismiss}>
+  const form = (
     <form className="bot-form room-form" onSubmit={e => {
       e.preventDefault();
       const data = new FormData(e.currentTarget);
@@ -169,5 +171,6 @@ export function RoomDialog({ kind, room, gateway, write, close, open }: {
       {alert}
       {actions(initial ? "保存设置" : "创建群组", invalid)}
     </form>
-  </Dialog>;
+  );
+  return room ? form : <Dialog title="新建群组" open onOpenChange={dismiss}>{form}</Dialog>;
 }

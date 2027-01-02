@@ -31,6 +31,7 @@ function makeMount(overrides: Partial<ProjectMount> = {}): ProjectMount {
 
 function makeSnapshot(): NodeSettingsSnapshot {
   return {
+    external_skill_sync: { enabled: false, targets: ["shared"] },
     node_id: "local",
     display_name: "LocalBox",
     os_arch: "linux x64",

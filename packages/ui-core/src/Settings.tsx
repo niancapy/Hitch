@@ -2,7 +2,7 @@ import { useState } from "react";
 import type {
   BuiltinPiProviderConfig, BuiltinPiProvidersPutParams, BuiltinPiProvidersSnapshot,
   NodeAgentProbeStatus, NodeAgentSlotPatch, NodeSelfUpgradeParams, NodeSelfUpgradeResult,
-  NodeSettingsPatchParams, NodeSettingsSnapshot, UiSurfacePreferences,
+  ExternalSkillTarget, ExternalSkillState, NodeSkillsResult, NodeSettingsPatchParams, NodeSettingsSnapshot, UiSurfacePreferences,
 } from "@hitch/protocol";
 import { adapterDisplayName, adapterKey } from "./Composer";
 import { ModelEffortFields, type ModelSources } from "./components/ModelEffortFields";
@@ -190,10 +190,10 @@ function localizeProbeNote(raw: string): ProbeHintItem {
   }
   const skills = text.match(/Detected (\d+) local skills in (.+)/i);
   if (skills) {
-    return { text: `已检测到本机 ${skills[2]} 下 ${skills[1]} 项 Skills` };
+    return { text: `已检测到本机 ${skills[1]} 项 Skills` };
   }
   if (/Cannot read local Pi skills/i.test(text)) {
-    return { text: "无法读取本机 ~/.pi/agent/skills 目录。" };
+    return { text: "无法读取本机技能目录。" };
   }
   if (/Cannot read Hitch Agent models\.json/i.test(text)) {
     return { text: "无法读取 Hitch Agent 的模型配置文件 models.json。" };
@@ -311,6 +311,7 @@ type SettingsProps = ModelSources & {
   onClone?: ProviderProps["onClone"];
   providers?: BuiltinPiProvidersSnapshot;
   onPatch: (params: NodeSettingsPatchParams) => void;
+  onSkills?: (action: "status" | "install" | "uninstall") => Promise<NodeSkillsResult>;
   onSave: ProviderProps["onSave"];
   onProbe: () => void;
   onRefresh: () => void;
@@ -556,7 +557,72 @@ function WorkbenchSettings({
   </>;
 }
 
-export function Settings({ snapshot, localNodeId, platform, section = "all", dark, onToggleTheme, providers, onPatch, onSave,
+const skillTargets: Record<ExternalSkillTarget, string> = {
+  shared: "共享目录 (~/.agents/skills)", codex: "Codex", claude: "Claude", omp: "OMP", antigravity: "Antigravity",
+};
+const skillLabels: Record<ExternalSkillState, string> = {
+  absent: "未安装", installed: "已同步", outdated: "待更新", modified: "已修改", conflict: "冲突", error: "错误", unsupported: "不支持",
+};
+
+function ExternalSkills({ snapshot, busy, onPatch, onSkills }: Pick<SettingsProps, "snapshot" | "busy" | "onPatch" | "onSkills">) {
+  const { node_id, config_revision, external_skill_sync: { enabled, targets } } = snapshot;
+  const [pending, setPending] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [error, setError] = useState("");
+  const [rows, setRows] = useState<NodeSkillsResult["targets"]>([]);
+  const disabled = busy || pending;
+
+  function patch(nextEnabled: boolean, selected = targets) {
+    onPatch({ target_node_id: node_id, expected_revision: config_revision,
+      patch: { external_skill_sync: { enabled: nextEnabled, targets: selected } } });
+  }
+
+  async function check(action: "status" | "install" | "uninstall") {
+    if (!onSkills || disabled) return;
+    setPending(true);
+    setExpanded(true);
+    setError("");
+    try {
+      const result = await onSkills(action);
+      if (result.node_id !== node_id) throw new Error("技能状态与目标设备不匹配");
+      setRows(previous => action === "status" ? result.targets :
+        [...result.targets, ...previous.filter(row => !result.targets.some(next => next.target === row.target))]);
+    } catch (cause) {
+      setError(String(cause));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return <Card>
+    <div className="row"><h2 className="grow">外部终端技能持久化</h2>
+      <Switch aria-label="启用外部终端技能持久化" checked={enabled} disabled={disabled} onCheckedChange={value => patch(value)} />
+    </div>
+    <p className="meta">Hitch 内启动的对话与终端默认按会话自动注入协作技能；此设置仅接管你在 Hitch 外部单独启动的终端工具技能目录（按当前所选设备生效）。</p>
+    <div className="skill-targets">
+      {(Object.keys(skillTargets) as ExternalSkillTarget[]).map(target => {
+        const row = expanded && rows.find(item => item.target === target);
+        return <div className="row flex-wrap" key={target}>
+          <label className="row grow"><input type="checkbox" checked={targets.includes(target)} disabled={disabled}
+            onChange={event => patch(enabled, event.target.checked ? [...targets, target] : targets.filter(id => id !== target))} />
+            {skillTargets[target]}</label>
+          {row && <small className="row">{row.path}<Badge>{skillLabels[row.status]}</Badge></small>}
+        </div>;
+      })}
+    </div>
+    <div className="row flex-wrap">
+      <Button disabled={disabled || !onSkills} aria-expanded={expanded}
+        onClick={() => expanded ? setExpanded(false) : check("status")}>{expanded ? "收起状态" : "展开状态"}</Button>
+      <Button disabled={disabled || !onSkills} onClick={() => check("status")}>检查状态</Button>
+      <Button disabled={disabled || !onSkills || !targets.length} onClick={() => check("install")}>安装或更新</Button>
+      <Button disabled={disabled || !onSkills || !targets.length} onClick={() => check("uninstall")}>卸载托管技能</Button>
+    </div>
+    {pending && <p role="status">正在处理技能目录…</p>}
+    {error && <p role="alert">{error}</p>}
+  </Card>;
+}
+
+export function Settings({ snapshot, onSkills, localNodeId, platform, section = "all", dark, onToggleTheme, providers, onPatch, onSave,
   onProbe, onRefresh, busy, probing, prefs, onSavePrefs, onClone, onSelfUpgrade, upgradeResult, upgradeError, upgrading,
   ...models }: SettingsProps) {
   const resolvedPlatform = platform ?? detectDesktopPlatform();
@@ -687,6 +753,9 @@ export function Settings({ snapshot, localNodeId, platform, section = "all", dar
           </details>
         </Card>;
       })}
+      {snapshot.external_skill_sync
+        ? <ExternalSkills key={snapshot.node_id} snapshot={snapshot} onSkills={onSkills} onPatch={onPatch} busy={busy} />
+        : <Card><h2>外部终端技能持久化</h2><p>请升级所选设备的 Hitch 以管理外部技能。</p></Card>}
       {providers && providers.node_id === snapshot.node_id && (
         <ProviderEditor
           key={`${providers.node_id}:${providers.config_revision}`}

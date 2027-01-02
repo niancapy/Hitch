@@ -1,4 +1,4 @@
-import { useMemo, useState, type MouseEvent } from "react";
+import { Children, Fragment, isValidElement, useMemo, useState, type MouseEvent, type ReactNode } from "react";
 import type {
   ProjectMount,
   ProjectSummary,
@@ -22,6 +22,7 @@ import {
 } from "../icons";
 import type { WorkspaceTabItem } from "./WorkspaceTabBar";
 import { Button } from "../primitives";
+import { readDisplayPreference, writeDisplayPreference } from "../displayPreferences";
 import type { Device } from "../Settings";
 import type { SidebarThreadItem } from "../Workbench";
 import { TAB_COLOR_SWATCHES } from "./ContextMenu";
@@ -58,6 +59,8 @@ export type SidebarProjectGroup = {
 };
 
 export type OrcaSidebarPreferences = {
+  botsSectionCollapsed?: boolean;
+  workspacesSectionCollapsed?: boolean;
   pinnedThreadIds?: string[];
   unreadThreadIds?: string[];
   collapsedProjectIds?: string[];
@@ -69,6 +72,8 @@ export type OrcaSidebarPreferences = {
   terminalColors?: Record<string, string>;
 };
 
+// Web owns hitch.sidebar.prefs and may rewrite it independently.
+const SECTIONS_KEY = "hitch.sidebar.sections";
 const VALID_SWATCH_IDS = new Set(TAB_COLOR_SWATCHES.map(s => s.id));
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -96,6 +101,8 @@ export function sanitizeOrcaSidebarPreferences(raw: unknown): OrcaSidebarPrefere
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const obj = raw as Record<string, unknown>;
   const out: OrcaSidebarPreferences = {};
+  if (typeof obj.botsSectionCollapsed === "boolean") out.botsSectionCollapsed = obj.botsSectionCollapsed;
+  if (typeof obj.workspacesSectionCollapsed === "boolean") out.workspacesSectionCollapsed = obj.workspacesSectionCollapsed;
   const pinnedThreadIds = sanitizeStringArray(obj.pinnedThreadIds);
   if (pinnedThreadIds !== undefined) out.pinnedThreadIds = pinnedThreadIds;
   const unreadThreadIds = sanitizeStringArray(obj.unreadThreadIds);
@@ -146,7 +153,10 @@ export function formatCompactRelativeTime(timestampMs?: number, nowMs: number = 
 }
 
 export type OrcaSidebarProps = {
-  bots?: React.ReactNode;
+  bots?: ReactNode;
+  botsCollapsedPreview?: ReactNode;
+  botsActions?: ReactNode;
+  botsTitle?: string;
   projects: ProjectSummary[];
   mounts: ProjectMount[];
   threads: SidebarThreadItem[];
@@ -181,6 +191,9 @@ export type OrcaSidebarProps = {
 
 export function OrcaSidebar({
   bots,
+  botsCollapsedPreview,
+  botsActions,
+  botsTitle = "Bots",
   projects,
   mounts,
   threads,
@@ -213,6 +226,22 @@ export function OrcaSidebar({
   }
 
   const safePrefs = useMemo(() => sanitizeOrcaSidebarPreferences(preferences), [preferences]);
+  // Web also passes an empty fragment when Bots and rooms are disabled.
+  const hasBots = Children.toArray(isValidElement<{ children?: ReactNode }>(bots) && bots.type === Fragment
+    ? bots.props.children : bots).length > 0;
+  const [sections, setSections] = useState(() => {
+    const stored = sanitizeOrcaSidebarPreferences(readDisplayPreference(SECTIONS_KEY));
+    return {
+      botsSectionCollapsed: safePrefs.botsSectionCollapsed ?? stored.botsSectionCollapsed ?? false,
+      workspacesSectionCollapsed: safePrefs.workspacesSectionCollapsed ?? stored.workspacesSectionCollapsed ?? false,
+    };
+  });
+  function toggleSection(key: keyof typeof sections) {
+    const next = { ...sections, [key]: !sections[key] };
+    setSections(next);
+    writeDisplayPreference(SECTIONS_KEY, next);
+  }
+  const botsClosed = sections.botsSectionCollapsed;
   const hiddenProjectSet = useMemo(() => new Set(safePrefs.hiddenProjectIds ?? []), [safePrefs.hiddenProjectIds]);
   const collapsedProjectSet = useMemo(
     () => new Set(safePrefs.collapsedProjectIds ?? []),
@@ -353,6 +382,7 @@ export function OrcaSidebar({
   }, [projects, mounts, threads, terminals, localNodeId, deviceNameMap, hiddenProjectSet, safePrefs, sessions, searchQuery]);
 
   const query = searchQuery.trim().toLowerCase();
+  const workspacesClosed = hasBots && !query && sections.workspacesSectionCollapsed;
   function workspaceRow(ws?: SidebarWorkspaceItem) {
     const id = ws?.id ?? SIDEBAR_HOME_WORKSPACE_ID;
     const name = ws?.name ?? "Home";
@@ -449,51 +479,16 @@ export function OrcaSidebar({
     );
   }
 
-  return (
-    <div className="orca-sidebar">
-      <div className="orca-sidebar-top">
-        <div className="orca-search-box">
-          <IconSearch size={14} className="orca-search-icon" />
-          <input
-            type="text"
-            className="orca-search-input"
-            aria-label="筛选项目与工作区"
-            placeholder="搜索工作区或会话"
-            value={searchQuery}
-            onChange={e => updateSearchQuery(e.target.value)}
-          />
-          {searchQuery ? (
-            <button
-              type="button"
-              className="orca-search-clear sidebar-filter-clear"
-              aria-label="清空筛选"
-              onClick={() => updateSearchQuery("")}
-            >
-              <IconClose size={12} />
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="orca-search-kbd-btn" data-close-sidebar
-              aria-label="打开命令面板"
-              title={`打开命令面板 (${shortcutLabel})`}
-              onClick={onOpenCommandPalette}
-            >
-              <kbd>{shortcutLabel}</kbd>
-            </button>
-          )}
-        </div>
-        {onQuickCreate && <Button aria-haspopup="menu" aria-label="快速新建" title="快速新建" disabled={busy}
-          onClick={event => onQuickCreate(activeWorkspaceId, event)}><IconPlus size={16} /></Button>}
-      </div>
-      <div className="orca-projects-scroll">
+  const newProject = onNewProject && <button type="button" aria-label="新建项目" title="新建项目"
+    data-close-sidebar disabled={busy} onClick={onNewProject}>
+    <IconPlus size={14} />{!hasBots && "新建工程"}
+  </button>;
+
+  function workspaceTree() {
+    return (
+      <div className="orca-section-scroll orca-projects-scroll">
         <section className="orca-home-entry" aria-label="临时工作区">{workspaceRow()}</section>
-        {bots}
-        <div className="orca-section-bar">
-          <span>工程</span>
-          {onNewProject && <button type="button" aria-label="新建项目" data-close-sidebar
-            disabled={busy} onClick={onNewProject}><IconPlus size={13} />新建工程</button>}
-        </div>
+        {!hasBots && <div className="orca-section-bar"><span>工程</span>{newProject}</div>}
 
         {visibleGroups.length === 0 ? (
           <div className="orca-empty-projects">
@@ -594,6 +589,70 @@ export function OrcaSidebar({
             <span>显示隐藏项目 ({hiddenCount})</span>
           </button>
         )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="orca-sidebar">
+      <div className="orca-sidebar-top">
+        <div className="orca-search-box">
+          <IconSearch size={14} className="orca-search-icon" />
+          <input
+            type="text"
+            className="orca-search-input"
+            aria-label="筛选项目与工作区"
+            placeholder="搜索工作区或会话"
+            value={searchQuery}
+            onChange={e => updateSearchQuery(e.target.value)}
+          />
+          {searchQuery ? (
+            <button
+              type="button"
+              className="orca-search-clear sidebar-filter-clear"
+              aria-label="清空筛选"
+              onClick={() => updateSearchQuery("")}
+            >
+              <IconClose size={12} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="orca-search-kbd-btn" data-close-sidebar
+              aria-label="打开命令面板"
+              title={`打开命令面板 (${shortcutLabel})`}
+              onClick={onOpenCommandPalette}
+            >
+              <kbd>{shortcutLabel}</kbd>
+            </button>
+          )}
+        </div>
+        {onQuickCreate && <Button aria-haspopup="menu" aria-label="快速新建" title="快速新建" disabled={busy}
+          onClick={event => onQuickCreate(activeWorkspaceId, event)}><IconPlus size={16} /></Button>}
+      </div>
+      <div className="orca-sections">
+        {hasBots && <section className="orca-section" aria-label={botsTitle} data-collapsed={botsClosed}>
+          <div className="orca-section-bar">
+            <button type="button" aria-expanded={!botsClosed} aria-label={(botsClosed ? "展开 " : "收起 ") + botsTitle}
+              onClick={() => toggleSection("botsSectionCollapsed")}>
+              <span className="truncate">{botsTitle}</span>
+              {botsClosed ? <IconChevronRight size={13} /> : <IconChevronDown size={13} />}
+            </button>
+            <div className="orca-section-actions">{botsClosed ? botsCollapsedPreview : botsActions}</div>
+          </div>
+          {!botsClosed && <div className="orca-section-scroll">{bots}</div>}
+        </section>}
+        <section className="orca-section" aria-label="工作区" data-collapsed={workspacesClosed}>
+          {hasBots && <div className="orca-section-bar">
+            <button type="button" aria-expanded={!workspacesClosed} aria-label={workspacesClosed ? "展开工作区" : "收起工作区"}
+              disabled={!!query} title={query ? "清空筛选后可收起工作区" : undefined}
+              onClick={() => toggleSection("workspacesSectionCollapsed")}>
+              工作区{workspacesClosed ? <IconChevronRight size={13} /> : <IconChevronDown size={13} />}
+            </button>
+            {newProject}
+          </div>}
+          {!workspacesClosed && workspaceTree()}
+        </section>
       </div>
       {onOpenHosts && <footer className="orca-side-foot">
         <button type="button" data-close-sidebar onClick={onOpenHosts}>

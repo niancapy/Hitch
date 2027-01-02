@@ -3,6 +3,8 @@
 @import "./components/workbenches.css";
 @import "./components/desktop-titlebar.css";
 @import "./components/context-menu.css";
+@import "./components/context-inspector.css";
+@import "./components/chat-pane-actions.css";
 @import "./components/orca-sidebar.css";
 @import "./components/workspace-tab-bar.css";
 @import "./components/model-picker.css";

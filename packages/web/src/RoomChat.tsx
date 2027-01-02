@@ -5,8 +5,6 @@ import type { Gateway } from "./Bots";
 import { requestId } from "./uuid";
 import { roomMembers } from "./RoomDialog";
 import { mentionAt, useRoomHistory } from "./roomMessages";
-import { PlanningButton } from "./Planning";
-import { RoomGoals } from "./RoomGoals";
 
 const kinds = { question: "提问", handoff: "交接", status: "仅同步状态(不唤醒)" };
 
@@ -19,7 +17,7 @@ export type RoomDraft = {
 
 export function RoomChat({ room, gateway, sync, refresh, toggle, show, draft, update }: {
   room: RoomRecord; gateway: Gateway; sync: number; refresh: () => void; toggle: () => void;
-  show: (kind: "members" | "edit") => void; draft?: RoomDraft;
+  show: (kind: "goals" | "members" | "edit", trigger: HTMLElement) => void; draft?: RoomDraft;
   update: (draft?: RoomDraft, settled?: string) => void;
 }) {
   const { group_id } = room;
@@ -100,9 +98,9 @@ export function RoomChat({ room, gateway, sync, refresh, toggle, show, draft, up
       <h1 title={room.name}>{room.name}</h1>
       <small>{members.length} 位成员 · {members.filter(bot => bot.online || (bot.human && botsReady)).length} 在线</small>
       <Button disabled={!botsReady || gateway.busy} onClick={toggle}>{room.paused ? "恢复" : "暂停"}</Button>
-      <PlanningButton label="目标" name={room.name}><RoomGoals gateway={gateway} room={room} /></PlanningButton>
-      <Button onClick={() => show("members")}>成员</Button>
-      <Button onClick={() => show("edit")}>编辑设置</Button>
+      <Button onClick={event => show("goals", event.currentTarget)}>目标</Button>
+      <Button onClick={event => show("members", event.currentTarget)}>成员</Button>
+      <Button onClick={event => show("edit", event.currentTarget)}>编辑设置</Button>
     </header>
     {room.paused && <p className="bot-notice">已暂停自动回复，仍可收发消息。</p>}
     <div ref={log} role="log" aria-label="群消息历史" className="room-history" onScroll={e => {

@@ -1,9 +1,13 @@
+import { createPortal } from "react-dom";
+import { Files, GitBranch, History, ListChecks } from "lucide-react";
+import { WorkspaceFiles, WorkspaceHistory } from "./WorkspaceInspector";
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import type {
   ClientOptions, DiffFile, HitchRpcClient, HostsListResult, InboxResolvePermissionParams, PermissionMode, PermissionRequest, ProjectMount, ProjectSummary, PtyRemovedNotification, ThreadDeletedNotification, PtySessionKind, PtySessionSummary,
   NodeSettingsSnapshot, QueuedMessageConfig, ReviewBatchSubmission, ThreadEvent, ThreadSummary, ThreadTurnParams, ThreadHandoffResult,
 } from "@hitch/protocol";
 import {
+  chatFontSizeForShortcut, readChatDisplayPreferences, writeChatDisplayPreferences, type ChatDisplayPreferences,
   adapterDisplayName, adapterKey, adapterSlotDisplayName, APPROVAL_AUTO_SWITCH_GUARD_MS, type ApprovalSwitchGuard, AnnotateDiffView, Badge, Button, CommandPalette, type CommandItem,
   Composer, type ComposerDirectoryOption, ContextMenu, type ContextMenuEntry, type ContextMenuState, CreateWorkspaceDialog, eventText, formatControlShortcut, formatMenuShortcut, formatShortcut, IconChevronLeft, IconAlertTriangle, IconArrowDown, IconBell, IconChat, IconChevronDown, IconChevronRight, IconClipboard, IconClose, IconCopy, IconDiff, IconEraser, IconEyeOff, IconFolderGit,
   IconAdapterMark, IconCpu, IconHandoff, IconInbox, IconLayoutSingle, IconMessages, IconMoon, IconPencil, IconPin, IconPlus, IconSearch, IconServer, IconSettings,
@@ -11,7 +15,7 @@ import {
   HandoffDialog, HandoffSummary, QuotaPanel, sanitizeOrcaSidebarPreferences, shouldIgnoreContextMenuEvent,
   type SettingsSection, type SidebarProjectGroup, type SidebarThreadItem, type SidebarWorkspaceItem, TAB_COLOR_SWATCHES, ThreadApprovalBar, type TurnWaitState, useDesktopWindowState, WelcomeEmptyState, type WelcomeOnboarding, WorkerProfilesPanel,
   supportsTui, workspaceCreateMenu, type WorkspaceDirectoryCandidate, WorkspaceEmptyState, type WorkspaceRecentThreadOption, WorkspaceTabBar, type WorkspaceTabItem,
-  Dialog, type Layout, NodeSwitcherBar, RemoteHosts, Settings, Tabs, Timeline, Workbench, WorkerLauncher,
+  Dialog, type Layout, NodeSwitcherBar, RemoteHosts, Settings, ContextInspector, ProposalCard, Timeline, Workbench, WorkerLauncher,
   type WorkerDirectory, type WorkerLaunch,
 } from "@hitch/ui-core";
 import type { TerminalCanvasContextMenuEvent } from "@hitch/ui-terminal";
@@ -386,6 +390,16 @@ function WorkspaceReview({ client, thread_id, turn_id, target_node_id, live, onB
   return <AnnotateDiffView {...props} files={files} onRefresh={reload} target={{ thread_id, turn_id, git_tree_oid: "HEAD" }} />;
 }
 
+// Keep the same approval selection and reply drafts when the inspector moves or closes.
+function usePanelHost() {
+  const [root] = useState(() => document.createElement("div"));
+  const attach = useCallback((el: HTMLDivElement | null) => {
+    if (el) el.append(root);
+    else root.remove();
+  }, [root]);
+  return [root, attach] as const;
+}
+
 export function App({ socketFactory, onBackgroundPermission }: {
   socketFactory?: ClientOptions["socketFactory"];
   onBackgroundPermission?: (request: PermissionRequest) => void;
@@ -728,7 +742,12 @@ export function App({ socketFactory, onBackgroundPermission }: {
     });
   }
   const [inspector, setInspector] = useState(false);
-  const [tab, setTab] = useState("thread");
+  const [tab, setTab] = useState("files");
+  const [chatDisplay, setChatDisplay] = useState(readChatDisplayPreferences);
+  function changeChatDisplay(next: ChatDisplayPreferences) {
+    setChatDisplay(next);
+    writeChatDisplayPreferences(next);
+  }
   const [id, setId] = useState("");
   const [activeWorkspaceId, setActiveWorkspaceIdState] = useState<string>(
     () => readActiveWorkspaceId() ?? HOME_WORKSPACE_ID,
@@ -3436,6 +3455,17 @@ export function App({ socketFactory, onBackgroundPermission }: {
       if (e.isComposing) return;
       const inTerminal = Boolean((e.target as Element | null)?.closest?.(".xterm"));
       const key = e.key.toLowerCase();
+      const target = e.target instanceof Element ? e.target : null;
+      if (key === "escape" && target?.closest(".context-inspector")) return;
+      if (page === "studio" && activeWsTab?.kind === "chat" && !e.defaultPrevented &&
+          (!target || target === document.body || target.closest(".session-pane[data-active=true]"))) {
+        const size = chatFontSizeForShortcut(e, chatDisplay.fontSizePx);
+        if (size !== undefined) {
+          e.preventDefault();
+          changeChatDisplay({ ...chatDisplay, fontSizePx: size });
+          return;
+        }
+      }
       if (key === "escape" && (pageRef.current !== "studio" || zen) && !e.defaultPrevented &&
           !document.querySelector('[role="dialog"], [role="menu"]') &&
           (!document.activeElement?.closest("input,textarea,select,[contenteditable=true],.xterm") ||
@@ -3473,7 +3503,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         e.preventDefault();
         e.stopPropagation();
         navigatePage("settings");
-        setTab("thread");
+        setTab("files");
         return;
       }
       if (e.ctrlKey && (e.code === "Backquote" || e.key === "`")) {
@@ -4251,7 +4281,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   const goBindWorkspace = () => {
     startNewDraft();
-    setTab("thread");
+    setTab("files");
     setInspector(false);
     setTimeout(() => composerRef.current?.focus(), 0);
   };
@@ -4298,7 +4328,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       setSent("");
       navigatePage("studio");
       setInspector(false);
-      setTab("thread");
+      setTab("files");
     }}>{terminal ? "查看终端" : "查看对话"}</Button>
   </div>;
 
@@ -4348,7 +4378,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   function manage(id: string) {
     navigatePage("settings");
-    setTab("thread");
     setSavedProvider("");
     void gateway.selectSettings(id);
   }
@@ -4593,7 +4622,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     onNewChat: startNewDraft,
     onSettings: () => {
       navigatePage("settings");
-      setTab("thread");
+      setTab("files");
     },
     onToggleSidebar: () => {
       if (pageRef.current === "studio") {
@@ -5036,6 +5065,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
     ], `工作区 ${ws.name} 菜单`, ws.id);
   }
 
+  const verticalSplit: ContextMenuEntry = {
+    type: "item", id: "split-down", label: layout === "down" ? "退出分屏" : "向下拆分",
+    onSelect: () => setLayout(layout === "down" ? "single" : "down"),
+  };
+
   function handleTerminalContextMenu(pty: PtySessionSummary, event: MouseEvent) {
     const pinned = Boolean(sidebarPrefs.pinnedTerminalIds?.includes(pty.pty_id));
     const currentTitle = sidebarPrefs.terminalCustomTitles?.[pty.pty_id]?.trim() || pty.title;
@@ -5044,6 +5078,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const hasOthers = activeWsTabCount > 1;
 
     openMenuAt(event, [
+      ...(hasOthers ? [verticalSplit] : []),
       {
         type: "item",
         id: "term-pin",
@@ -5112,6 +5147,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     const hasOthers = wsState.tabs.length > 1;
     const item = sidebarThreadItems.find(entry => entry.thread.thread_id === tabItem.id);
     openMenuAt(event, [
+      ...(hasOthers ? [verticalSplit] : []),
       {
         type: "item",
         id: "tab-rename",
@@ -5491,25 +5527,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
     }
   }
 
-  const renderDetails = () => <Tabs.Root value={tab} onValueChange={setTab}>
-    <Tabs.List className="row" aria-label="检查器">
-      <Tabs.Trigger value="thread">对话信息</Tabs.Trigger>
-      <Tabs.Trigger value="diff">Diff{review.annotations.length ? " · " + review.annotations.length : ""}</Tabs.Trigger>
-    </Tabs.List>
-    <Tabs.Content value="thread">
-      {nodeId && <><h2>目标设备</h2><p>{deviceName(nodeId)}{activeDevice?.os && " · " + activeDevice.os}</p></>}
-      {terminal && <><h2>终端</h2><p>{terminal.title}</p><h2>工作区</h2><p>{terminal.cwd}</p></>}
-      {thread && <>
-        <h2>线程</h2><p>{thread.thread_id}</p>
-        <h2>引擎</h2><p>{adapterDisplayName(thread.adapter, { compact: true })}</p>
-        <h2>工作区</h2><p>{thread.workspace_path ?? "未挂载"}</p>
-      </>}
-    </Tabs.Content>
-    <Tabs.Content value="diff" className="review-inspector">
-      {reviewingInInspector && <>{diff}{workspaceError}{feedback}</>}
-    </Tabs.Content>
-  </Tabs.Root>;
-
   const workspaceEntries = useMemo(() => {
     const chatById = new Map(sidebarThreadItems.map(item => [item.thread.thread_id, item]));
     const defaultAdapter = snapshot?.agent_configs.find(s => s.enabled)?.adapter;
@@ -5580,7 +5597,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
     openMenuAt(event, [], "快速新建", wsId);
   }
 
-  const botViews = useBotViews(gateway, page === "bot", open => {
+  const botViews = useBotViews(gateway, { drafts, onDraft: (key, value) => setDrafts(prev => ownSet(prev, key, value)),
+    onResolve: params => resolvePermission(params, true), pendingRequestIds: new Set([...gateway.pendingApprovalIds, ...shiftedRequests]) },
+  page === "bot", open => {
     setApprovalsOpen(false);
     navigatePage(open ? "bot" : "studio");
   }, openMenuAt);
@@ -5607,7 +5626,9 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }} />
   ) : (
     <OrcaSidebar
-      bots={<>{botViews.sidebar}{roomViews.sidebar}</>}
+      bots={gateway.botsEnabled && <>{botViews?.sidebar}{roomViews?.sidebar}</>}
+      botsActions={<>{botViews?.actions}{roomViews?.actions}</>}
+      botsCollapsedPreview={<div className="compact-avatars">{botViews?.preview}{roomViews?.preview}</div>}
       projects={gateway.projects}
       mounts={gateway.mounts}
       threads={sidebarThreadItems}
@@ -5846,7 +5867,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
       manage(snapshot.node_id);
     } else {
       navigatePage("settings");
-      setTab("thread");
+      setTab("files");
     }
   };
   const welcomeOnboarding: WelcomeOnboarding | undefined = useMemo(() => {
@@ -5923,15 +5944,60 @@ export function App({ socketFactory, onBackgroundPermission }: {
 
   const parentHost = thread && local && thread.thread_kind === "direct" && !thread.bot_id &&
     thread.thread_id === activeExistingChatThreadId && threadStorageNodeId(thread.thread_id, local.node_id, thread.origin_node_id);
+  const showChecks = isWorkspaceView && inspector && !zen && tab === "checks";
+  const [approvalRoot, attachApprovals] = usePanelHost();
+  const [taskRoot, attachTasks] = usePanelHost();
+  const approvalBar = thread && activeThreadRequests.length > 0 ? createPortal(
+    <ThreadApprovalBar
+      key={approvalFocus?.serial}
+      requests={activeThreadRequests}
+      adapter={thread.adapter}
+      permissionMode={activeEffectivePermissionMode}
+      drafts={drafts}
+      onDraft={(key, value) => setDrafts(prev => ownSet(prev, key, value))}
+      onResolve={resolvePermission}
+      busy={approvalBlocked}
+      pendingRequestIds={gateway.pendingApprovalIds}
+      switchGuard={activeThreadApprovalGuard}
+      onClearSwitchGuard={requestId => clearThreadApprovalGuard(thread.thread_id, requestId)}
+      onActiveRequestChange={requestId => updateThreadApprovalActiveRequest(thread.thread_id, requestId)}
+    />, approvalRoot,
+  ) : undefined;
+  const approvalSlot = approvalBar && <div ref={attachApprovals} />;
+  const proposals = gateway.inboxAlerts.filter(item => thread && item.thread_id === thread.thread_id);
+  const [waiting, setWaiting] = useState(0);
+  const checks = activeThreadRequests.length + proposals.length + (parentHost ? waiting : 0);
+  const details = <ContextInspector activeTab={tab} onSelectTab={setTab} onClose={() => setInspector(false)} tabs={[
+    { id: "files", label: "文件", icon: <Files size={15} /> },
+    { id: "history", label: "会话历史", icon: <History size={15} /> },
+    { id: "diff", label: "Git 更改", icon: <GitBranch size={15} />, badge: review.annotations.length || undefined },
+    { id: "checks", label: "检查项与子任务", icon: <ListChecks size={15} />, badge: checks || undefined },
+  ]}>
+    {tab === "files" && (!activeMount ? <p>Home 未挂载目录，请选择工作区。</p> :
+      state !== "connected" || !nodes.some(n => n.id === activeMount.node_id && n.online) ? <p>设备离线，无法读取目录。</p> :
+      <WorkspaceFiles key={JSON.stringify([activeMount.node_id, activeMount.mount_id, activeMount.local_path])} client={client} mount={activeMount} />)}
+    {tab === "history" && <WorkspaceHistory key={activeWorkspaceId} mount={activeMount} mounts={activeMounts}
+      items={sidebarThreadItems} open={chat => {
+        openThreadFromUi(chat);
+        if (window.matchMedia("(max-width: 1000px)").matches) setInspector(false);
+      }} />}
+    {reviewingInInspector && <div className="review-inspector">{diff}{workspaceError}{feedback}</div>}
+    {tab === "checks" && <>
+      {approvalSlot}
+      {proposals.map(item => <ProposalCard key={item.proposal_id} item={item} onResolve={gateway.resolveProposal} busy={busy} />)}
+      <div ref={attachTasks} className="inspector-tasks" />
+      {!checks && <p>暂无待处理审批</p>}
+      <details><summary>对话信息</summary>
+        {nodeId && <p>{deviceName(nodeId)} · {activeDevice?.os}</p>}
+        {terminal && <p>{terminal.title} · {terminal.cwd}</p>}
+        {thread && <p>{thread.thread_id} · {adapterDisplayName(thread.adapter)} · {thread.workspace_path ?? "未挂载"}</p>}
+      </details>
+    </>}
+  </ContextInspector>;
   const chatPane = <>
       {handoff && thread && <HandoffSummary result={{ ...handoff, to_node_id: thread.origin_node_id,
         to_adapter: thread.adapter }} deviceName={deviceName} />}
       {thread ? <div className="chat-viewport">
-        {parentHost && <SubtaskPanel key={JSON.stringify([local?.node_id, parentHost, thread.thread_id])}
-          client={client} parentId={thread.thread_id} host={parentHost} remote={parentHost !== local?.node_id}
-          nodes={nodes} onOpenDevice={manage}
-          ready={state === "connected" && gateway.getLocalNodeId() === local?.node_id && threadSubscribeState === "ready"}
-          epoch={gateway.reconnectEpoch} />}
         <div className="history" ref={scroll} onScroll={e => {
           const view = e.currentTarget;
           const nearBottom = view.scrollHeight - view.scrollTop - view.clientHeight < 56;
@@ -6122,22 +6188,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
         disabled={busy || draftSwitchPending}
         submitDisabled={submitSyncBlocked}
         visible={page === "studio"}
-        approvalBar={thread && activeThreadRequests.length > 0 ? (
-          <ThreadApprovalBar
-            key={approvalFocus?.serial}
-            requests={activeThreadRequests}
-            adapter={thread.adapter}
-            permissionMode={activeEffectivePermissionMode}
-            drafts={drafts}
-            onDraft={(key, value) => setDrafts(prev => ownSet(prev, key, value))}
-            onResolve={resolvePermission}
-            busy={approvalBlocked}
-            pendingRequestIds={gateway.pendingApprovalIds}
-            switchGuard={activeThreadApprovalGuard}
-            onClearSwitchGuard={requestId => clearThreadApprovalGuard(thread.thread_id, requestId)}
-            onActiveRequestChange={requestId => updateThreadApprovalActiveRequest(thread.thread_id, requestId)}
-          />
-        ) : undefined}
+        approvalBar={showChecks ? undefined : approvalSlot}
         queueItems={thread ? (gateway.queueByThread[thread.thread_id] ?? []) : undefined}
         queuedMessageCount={
           thread && gateway.queueLoadedByThread[thread.thread_id]
@@ -6231,8 +6282,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
       }}>{step < 0 ? <IconChevronLeft size={15} /> : <IconChevronRight size={15} />}</Button>;
   }
 
-  return <Workbench rail={rail} sidebar={sidebar} inspector={standaloneChat ? null : renderDetails()} inspectorOpen={isWorkspaceView && !zen && inspector}
-    onInspectorChange={setInspector} zen={isWorkspaceView && zen}
+  const panel = page === "bot" ? botViews : page === "room" ? roomViews : undefined;
+  return <Workbench rail={rail} sidebar={sidebar} inspector={panel ? panel.inspector ?? null : details}
+    inspectorOpen={panel ? !!panel.visible : isWorkspaceView && !zen && inspector}
+    onInspectorChange={panel?.setVisible ?? setInspector} zen={isWorkspaceView && zen}
     sidebarVisible={isWorkspaceView || standaloneChat}
     sidebarTitle={approvalsOpen ? "审批待办" : "工作区列表"}
     sidebarCollapsed={sidebarCollapsed}
@@ -6245,6 +6298,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
     commandPaletteVisible={!zen && (desktop.isDesktop || !isWorkspaceView || sidebarCollapsed)}
     tabs={isWorkspaceView && !zen && (
       <WorkspaceTabBar
+        compactActions chatPreferences={chatDisplay} onChatPreferencesChange={changeChatDisplay}
         workspaceName={activeWorkspaceName}
         tabs={workspaceTabItems}
         activeTabId={activeWsState.activeTabId}
@@ -6271,8 +6325,6 @@ export function App({ socketFactory, onBackgroundPermission }: {
       </section>}
     topbar={<>
       {!zen && <>
-        {isWorkspaceView && thread && <Button className="titlebar-extra" aria-label="换引擎接力" title="换引擎接力" disabled={busy || !snapshot}
-          onClick={() => openHandoffForThread(thread)}><IconCpu size={15} /></Button>}
         <Button className="titlebar-extra" aria-label="新建 Worker" title="新建 Worker" disabled={busy || !prefs || !snapshot}
           onClick={() => setLauncher(snapshot)}><IconPlus size={15} /></Button>
         {isWorkspaceView && <>
@@ -6291,14 +6343,21 @@ export function App({ socketFactory, onBackgroundPermission }: {
       {isWorkspaceView && <Button aria-label={zen ? "退出禅模式" : "禅模式"} title={zen ? "退出禅模式" : "禅模式"}
         aria-pressed={zen} onClick={() => setZen(current => !current)}><IconLayoutSingle size={16} /></Button>}
     </>}>
+    {approvalBar}
+    {parentHost && createPortal(
+      <SubtaskPanel key={JSON.stringify([local?.node_id, parentHost, thread.thread_id])}
+          client={client} parentId={thread.thread_id} host={parentHost} remote={parentHost !== local?.node_id}
+          nodes={nodes} onOpenDevice={manage}
+          ready={state === "connected" && gateway.getLocalNodeId() === local?.node_id && threadSubscribeState === "ready"}
+          epoch={gateway.reconnectEpoch} onWaiting={setWaiting} />, taskRoot)}
     <CommandPalette open={cmdkOpen} onOpenChange={setCmdkOpen} items={commandItems} />
     <ContextMenu
       open={Boolean(contextMenu)}
       x={contextMenu?.x ?? 0}
       y={contextMenu?.y ?? 0}
       items={contextMenu?.session ? sessionMenu(contextMenu.session)
-        : contextMenu?.botId ? botViews.menuItems?.(contextMenu.botId, menuAction) ?? []
-        : contextMenu?.roomId ? roomViews.menuItems?.(contextMenu.roomId, menuAction) ?? [] : contextItems}
+        : contextMenu?.botId ? botViews?.menuItems?.(contextMenu.botId, menuAction) ?? []
+        : contextMenu?.roomId ? roomViews?.menuItems?.(contextMenu.roomId, menuAction) ?? [] : contextItems}
       compact={Boolean(contextMenu?.session)}
       returnFocusTo={contextMenu?.returnFocusTo}
       ariaLabel={contextMenu?.ariaLabel}
@@ -6669,7 +6728,7 @@ export function App({ socketFactory, onBackgroundPermission }: {
               onLoadCapabilities={gateway.loadProfileNode}
               onSave={gateway.saveProfile} onDelete={gateway.deleteProfile} />
           )}
-          {settingsSection !== "profiles" && (settings && providers && prefs && settings.node_id === settingsId && providers.node_id === settingsId ? <Settings key={settings.node_id}
+          {settingsSection !== "profiles" && (settings && providers && prefs && settings.node_id === settingsId && providers.node_id === settingsId ? <Settings key={settings.node_id} onSkills={gateway.nodeSkills}
             {...modelSources} connected={!!settingsTarget && state === "connected"}
             snapshot={settings} localNodeId={local.node_id} platform={desktop.platform} section={settingsSection}
             dark={dark} onToggleTheme={toggleTheme}
@@ -6726,10 +6785,10 @@ export function App({ socketFactory, onBackgroundPermission }: {
         </div>
       </div>
     </div>}
-    {botViews.modal}
-    {botViews.chat}
-    {roomViews.modal}
-    {roomViews.chat}
+    {botViews?.modal}
+    {botViews?.chat}
+    {roomViews?.modal}
+    {roomViews?.chat}
     <div className="studio" hidden={page !== "studio"}>
       {workspaceTabEntries.length === 0 ? (
         <>
@@ -6755,6 +6814,11 @@ export function App({ socketFactory, onBackgroundPermission }: {
                 key={wsTab.id}
                 aria-label={item.label}
                 className="studio session-pane"
+                data-active={selected}
+                style={wsTab.kind === "chat" ? {
+                  "--chat-prose-size": chatDisplay.fontSizePx + "px",
+                  "--chat-reading-width": { comfortable: "736px", wide: "1000px", full: "100%" }[chatDisplay.readingWidth],
+                } as React.CSSProperties : undefined}
                 hidden={hidden}
                 onFocusCapture={() => { if (pty && !selected) selectTabInActiveWorkspace(wsTab.id); }}
               >
