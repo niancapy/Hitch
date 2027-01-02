@@ -883,3 +883,37 @@ fn ticket_mirror_never_advances_over_gaps_or_overwrites_another_host() {
         .unwrap();
     assert!(body.contains("[REDACTED]") && !body.contains("confidential-note"));
 }
+
+#[test]
+fn ticket_oversized_change_rolls_back_before_host_sequence_is_consumed() {
+    let (_dir, db) = store();
+    let t = create(&db, json!({"allowed_paths":["x".repeat(800_000)]})).unwrap();
+    let bad = change(
+        &db,
+        &t,
+        "update",
+        json!({"verify_commands":["y".repeat(800_000)]}),
+    );
+    assert!(matches!(bad, Err(StorageError::InvalidPlan)));
+    let next = change(&db, &t, "comment", json!({"body_md":"next"})).unwrap();
+    let rows = db
+        .ticket_changes(&TicketSyncSinceParams {
+            host_node_id: t.host_node_id,
+            after_host_seq: 0,
+            limit: 32,
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].snapshot, next);
+    assert!(next.verify_commands.is_empty());
+    assert_eq!(next.host_seq, 2);
+    for _ in 0..2 {
+        create(&db, json!({"allowed_paths":["x".repeat(800_000)]})).unwrap();
+    }
+    let list = |offset| {
+        db.list_tickets(&serde_json::from_value(json!({"offset":offset})).unwrap())
+            .unwrap()
+    };
+    assert_eq!(list(0).len(), 2);
+    assert_eq!(list(2)[0].ticket_id, t.ticket_id);
+}

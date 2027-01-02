@@ -1,5 +1,21 @@
 use super::*;
 
+pub(super) const PAGE_BYTES: usize = 2 * 1024 * 1024;
+
+pub(super) fn page<T: serde::Serialize>(rows: impl Iterator<Item = Result<T>>) -> Result<Vec<T>> {
+    let mut page = Vec::new();
+    let mut bytes = 0;
+    for row in rows {
+        let row = row?;
+        bytes += serde_json::to_vec(&row)?.len();
+        if bytes > PAGE_BYTES && !page.is_empty() {
+            break;
+        }
+        page.push(row);
+    }
+    Ok(page)
+}
+
 pub(super) fn strip_meta(event: &mut TicketEventRecord) {
     if let Some(map) = event.payload.as_object_mut() {
         for key in ["_receipt", "_budget", "_review", "_mirror"] {
@@ -101,29 +117,21 @@ impl Storage {
             )?.query_and_then(
                 params![p.host_node_id.0,p.after_host_seq,p.limit.clamp(1,32)], decode::<TicketEventRecord>,
             )?.collect::<Result<Vec<_>>>()?;
-            let mut page = Vec::new();
-            let mut bytes = 0;
-            for mut event in events {
+            page(events.into_iter().map(|mut event| {
                 let snapshot = db.event_snapshot(&mut event)?;
                 if snapshot.ticket_id != event.ticket_id || snapshot.host_node_id != p.host_node_id
                     || snapshot.host_seq != event.host_seq {
                     return Err(Conflict);
                 }
-                let change = TicketChangedNotification {
+                Ok(TicketChangedNotification {
                     ticket_id: event.ticket_id.clone(),
                     host_node_id: p.host_node_id.clone(),
                     revision: snapshot.revision,
                     host_seq: event.host_seq,
                     snapshot: self.visible(snapshot)?,
                     event: self.visible(event)?,
-                };
-                bytes += serde_json::to_vec(&change)?.len();
-                if bytes > 2*1024*1024 && !page.is_empty() {
-                    break;
-                }
-                page.push(change);
-            }
-            Ok(page)
+                })
+            }))
         })
     }
 

@@ -113,49 +113,49 @@ impl Storage {
     }
 
     pub fn list_tickets(&self, p: &TicketListParams) -> Result<Vec<TicketRecord>> {
-        self.db()?
-            .prepare(
+        let db = self.db()?;
+        let mut stmt = db.prepare(
                 "SELECT t.*,e.payload_json->'$._mirror' AS mirror_json FROM tickets t
             JOIN ticket_events e USING(ticket_id,host_node_id,host_seq) WHERE t.deleted=0 AND (?1 IS NULL OR host_node_id=?1)
             AND (?2 IS NULL OR coalesce(group_id,e.payload_json->>'$._mirror.group_id')=?2) AND (?3 IS NULL OR project_id=?3)
             AND (?4 IS NULL OR status=?4) AND (?5 IS NULL OR assignee_id=?5)
             ORDER BY updated_at_ms DESC,ticket_id LIMIT ?6 OFFSET ?7",
-            )?
-            .query_and_then(
-                params![
-                    p.host_node_id.as_ref().map(|v| &v.0),
-                    p.group_id.as_ref().map(|v| &v.0),
-                    p.project_id.as_ref().map(|v| &v.0),
-                    p.status.map(label).transpose()?,
-                    p.assignee_id,
-                    p.limit.unwrap_or(30).clamp(1, 200),
-                    p.offset.unwrap_or_default()
-                ],
-                |row| self.visible(decode(row)?),
-            )?
-            .collect()
+            )?;
+        let rows = stmt.query_and_then(
+            params![
+                p.host_node_id.as_ref().map(|v| &v.0),
+                p.group_id.as_ref().map(|v| &v.0),
+                p.project_id.as_ref().map(|v| &v.0),
+                p.status.map(label).transpose()?,
+                p.assignee_id,
+                p.limit.unwrap_or(30).clamp(1, 200),
+                p.offset.unwrap_or_default()
+            ],
+            |row| self.visible(decode(row)?),
+        )?;
+        sync::page(rows)
     }
 
     pub fn ticket_events(&self, p: &TicketEventsParams) -> Result<Vec<TicketEventRecord>> {
-        self.db()?
-            .prepare(
-                "SELECT * FROM ticket_events WHERE ticket_id=?1 AND seq>?2
+        let db = self.db()?;
+        let mut stmt = db.prepare(
+            "SELECT * FROM ticket_events WHERE ticket_id=?1 AND seq>?2
             AND (?3 IS NULL OR host_node_id=?3) ORDER BY seq LIMIT ?4",
-            )?
-            .query_and_then(
-                params![
-                    p.ticket_id.0,
-                    p.after_seq,
-                    p.host_node_id.as_ref().map(|v| &v.0),
-                    p.limit.clamp(1, 200)
-                ],
-                |row| {
-                    let mut event: TicketEventRecord = decode(row)?;
-                    sync::strip_meta(&mut event);
-                    self.visible(event)
-                },
-            )?
-            .collect()
+        )?;
+        let rows = stmt.query_and_then(
+            params![
+                p.ticket_id.0,
+                p.after_seq,
+                p.host_node_id.as_ref().map(|v| &v.0),
+                p.limit.clamp(1, 200)
+            ],
+            |row| {
+                let mut event: TicketEventRecord = decode(row)?;
+                sync::strip_meta(&mut event);
+                self.visible(event)
+            },
+        )?;
+        sync::page(rows)
     }
 }
 
@@ -335,7 +335,7 @@ impl TicketTx<'_> {
         mut t: TicketRecord,
         previous: Option<TicketStatus>,
         budget: &TicketRootBudget,
-        payload: Value,
+        mut payload: Value,
     ) -> Result<TicketRecord> {
         let actor = request.actor;
         let now = t.updated_at_ms;
@@ -379,7 +379,14 @@ impl TicketTx<'_> {
         if t.status == TicketStatus::Cancelled
             && let Some(id) = t.active_proposal_id.take()
         {
-            self.tx.execute("UPDATE needs_you_proposals SET status='expired', resolved_at_ms=? WHERE proposal_id=? AND status='pending'",params![now,id.0])?;
+            let rows = self.tx.execute(
+                "UPDATE needs_you_proposals SET status='expired', resolved_at_ms=? WHERE proposal_id=? AND status='pending'",
+                params![now,id.0],
+            )?;
+            if rows != 1 {
+                return Err(Conflict);
+            }
+            payload["expired_proposal_id"] = json!(id);
         }
         let data = self.store.redacted_json(&t)?;
         let clean: TicketRecord = serde_json::from_str(&data)?;
@@ -437,6 +444,11 @@ impl TicketTx<'_> {
                 .ok_or(Conflict)??;
             payload["_review"] = json!(review);
         }
+        let payload = payload.to_string();
+        // An unsendable change would block all later sequences on this host.
+        if data.len() + payload.len() > sync::PAGE_BYTES {
+            return Err(InvalidPlan);
+        }
         let kind = if previous.is_none() {
             "created"
         } else {
@@ -445,7 +457,7 @@ impl TicketTx<'_> {
         self.tx.execute("INSERT INTO ticket_events VALUES(?1,
             (SELECT coalesce(max(seq),0)+1 FROM ticket_events WHERE ticket_id=?1),?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![t.ticket_id.0,t.host_node_id.0,t.host_seq,kind,label(actor.kind)?,actor.id,actor.origin_node_id.0,
-                previous.map(label).transpose()?,label(t.status)?,payload.to_string(),now])?;
+                previous.map(label).transpose()?,label(t.status)?,payload,now])?;
         self.remember(request, &clean)?;
         Ok(clean)
     }

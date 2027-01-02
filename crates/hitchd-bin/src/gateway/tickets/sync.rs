@@ -35,9 +35,18 @@ impl GatewayState {
             }
             for change in rows {
                 let t = &change.snapshot;
-                if let Some(id) = &t.active_proposal_id
-                    && id.0.ends_with(&format!(":{}", t.revision))
-                    && let Ok(Some(proposal)) = store.proposal(id)
+                let proposal = t
+                    .active_proposal_id
+                    .as_ref()
+                    .filter(|id| id.0.ends_with(&format!(":{}", t.revision)))
+                    .cloned()
+                    .or_else(|| {
+                        change.event.payload["expired_proposal_id"]
+                            .as_str()
+                            .map(|id| ProposalId(id.into()))
+                    });
+                if let Some(id) = proposal
+                    && let Ok(Some(proposal)) = store.proposal(&id)
                 {
                     let _ = self.inbox.proposals.send(proposal);
                 }

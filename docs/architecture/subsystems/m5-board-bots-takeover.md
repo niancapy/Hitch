@@ -107,7 +107,7 @@ applies_to:
 
 [原生工单](../../../crates/hitchd-bin/src/gateway/tickets.rs)只在创建、等待主人决策、进入审阅、返工、完成和取消时向 Room 写入系统 `status` 消息。卡片只展示短编号、阶段和脱敏标题，不传执行对话，不触发 Bot。重放原请求不重复投递。`bot_dispatch` 的正向白名单继续拒绝 `ticket.*`。
 
-`ticket.block` 默认手动阻塞。`hitch ticket block ID --decision-gate --expected-revision N --file -` 用 `decision_gate:` 原因前缀请求主人裁决。此时及第三次打回时，宿主同事务登记 `DecisionGate` 和 `active_proposal_id`。批准后清除认领、重新检查依赖，保留累计返工和跳数。拒绝则取消。直接取消使待决提案失效。重复决议返回已缓存的回执。关闭 Bot 时仍能处理工单提案，其他 Bot 提案保持隔离。
+`ticket.block` 默认手动阻塞。`hitch ticket block ID --decision-gate --expected-revision N --file -` 用 `decision_gate:` 原因前缀请求主人裁决。此时及第三次打回时，宿主同事务登记 `DecisionGate` 和 `active_proposal_id`。批准后清除认领、重新检查依赖，保留累计返工和跳数。拒绝则取消。直接取消使待决提案失效，提交后推送状态为 `expired` 的 `event.proposal_updated`。重复决议返回已缓存的回执。关闭 Bot 时仍能处理工单提案，其他 Bot 提案保持隔离。
 
 - [目标](../../../crates/hitchd-bin/src/gateway/planning/goals.rs) 由 `group.goal_get/set/clear` 读写。初始版本为 0。清除保留空正文和递增版本。修改必须提交当前 `expected_revision`，冲突返回 409。用 `hitch room goal show Team` 读取，首次写入可用 `hitch group goal set Team --expected-revision 0 --file -`。
 - `group.task_list/add/assign/update/cancel` 按群隔离。新增按版本 0 创建，后续版本按任务独立递增。分配时验证活跃成员、Bot 和宿主。已派发或成功的关联任务仍可更正标题、说明或指派，不改变执行状态。成员退出后拒绝沿用旧指派继续操作，主人仍可重新指派或取消未派发任务。依赖只接受同群现有任务，拒绝重复和环。前置全部成功才解除阻塞。用 `hitch room task add Team --title Test --deps ID` 新建，更新时用 `--deps -` 清空依赖。

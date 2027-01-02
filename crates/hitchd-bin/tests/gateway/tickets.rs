@@ -338,3 +338,248 @@ async fn ticket_cli_stdin_replay_and_watch_timeout() {
     assert_eq!(watch.wait().await.unwrap().code(), Some(124));
     assert_eq!(err.matches("_keepalive").count(), 1, "{err}");
 }
+
+#[tokio::test]
+async fn ticket_cli_cross_node_lifecycle() {
+    use cli_workspace::cli;
+    let executor = mesh::node().await;
+    let reviewer = mesh::node().await;
+    let mut ws = executor.connect().await;
+    mesh::pair(&mut ws, &reviewer).await;
+    let created = cli(
+        &executor,
+        &[
+            "ticket",
+            "create",
+            "--title",
+            "Review",
+            "--host",
+            &reviewer.node,
+        ],
+    )
+    .await;
+    let id = created["ticket_id"].as_str().unwrap();
+    let mut rev = 1;
+    for (node, action, options, status) in [
+        (&executor, "update", vec!["--priority", "p1"], "open"),
+        (&executor, "hold", vec!["on"], "open"),
+        (&reviewer, "hold", vec!["off"], "open"),
+        (&reviewer, "assign", vec!["--assignee", "local"], "open"),
+        (
+            &reviewer,
+            "transfer",
+            vec!["--assignee", &executor.node],
+            "open",
+        ),
+        (&executor, "claim", vec![], "claimed"),
+        (&executor, "start", vec![], "in_progress"),
+        (&executor, "block", vec!["waiting"], "blocked"),
+        (&executor, "start", vec![], "in_progress"),
+        (
+            &executor,
+            "submit",
+            vec!["--reviewer", &reviewer.node],
+            "in_review",
+        ),
+        (
+            &reviewer,
+            "review",
+            vec!["--verdict", "approved", "checked"],
+            "done",
+        ),
+        (&reviewer, "reopen", vec![], "open"),
+        (&reviewer, "close", vec![], "done"),
+        (&reviewer, "reopen", vec![], "open"),
+        (&reviewer, "cancel", vec![], "cancelled"),
+    ] {
+        let expected = rev.to_string();
+        let mut args = vec![
+            "ticket",
+            action,
+            id,
+            "--expected-revision",
+            &expected,
+            "--host",
+            &reviewer.node,
+        ];
+        args.extend(options);
+        let ticket = cli(node, &args).await;
+        rev += 1;
+        assert_eq!(ticket["revision"], rev, "{action}");
+        assert_eq!(ticket["status"], status, "{action}");
+        assert!(Uuid::parse_str(ticket["request_id"].as_str().unwrap()).is_ok());
+    }
+    let detail = cli(&executor, &["ticket", "show", id, "--full"]).await;
+    assert_eq!(detail["reviews"][0]["findings_md"], "checked");
+    let list = cli(&reviewer, &["ticket", "list", "--status", "cancelled"]).await;
+    assert_eq!(list[0]["ticket_id"], id);
+    assert_eq!(list[0]["priority"], "p1");
+}
+
+#[tokio::test]
+async fn ticket_cancel_expires_pending_inbox_gate_without_bots() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = GatewayState::open(HitchHomePaths::new(dir.path()))
+        .unwrap()
+        .with_bots_disabled_for_test();
+    let server = Server::bind(dir, state).await;
+    let mut ws = server.connect().await;
+    let t = claimed(&mut ws, json!({})).await;
+    let blocked = rpc(
+        &mut ws,
+        "ticket.block",
+        write(&t, json!({"reason":"decision_gate: proceed?"})),
+    )
+    .await;
+    let id = &blocked["active_proposal_id"];
+    assert_eq!(
+        rpc(&mut ws, "inbox.list_proposals", json!({})).await[0]["proposal_id"],
+        *id
+    );
+    let mut live = server.connect().await;
+    let cancelled = rpc(&mut ws, "ticket.cancel", write(&blocked, json!({}))).await;
+    assert!(cancelled["active_proposal_id"].is_null());
+    let expired = timeout(Duration::from_secs(2), async {
+        loop {
+            let msg = next(&mut live).await;
+            if msg["method"] == "event.proposal_updated" {
+                break msg;
+            }
+        }
+    })
+    .await
+    .expect("cancel must retire the Inbox item on subscribed clients");
+    assert_eq!(expired["params"]["status"], "expired");
+    let result = call(
+        &mut ws,
+        "inbox.resolve_proposal",
+        json!({"proposal_id":id,"action":"approve"}),
+    )
+    .await;
+    assert_eq!(result["error"]["code"], 409);
+}
+
+#[tokio::test]
+async fn ticket_rejects_unreachable_human_identity_before_transition() {
+    let server = mesh::node().await;
+    let mut ws = server.connect().await;
+    let t = rpc(
+        &mut ws,
+        "ticket.create",
+        json!({"title":"Test","request_id":Uuid::new_v4().to_string()}),
+    )
+    .await;
+    for method in ["ticket.assign", "ticket.transfer"] {
+        let r = call(
+            &mut ws,
+            method,
+            write(
+                &t,
+                json!({"assignee_kind":"human","assignee_node_id":"b","assignee_id":"c"}),
+            ),
+        )
+        .await;
+        assert_eq!(r["error"]["code"], -32602, "{method}");
+    }
+    let t = rpc(&mut ws, "ticket.claim", write(&t, json!({}))).await;
+    let t = rpc(&mut ws, "ticket.start", write(&t, json!({}))).await;
+    let r = call(
+        &mut ws,
+        "ticket.submit_review",
+        write(
+            &t,
+            json!({"reviewer_kind":"human","reviewer_node_id":"b","reviewer_id":"c"}),
+        ),
+    )
+    .await;
+    assert_eq!(r["error"]["code"], -32602);
+    assert_eq!(
+        rpc(&mut ws, "ticket.get", json!({"ticket_id":t["ticket_id"]})).await["ticket"],
+        t
+    );
+}
+
+#[tokio::test]
+async fn ticket_verify_fences_concurrent_mount_writers() {
+    let server = mesh::node().await;
+    handoff::mount(&server, "fence").await;
+    let mut ws = server.connect().await;
+    let mut other = server.connect().await;
+    let command = if cfg!(windows) {
+        "echo started > .git/verifying && ping -n 4 127.0.0.1 > nul"
+    } else {
+        "echo started > .git/verifying && for n in 1 2 3 4 5; do test -f .git/release && break; sleep 1; done"
+    };
+    let t = claimed(
+        &mut ws,
+        json!({"mount_id":"fence","verify_commands":[command]}),
+    )
+    .await;
+    let t = rpc(&mut ws, "ticket.start", write(&t, json!({}))).await;
+    let submit = rpc(
+        &mut ws,
+        "ticket.submit_review",
+        write(
+            &t,
+            json!({"reviewer_kind":"human","reviewer_node_id":"other","reviewer_id":"other"}),
+        ),
+    );
+    let writer =
+        async {
+            let dir = server.dir.path().join("fence/.git");
+            timeout(Duration::from_secs(5), async {
+                while !dir.join("verifying").exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let result = call(&mut other,"mount.lease_acquire",json!({
+            "mount_id":"fence","run_id":"parallel","holder_node_id":server.node,"ttl_ms":60_000
+        })).await;
+            std::fs::write(dir.join("release"), "").unwrap();
+            result
+        };
+    let (receipt, race) = tokio::join!(submit, writer);
+    assert_eq!(race["error"]["code"], 409, "{race}");
+    assert_eq!(receipt["status"], "in_review");
+    let next = rpc(
+        &mut other,
+        "mount.lease_acquire",
+        json!({
+            "mount_id":"fence","run_id":"next","holder_node_id":server.node,"ttl_ms":60_000
+        }),
+    )
+    .await;
+    assert_eq!(next["lease_epoch"], 2);
+}
+
+#[tokio::test]
+async fn ticket_online_host_not_found_is_not_offline_cache() {
+    let a = mesh::node().await;
+    let b = mesh::node().await;
+    let seed = mesh::node().await;
+    let mut source = seed.connect().await;
+    let t = claimed(&mut source, json!({})).await;
+    let mut row = seed
+        .hub
+        .storage
+        .ticket_changes(&TicketSyncSinceParams {
+            host_node_id: NodeId(seed.node.clone()),
+            after_host_seq: 0,
+            limit: 1,
+        })
+        .unwrap()
+        .remove(0);
+    let peer = NodeId(b.node.clone());
+    row.host_node_id = peer.clone();
+    row.event.host_node_id = peer.clone();
+    row.snapshot.host_node_id = peer.clone();
+    row.event.payload["_budget"]["host_node_id"] = json!(peer);
+    a.hub.storage.mirror_ticket(&peer, &row).unwrap().unwrap();
+    let mut ws = a.connect().await;
+    mesh::pair(&mut ws, &b).await;
+    let r = call(&mut ws, "ticket.get", json!({"ticket_id":t["ticket_id"]})).await;
+    assert_eq!(r["error"]["code"], 404);
+    assert_eq!(r["error"]["message"], "Ticket or room not found");
+}

@@ -1863,3 +1863,36 @@ async fn ticket_cancel_requires_dispatch_exit() {
     );
     status(&mut second, &id, "cancel", "cancelled").await;
 }
+
+#[tokio::test]
+async fn ticket_cancel_after_confirmed_worker_failure() {
+    let (server, mut rx) = node(m4::fixture(false)).await;
+    let mut ws = server.connect().await;
+    let (id, root) = root(&server, &mut rx, &mut ws).await;
+    let (_proxy, mut tools) = Mcp::connect(&root.tools);
+    let job = tools.tool("worker_spawn", task("error")).await;
+    let child = turn(&mut rx).await;
+    let t = tickets::claimed(&mut ws, json!({})).await;
+    let running = group_chat::rpc(
+        &mut ws,
+        "ticket.start",
+        tickets::write(
+            &t,
+            json!({"linked_parent_thread_id":id,"linked_run_id":job["run_id"]}),
+        ),
+    )
+    .await;
+    assert_eq!(running["status"], "in_progress");
+    child.finish.send(()).unwrap();
+    status(&mut ws, &id, "error", "failed").await;
+    let detail = group_chat::rpc(&mut ws, "ticket.get", json!({"ticket_id":t["ticket_id"]})).await;
+    assert_eq!(detail["ticket"]["block_kind"], "failure");
+    let cancelled = group_chat::rpc(
+        &mut ws,
+        "ticket.cancel",
+        tickets::write(&detail["ticket"], json!({})),
+    )
+    .await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["linked_run_id"], job["run_id"]);
+}

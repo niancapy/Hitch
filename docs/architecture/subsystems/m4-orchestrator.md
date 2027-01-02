@@ -123,10 +123,10 @@ thread.handoff 提取源工作区差异，HandoffEngine 校验目标与降级链
 
 ### 提审、取消与主人 CLI
 
-[提审门禁](../../../crates/hitchd-bin/src/gateway/tickets/gates.rs)在执行外部动作前检查重试回执和版本。挂载节点只接收内部工单 ID 和版本，回查已配对宿主的工单。它检查工程、可写策略和租约，在根目录锁内通过 `run_verify_commands` 运行命令。命令失败、执行前后 Git 树变化、挂载换版或回执与节点、挂载、命令序列不符均阻止提审。失败返回脱敏摘要。宿主在最终事务再次检查版本，并将回执写入工单与本轮审阅。
+[提审门禁](../../../crates/hitchd-bin/src/gateway/tickets/gates.rs)在执行外部动作前检查重试回执和版本。挂载节点只接收内部工单 ID 和版本，回查已配对宿主的工单。它检查工程和可写策略，持有根目录锁和独占挂载租约，通过 `run_verify_commands` 运行命令。回传前复核租约 epoch，退出时按相同 epoch 释放。命令失败、执行前后 Git 树变化、挂载换版或回执与节点、挂载、命令序列不符均阻止提审。失败返回脱敏摘要。宿主在最终事务再次检查版本，并将回执写入工单与本轮审阅。
 
-`ticket.start` 关联本机 Direct 时复核父线程控制权。取消按原父线程、任务、派发和 Run 请求执行端停止，收到明确退出确认才提交。若 Worker 反馈已在同一版本上先落下取消，只补原请求回执。断连、超时或退出未能核实不视为成功。
+`ticket.start` 关联本机 Direct 时复核父线程控制权。取消按原父线程、任务、派发和 Run 请求执行端停止，收到明确退出确认才提交。若 Worker 反馈已在同一版本上先落下取消，只补原请求回执。已失败的 Run 须核对任务、节点和有结束时间的失败报告。断连、超时或退出未能核实不视为成功。
 
-[CLI](../../../crates/hitchd-bin/src/cli/tickets.rs)用 `hitch skills get tickets` 查看各命令。用 `hitch ticket create --title Test --file - --json` 从标准输入创建，用 `hitch ticket show ID --full --json` 查看预算与审阅。修改命令传 `--expected-revision`，重试保留同一 `--request-id` 和参数。Human 使用节点 ID，`local` 指 CLI 所在节点。验证命令用 `--verify-commands '["cargo test"]'`。宿主不可达时，列表和详情在缓存记录中标出 `host_status=offline_cached` 和 `read_only=true`，数据可能过期。受限 Agent 只能读取指南。
+[CLI](../../../crates/hitchd-bin/src/cli/tickets.rs)用 `hitch skills get tickets` 查看各命令。用 `hitch ticket create --title Test --file - --json` 从标准输入创建，用 `hitch ticket show ID --full --json` 查看预算与审阅。修改命令传 `--expected-revision`，重试保留同一 `--request-id` 和参数。Human 的执行者和审阅者 ID 均须与其节点 ID 一致，`local` 指 CLI 所在节点。验证命令用 `--verify-commands '["cargo test"]'`。宿主不可达时，列表和详情在缓存记录中标出 `host_status=offline_cached` 和 `read_only=true`，数据可能过期。受限 Agent 只能读取指南。
 
 `hitch ticket watch ID` 按工单事件序号接续，省略 ID 则按 `--host` 指定的宿主序号接续，默认本机。可用 `--after-host-seq` 排除已读事件。输出逐行 JSON，WS 只提示重新查询。断线后重新读取运行文件并核验同一节点，保留已消费游标。每 15 秒向 stderr 写入心跳，超时退出 124。

@@ -73,14 +73,30 @@ impl GatewayState {
         }
         let parent = t.linked_parent_thread_id.ok_or_else(invalid)?;
         self.ticket_parent(&parent, actor)?;
-        let task = self
-            .orchestration_snapshot(&parent, None)?
+        let panel = self.orchestration_snapshot(&parent, None)?;
+        let task = panel
             .tasks
             .into_iter()
             .find(|task| {
                 task.run_id == run && Some(&task.task_id) == t.linked_orch_task_id.as_ref()
             })
             .ok_or_else(|| error(409, "Worker dispatch changed"))?;
+        // An already failed dispatch has exited, but cannot transition to cancelled.
+        if task.status == OrchestrationTaskStatus::Failed
+            && panel.runs.iter().any(|r| {
+                r.run_id == run
+                    && r.node_id == task.node_id
+                    && r.status == WorkerRunStatus::Failed
+                    && r.report.as_ref().is_some_and(|report| {
+                        report.run_id == run
+                            && report.status == WorkerRunStatus::Failed
+                            && report.executed_node_id == task.node_id
+                            && report.finished_at_ms.is_some()
+                    })
+            })
+        {
+            return Ok(Some(Evidence::Exited(run)));
+        }
         let reply = self
             .cancel_worker_task(OrchestratorTaskCancelParams {
                 parent_thread_id: parent,
@@ -213,19 +229,26 @@ impl GatewayState {
         let mount = self.verify_mount(t)?;
         self.local(&mount.node_id)?;
         let root = PathBuf::from(&mount.local_path);
-        if !root.is_absolute()
-            || !root.is_dir()
-            || self
-                .hub
-                .storage
-                .get_mount_lease(&mount.mount_id)
-                .map_err(internal)?
-                .is_some_and(|l| l.expires_at_ms > now_ms())
-        {
-            return Err(error(409, "Verification mount unavailable or leased"));
+        if !root.is_absolute() || !root.is_dir() {
+            return Err(error(409, "Verification mount unavailable"));
         }
         let root = root.canonicalize().map_err(internal)?;
         let _guard = self.claim_root(&root, ThreadId(format!("ticket:{}", t.ticket_id.0)))?;
+        let spec = VerifyCommandSpec::new(
+            &mount.mount_id.0,
+            mount.node_id.clone(),
+            &root,
+            t.verify_commands.clone(),
+        );
+        let lease = self.acquire_mount_guard(
+            mount.mount_id.clone(),
+            RunId(format!("ticket-{}", Uuid::new_v4())),
+            &mount.node_id,
+            spec.timeout_per_command.as_millis() as i64 * spec.commands.len() as i64 + 60_000,
+        )?;
+        if self.verify_mount(t)? != mount {
+            return Err(error(409, "Verification mount changed"));
+        }
         let tree = || {
             let path = root.clone();
             tokio::task::spawn_blocking(move || {
@@ -234,12 +257,6 @@ impl GatewayState {
         };
         let failed = || error(409, "Cannot verify Git worktree");
         let before = tree().await.map_err(internal)?.map_err(|_| failed())?;
-        let spec = VerifyCommandSpec::new(
-            &mount.mount_id.0,
-            mount.node_id.clone(),
-            &root,
-            t.verify_commands.clone(),
-        );
         let receipt = run_verify_commands(&spec, &self.redactor)
             .await
             .map_err(|_| failed())?
@@ -259,6 +276,7 @@ impl GatewayState {
         {
             return Err(error(409, "Verification tree or mount changed"));
         }
+        lease.verify()?;
         Ok(receipt)
     }
 }

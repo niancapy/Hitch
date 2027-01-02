@@ -117,6 +117,24 @@ impl GatewayState {
         let local = self.mesh.identity.node_id();
         let store = &self.hub.storage;
         match &call {
+            RpcCall::TicketAssign(p)
+                if p.assignee_kind == TicketAssigneeKind::Human
+                    && p.assignee_id != p.assignee_node_id.0 =>
+            {
+                return Err(invalid());
+            }
+            RpcCall::TicketTransfer(p)
+                if p.assignee_kind == TicketAssigneeKind::Human
+                    && p.assignee_id != p.assignee_node_id.0 =>
+            {
+                return Err(invalid());
+            }
+            RpcCall::TicketSubmitReview(p)
+                if p.reviewer_kind == TicketReviewerKind::Human
+                    && p.reviewer_id != p.reviewer_node_id.0 =>
+            {
+                return Err(invalid());
+            }
             RpcCall::TicketAssign(p) if p.assignee_kind == TicketAssigneeKind::Bot => {
                 self.require_bots()?
             }
@@ -182,7 +200,10 @@ impl GatewayState {
                     }
                     return Ok(self.redactor.redact_json(&data));
                 }
-                Err(e) if matches!(e.code, 404 | 408) && (known.is_some() || id.is_none()) => {}
+                Err(e)
+                    if matches!(e.code, 404 | 408)
+                        && self.mesh.router.link_epoch(&host).is_err()
+                        && (known.is_some() || id.is_none()) => {}
                 Err(e) => return Err(e),
             }
         }
