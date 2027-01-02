@@ -58,12 +58,20 @@ pub(super) fn room_step(value: Value) -> RpcResult<RpcCall> {
     Ok(RpcCall::MeshHandoff(encode(Step::RoomV1(value))?))
 }
 
+pub(super) fn ticket_verify_step(t: &TicketRecord) -> RpcResult<RpcCall> {
+    Ok(RpcCall::MeshHandoff(encode(Step::TicketVerifyV1(
+        t.ticket_id.clone(),
+        t.revision,
+    ))?))
+}
+
 pub(super) fn worker_step(value: Value) -> RpcResult<RpcCall> {
     Ok(RpcCall::MeshHandoff(encode(Step::WorkerV1(value))?))
 }
 
 #[derive(Serialize, Deserialize)]
 enum Step {
+    TicketVerifyV1(TicketId, u64),
     RoomV1(Value),
     WorkerV1(Value),
     GuardedMountWorker(Value),
@@ -693,10 +701,17 @@ impl GatewayState {
             return Err(error(403, "Invalid handoff controller"));
         }
         match serde_json::from_value(value).map_err(|_| invalid())? {
+            Step::TicketVerifyV1(id, revision) => self.verify_peer_ticket(peer, id, revision).await,
             Step::RoomV1(command) => self.room_control(peer, command).await,
             Step::ParentV1(command) => {
                 let call = serde_json::from_value(command).map_err(|_| invalid())?;
-                if !matches!(call, RpcCall::OrchestratorTasksList(_) | RpcCall::OrchestratorHoldSet(_) | RpcCall::OrchestratorGateResolve(_) | RpcCall::OrchestratorTaskCancel(_)) {
+                if !matches!(
+                    call,
+                    RpcCall::OrchestratorTasksList(_)
+                        | RpcCall::OrchestratorHoldSet(_)
+                        | RpcCall::OrchestratorGateResolve(_)
+                        | RpcCall::OrchestratorTaskCancel(_)
+                ) {
                     return Err(invalid());
                 }
                 self.incoming_chat(route, call).await

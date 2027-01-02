@@ -814,3 +814,72 @@ fn absent_worktree_ref_is_sql_null_and_present_ref_round_trips() {
         Some("branch")
     );
 }
+
+#[test]
+fn ticket_mirror_never_advances_over_gaps_or_overwrites_another_host() {
+    let (_a, host) = store();
+    let dest = tempfile::tempdir().unwrap();
+    let redactor = SecretRedactor::default();
+    redactor.register_secret("confidential-note");
+    let db = Storage::open(dest.path(), redactor).unwrap();
+    let peer = NodeId("host".into());
+    let other = NodeId("other".into());
+    let first = create(&host, json!({})).unwrap();
+    let second = create(&host, json!({"deps":[first.ticket_id]})).unwrap();
+    change(
+        &host,
+        &first,
+        "comment",
+        json!({"body_md":"confidential-note"}),
+    )
+    .unwrap();
+    let updated = host.ticket(&first.ticket_id).unwrap().ticket;
+    change(&host, &updated, "close", json!({})).unwrap();
+    let ready = host.ticket(&second.ticket_id).unwrap().ticket;
+    change(&host, &ready, "update", json!({"title":"after deps"})).unwrap();
+    let page = host
+        .ticket_changes(&TicketSyncSinceParams {
+            host_node_id: peer.clone(),
+            after_host_seq: 0,
+            limit: 32,
+        })
+        .unwrap();
+    assert_eq!(page.len(), 6);
+    assert_eq!(page[4].event.event_kind, "deps_ready");
+    assert_eq!(page[4].snapshot.title, second.title);
+    assert!(db.mirror_ticket(&peer, &page[1]).is_err());
+    assert_eq!(db.ticket_cursor(&peer).unwrap(), 0);
+    assert!(db.mirror_ticket(&other, &page[0]).is_err());
+    assert_eq!(db.ticket_cursor(&other).unwrap(), 0);
+    for (i, row) in page.iter().enumerate() {
+        assert_eq!(row.host_seq, i as u64 + 1);
+        assert!(db.mirror_ticket(&peer, row).unwrap().is_some());
+        assert!(db.mirror_ticket(&peer, row).unwrap().is_none());
+        assert_eq!(db.ticket_cursor(&peer).unwrap(), row.host_seq);
+    }
+    assert_eq!(
+        db.ticket(&second.ticket_id).unwrap(),
+        host.ticket(&second.ticket_id).unwrap()
+    );
+    let mut spoof = page[0].clone();
+    spoof.host_node_id = other.clone();
+    spoof.snapshot.host_node_id = other.clone();
+    spoof.event.host_node_id = other.clone();
+    spoof.event.payload["_budget"]["host_node_id"] = json!(other);
+    assert!(db.mirror_ticket(&other, &spoof).is_err());
+    assert_eq!(db.ticket_cursor(&other).unwrap(), 0);
+    assert_eq!(
+        db.ticket(&first.ticket_id).unwrap().ticket.status,
+        TicketStatus::Done
+    );
+    let body = db
+        .transaction(|tx| {
+            Ok(tx.query_row(
+                "SELECT payload_json FROM ticket_events WHERE host_seq=3",
+                [],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap();
+    assert!(body.contains("[REDACTED]") && !body.contains("confidential-note"));
+}

@@ -152,6 +152,7 @@ fn save_task(
 
 impl GatewayState {
     pub(in crate::gateway) fn linked_goals_changed(&self, parent: &ThreadId) {
+        self.publish_tickets();
         if !self.bots_enabled {
             return;
         }
@@ -282,6 +283,7 @@ impl GatewayState {
             Ok(Outcome::Reply(serde_json::to_value(goal(tx, &id)?)?))
         })?;
         if changed {
+            self.publish_tickets();
             self.planning_changed(RpcEvent::GroupGoalUpdated(GroupGetParams { group_id: id }));
         }
         let Outcome::Reply(v) = reply else {

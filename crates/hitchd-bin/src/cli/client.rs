@@ -115,6 +115,7 @@ impl Local {
             node: self.config.node_id.clone(),
             runtime_identity: self.runtime_identity(),
             room_dirty: false,
+            ticket_dirty: false,
             request_id: request_id.map(str::to_owned),
         })
     }
@@ -126,6 +127,7 @@ pub struct Client {
     pub runtime_identity: Option<(u32, u64)>,
     request_id: Option<String>,
     pub room_dirty: bool,
+    pub ticket_dirty: bool,
 }
 
 fn closed() -> Error {
@@ -166,6 +168,12 @@ impl Client {
         loop {
             let reply = self.next().await?;
             if reply["id"] != id {
+                if matches!(
+                    reply["method"].as_str(),
+                    Some("event.ticket_updated" | "event.ticket_resync")
+                ) {
+                    self.ticket_dirty = true;
+                }
                 if reply["method"]
                     .as_str()
                     .is_some_and(|m| m.starts_with("event.group_"))
@@ -236,6 +244,7 @@ mod tests {
             node: "local".into(),
             runtime_identity: None,
             room_dirty: false,
+            ticket_dirty: false,
             request_id: None,
         };
         for (id, expected) in [

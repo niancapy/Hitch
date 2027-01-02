@@ -58,6 +58,7 @@ mod runtime;
 mod settings;
 mod socket;
 pub(crate) mod takeover_flow;
+mod tickets;
 mod tool_router;
 mod workspace;
 
@@ -131,6 +132,7 @@ pub struct GatewayState {
     tool_mind: Arc<hitchd_orchestrator::bot_mind::BotMindStore>,
     takeovers: hitchd_orchestrator::takeover::ProjectTakeoverManager,
     removals: tokio::sync::broadcast::Sender<hitchd_protocol::RpcEvent>,
+    tickets: tickets::Tickets,
     group_updates: tokio::sync::broadcast::Sender<hitchd_protocol::RpcEvent>,
     group_sync: Mutex<groups::SyncLocks>,
     group_turns: Mutex<HashMap<hitchd_protocol::TurnId, groups::BotChain>>,
@@ -198,6 +200,10 @@ impl GatewayState {
             tool_mind,
             takeovers,
             removals: tokio::sync::broadcast::channel(128).0,
+            tickets: tickets::Tickets::new(
+                hub.storage
+                    .ticket_head(&hitchd_protocol::NodeId(registry.config().node_id.clone()))?,
+            ),
             group_updates: tokio::sync::broadcast::channel(256).0,
             group_turns: Mutex::default(),
             group_sync: Mutex::default(),

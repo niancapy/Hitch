@@ -109,9 +109,9 @@ thread.handoff 提取源工作区差异，HandoffEngine 校验目标与降级链
 
 开启 Bot 后可用 `bot_list` 查找对象、`bot_consult` 等待隔离只读答复、`bot_ask` 获取异步回执。`bot_offer` 强制进入主人 Inbox 审批。`room_list` 与 `room_messages` 用于查群和分页读取消息，每页最多 50 条。`room_post` 以主人身份写入，正文标注 Direct 线程，重试须复用请求 UUID。`room_goal_get/set/clear` 沿用共享目标的版本及请求 ID 检查。响应脱敏后按 JSON 编码限制为 128 KiB，截断时返回 `truncated`。
 
-## 工单内核（阶段 1）
+## 工单内核与宿主门禁
 
-[工单协议](../../../crates/hitchd-protocol/src/tickets.rs) 和 [Rust 方法表](../../../crates/hitchd-protocol/src/rpc.rs) 按[方案](../../plans/2027-01-02-ticket-system.md)逐项注册 4 个查询、14 个写方法和两个通知。阶段 1 的原生 WebSocket 入口统一返回 `-32601 ticket RPC not implemented yet`。宿主路由、游标补拉、验证命令和 Inbox 联动在阶段 2 接入。内核本身不要求启用 Bot，关停 Bot 时拒绝 Bot 身份写入、指派和 Bot 审阅。Human、Direct 与 WorkerRun 关联仍可使用。Direct 仅可编辑本节点该根线程创建的工单。创建子单时，Direct 必须是父单执行者，或与父单的 Direct 创建者同时匹配线程和来源节点。审阅豁免和配额变更仅限主人。
+[工单协议](../../../crates/hitchd-protocol/src/tickets.rs) 和 [Rust 方法表](../../../crates/hitchd-protocol/src/rpc.rs) 按[方案](../../plans/2027-01-02-ticket-system.md)逐项注册 4 个查询、14 个写方法和两个通知。[网关](../../../crates/hitchd-bin/src/gateway/tickets.rs)和[认证 Mesh](m3-mesh-ssh-remote.md#工单宿主与只读镜像)共用同一个宿主入口。内核本身不要求启用 Bot，关停 Bot 时拒绝 Bot 身份写入、指派和 Bot 审阅。Human、Direct 与 WorkerRun 关联仍可使用。Direct 仅可编辑本节点该根线程创建的工单。创建子单时，Direct 必须是父单执行者，或与父单的 Direct 创建者同时匹配线程和来源节点。审阅豁免和配额变更仅限主人。
 
 [状态机](../../../crates/hitchd-orchestrator/src/tickets.rs) 接受宿主提供的身份，在 [SQLite 写事务](../../../crates/hitchd-storage/src/tickets.rs)内先核对来源节点、请求 UUID 和摘要。同参重试返回首次脱敏回执，同键异参、版本落后或抢单失败返回冲突（409）。事件流按单内 `seq` 和宿主内 `host_seq` 排序。迁入旧任务的首次事件序号为 1，沿用原任务版本。
 
@@ -120,3 +120,13 @@ thread.handoff 提取源工作区差异，HandoffEngine 校验目标与降级链
 - 审阅者和执行者 ID 必须不同。Bot 互审时，task、bug 默认要求宿主登记的引擎槽位或模型至少一项可证实不同，research、ops、review 默认关闭。主人可以显式调整，或指定人工验收。通过转 `done`，打回转 `rework`，第 3 次转 `blocked(rework_exhausted)`。重开保留返工和跳数，审阅轮次独立递增。
 - 根单深度 0，最多两层子单。全树默认累计允许 12 张子单，主人最多调整到 64。指派、转单、退回和重开共享 24 跳。子单继承宿主记录的节点与 Bot 流转链，禁止重入。根 Hold、群暂停或过期的群 Hold 标识拦截新工作，保留查询、人工取消和主人解除根 Hold。
 - Bot 执行席位键为 `(ticket_id, bot_id)`。阶段 3 的唤醒只能在独立席位运行，禁止借用人类 BotHome 私聊线程。Worker 编排深度和工具权限保持原有约束。
+
+### 提审、取消与主人 CLI
+
+[提审门禁](../../../crates/hitchd-bin/src/gateway/tickets/gates.rs)在执行外部动作前检查重试回执和版本。挂载节点只接收内部工单 ID 和版本，回查已配对宿主的工单。它检查工程、可写策略和租约，在根目录锁内通过 `run_verify_commands` 运行命令。命令失败、执行前后 Git 树变化、挂载换版或回执与节点、挂载、命令序列不符均阻止提审。失败返回脱敏摘要。宿主在最终事务再次检查版本，并将回执写入工单与本轮审阅。
+
+`ticket.start` 关联本机 Direct 时复核父线程控制权。取消按原父线程、任务、派发和 Run 请求执行端停止，收到明确退出确认才提交。若 Worker 反馈已在同一版本上先落下取消，只补原请求回执。断连、超时或退出未能核实不视为成功。
+
+[CLI](../../../crates/hitchd-bin/src/cli/tickets.rs)用 `hitch skills get tickets` 查看各命令。用 `hitch ticket create --title Test --file - --json` 从标准输入创建，用 `hitch ticket show ID --full --json` 查看预算与审阅。修改命令传 `--expected-revision`，重试保留同一 `--request-id` 和参数。Human 使用节点 ID，`local` 指 CLI 所在节点。验证命令用 `--verify-commands '["cargo test"]'`。宿主不可达时，列表和详情在缓存记录中标出 `host_status=offline_cached` 和 `read_only=true`，数据可能过期。受限 Agent 只能读取指南。
+
+`hitch ticket watch ID` 按工单事件序号接续，省略 ID 则按 `--host` 指定的宿主序号接续，默认本机。可用 `--after-host-seq` 排除已读事件。输出逐行 JSON，WS 只提示重新查询。断线后重新读取运行文件并核验同一节点，保留已消费游标。每 15 秒向 stderr 写入心跳，超时退出 124。

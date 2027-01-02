@@ -49,6 +49,21 @@ pub fn apply(
     room: Option<&GroupId>,
     link: Option<RoomLink<'_>>,
 ) -> Result<TicketRecord> {
+    apply_checked(db, actor, call, room, link, None)
+}
+
+pub enum Evidence {
+    Verified(VerifyGateReceipt),
+    Exited(WorkerRunId),
+}
+
+fn with_request<T>(
+    actor: &TicketActor,
+    call: &RpcCall,
+    room: Option<&GroupId>,
+    link: Option<&RoomLink<'_>>,
+    f: impl FnOnce(&TicketRequest<'_>, &serde_json::Value) -> Result<T>,
+) -> Result<T> {
     let mut wire = serde_json::to_value(call)?;
     let key = Uuid::parse_str(wire["params"]["request_id"].as_str().ok_or(InvalidPlan)?)
         .map_err(|_| InvalidPlan)?
@@ -60,9 +75,10 @@ pub fn apply(
         || actor.id.trim().is_empty()
         || actor.host_node_id.0.is_empty()
         || actor.origin_node_id.0.is_empty()
-        || p["host_node_id"]
+        || (p["host_node_id"]
             .as_str()
             .is_some_and(|h| h != actor.host_node_id.0)
+            && !matches!(call,RpcCall::TicketCreate(v) if v.group_id.is_some()))
         || (!actor.bots_enabled && actor.kind == TicketActorKind::Bot)
     {
         return Err(Conflict);
@@ -73,7 +89,7 @@ pub fn apply(
         &actor.id,
         &actor.host_node_id,
         room,
-        link.as_ref().map(|l| (l.parent, l.task, l.run)),
+        link.map(|l| (l.parent, l.task, l.run)),
     ))?);
     let request = TicketRequest {
         actor,
@@ -81,7 +97,41 @@ pub fn apply(
         key: &key,
         digest: digest.as_bytes(),
     };
-    if let Some(receipt) = db.replay(&request)? {
+    f(&request, p)
+}
+
+pub fn replay(
+    db: &TicketTx<'_>,
+    actor: &TicketActor,
+    call: &RpcCall,
+) -> Result<Option<TicketRecord>> {
+    with_request(actor, call, None, None, |request, _| db.replay(request))
+}
+
+pub fn apply_checked(
+    db: &TicketTx<'_>,
+    actor: &TicketActor,
+    call: &RpcCall,
+    room: Option<&GroupId>,
+    link: Option<RoomLink<'_>>,
+    evidence: Option<Evidence>,
+) -> Result<TicketRecord> {
+    with_request(actor, call, room, link.as_ref(), |request, p| {
+        commit(db, request, call, room, link.as_ref(), evidence, p)
+    })
+}
+
+fn commit(
+    db: &TicketTx<'_>,
+    request: &TicketRequest<'_>,
+    call: &RpcCall,
+    room: Option<&GroupId>,
+    link: Option<&RoomLink<'_>>,
+    evidence: Option<Evidence>,
+    p: &serde_json::Value,
+) -> Result<TicketRecord> {
+    let actor = request.actor;
+    if let Some(receipt) = db.replay(request)? {
         return Ok(receipt);
     }
     let now = now_ms();
@@ -92,6 +142,17 @@ pub fn apply(
         let t = db.get(&TicketId(
             p["ticket_id"].as_str().ok_or(InvalidPlan)?.into(),
         ))?;
+        // Confirmed Worker feedback may have committed the cancellation first.
+        if let (Some(Evidence::Exited(run)), RpcCall::TicketCancel(cancel)) = (&evidence, call)
+            && t.host_node_id == actor.host_node_id
+            && actor.kind == TicketActorKind::Human
+            && t.linked_run_id.as_ref() == Some(run)
+            && t.status == Cancelled
+            && t.revision == cancel.expected_revision + 1
+        {
+            db.remember(request, &t)?;
+            return Ok(t);
+        }
         if t.host_node_id != actor.host_node_id
             || p["expected_revision"].as_u64() != Some(t.revision)
         {
@@ -149,6 +210,14 @@ pub fn apply(
     if matches!(t.status, Done | Cancelled)
         && !room_metadata
         && !matches!(call, RpcCall::TicketReopen(_) | RpcCall::TicketHoldSet(_))
+    {
+        return Err(Conflict);
+    }
+    if t.active_proposal_id.is_some()
+        && !matches!(
+            call,
+            RpcCall::TicketCancel(_) | RpcCall::TicketHoldSet(_) | RpcCall::TicketComment(_)
+        )
     {
         return Err(Conflict);
     }
@@ -314,11 +383,20 @@ pub fn apply(
                 return Err(InvalidPlan);
             }
             t.status = Blocked;
-            t.block_kind = Some(TicketBlockKind::Manual);
+            t.block_kind = Some(
+                if p.reason.starts_with("decision_gate:") || p.reason == "decision_gate" {
+                    TicketBlockKind::DecisionGate
+                } else {
+                    TicketBlockKind::Manual
+                },
+            );
             t.blocked_reason = Some(p.reason.clone());
             payload = json!({"reason":p.reason});
         }
         RpcCall::TicketSubmitReview(p) => {
+            if let Some(Evidence::Verified(receipt)) = evidence {
+                t.latest_verify_receipt = Some(receipt);
+            }
             if !matches!(t.status, InProgress | Rework)
                 || !executor(&t, actor)
                 || t.linked_run_id.is_some()
@@ -417,7 +495,11 @@ pub fn apply(
             set_dependencies(db, &mut t)?;
         }
         RpcCall::TicketCancel(_) => {
-            if !owner || t.linked_run_id.is_some() {
+            if !owner
+                || t.linked_run_id
+                    .as_ref()
+                    .is_some_and(|run| !matches!(&evidence,Some(Evidence::Exited(id)) if id==run))
+            {
                 return Err(Conflict);
             }
             t.status = Cancelled;
@@ -455,7 +537,62 @@ pub fn apply(
     if previous == Some(Done) && t.status != Done {
         t.closed_at_ms = None
     }
-    db.save(&request, t, previous, &budget, payload)
+    db.save(request, t, previous, &budget, payload)
+}
+
+pub fn decide(
+    db: &TicketTx<'_>,
+    actor: &TicketActor,
+    id: &TicketId,
+    proposal: &ProposalId,
+    approve: bool,
+) -> Result<()> {
+    let mut t = db.get(id)?;
+    let mut budget = db.budget(&t.root_ticket_id)?;
+    if t.host_node_id != actor.host_node_id
+        || t.active_proposal_id.as_ref() != Some(proposal)
+        || actor.kind != TicketActorKind::Human
+        || t.status != Blocked
+    {
+        return Err(Conflict);
+    }
+    let now = now_ms();
+    if approve {
+        if budget.paused || budget.hops_used >= budget.max_total_hops {
+            return Err(Conflict);
+        }
+        if let Some(group) = &t.group_id {
+            let (hold, paused) = db.room(group, &t.host_node_id)?;
+            if paused || Some(hold) != t.origin_hold_id {
+                return Err(Conflict);
+            }
+        }
+        budget.hops_used += 1;
+        clear_claim(&mut t);
+        set_dependencies(db, &mut t)?;
+    } else {
+        t.status = Cancelled;
+        t.closed_at_ms = Some(now);
+        t.block_kind = None;
+        t.blocked_reason = None;
+    }
+    t.active_proposal_id = None;
+    t.updated_at_ms = now;
+    budget.updated_at_ms = now;
+    let request = TicketRequest {
+        actor,
+        method: "ticket.decision",
+        key: &proposal.0,
+        digest: proposal.0.as_bytes(),
+    };
+    db.save(
+        &request,
+        t,
+        Some(Blocked),
+        &budget,
+        json!({"proposal_id":proposal,"approved":approve}),
+    )?;
+    Ok(())
 }
 
 fn set_dependencies(db: &TicketTx<'_>, t: &mut TicketRecord) -> Result<()> {

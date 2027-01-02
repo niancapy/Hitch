@@ -1819,3 +1819,47 @@ async fn collaboration_skills_system_pi_uses_private_files_without_broker() {
         0
     );
 }
+
+#[tokio::test]
+async fn ticket_cancel_requires_dispatch_exit() {
+    let (server, mut rx) = node(m4::fixture(false)).await;
+    let mut ws = server.connect().await;
+    let (id, root) = root(&server, &mut rx, &mut ws).await;
+    let (_p, mut tools) = Mcp::connect(&root.tools);
+    let mut request = task("cancel");
+    request["model"] = json!("gated-shutdown");
+    let task = tools.tool("worker_spawn", request).await;
+    let mut child = turn(&mut rx).await;
+    let t = tickets::claimed(&mut ws, json!({})).await;
+    let t = group_chat::rpc(
+        &mut ws,
+        "ticket.start",
+        tickets::write(
+            &t,
+            json!({"linked_parent_thread_id":id,"linked_run_id":task["run_id"]}),
+        ),
+    )
+    .await;
+    assert_eq!(t["status"], "in_progress");
+    let req = tickets::write(&t, json!({}));
+    let mut second = server.connect().await;
+    let cancel = group_chat::rpc(&mut ws, "ticket.cancel", req.clone());
+    tokio::pin!(cancel);
+    tokio::select! {
+        _ = child.finish.closed() => {},
+        _ = &mut cancel => panic!("cancel returned before shutdown"),
+    }
+    let key = json!({"ticket_id":t["ticket_id"]});
+    assert_eq!(
+        group_chat::rpc(&mut second, "ticket.get", key).await["ticket"]["status"],
+        "in_progress"
+    );
+    child.shutdown_gate.unwrap().notify_one();
+    let result = cancel.await;
+    assert_eq!(result["status"], "cancelled");
+    assert_eq!(
+        group_chat::rpc(&mut second, "ticket.cancel", req).await,
+        result
+    );
+    status(&mut second, &id, "cancel", "cancelled").await;
+}

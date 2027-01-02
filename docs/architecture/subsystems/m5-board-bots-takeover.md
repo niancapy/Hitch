@@ -105,6 +105,10 @@ applies_to:
 
 `ticket_orchestration_feedback` 跟随控制线程与编排任务的稳定绑定，`ticket_dep_unblock` 仅在未绑定 Run 且所有依赖完成时解除 `blocked(deps)`。两者与事件序号同事务提交。关联时向线程空闲的 `issue_id` 写入工单 ID，沿用 Trace 反查。共享父线程保留第一次关联。补丁交付需核对原始元数据，保留工作树期间延后写入产物的 `issue_id`，确认清理后只对已验证且来源、线程、文件名和类型均匹配该 Run 的补丁补写。
 
+[原生工单](../../../crates/hitchd-bin/src/gateway/tickets.rs)只在创建、等待主人决策、进入审阅、返工、完成和取消时向 Room 写入系统 `status` 消息。卡片只展示短编号、阶段和脱敏标题，不传执行对话，不触发 Bot。重放原请求不重复投递。`bot_dispatch` 的正向白名单继续拒绝 `ticket.*`。
+
+`ticket.block` 默认手动阻塞。`hitch ticket block ID --decision-gate --expected-revision N --file -` 用 `decision_gate:` 原因前缀请求主人裁决。此时及第三次打回时，宿主同事务登记 `DecisionGate` 和 `active_proposal_id`。批准后清除认领、重新检查依赖，保留累计返工和跳数。拒绝则取消。直接取消使待决提案失效。重复决议返回已缓存的回执。关闭 Bot 时仍能处理工单提案，其他 Bot 提案保持隔离。
+
 - [目标](../../../crates/hitchd-bin/src/gateway/planning/goals.rs) 由 `group.goal_get/set/clear` 读写。初始版本为 0。清除保留空正文和递增版本。修改必须提交当前 `expected_revision`，冲突返回 409。用 `hitch room goal show Team` 读取，首次写入可用 `hitch group goal set Team --expected-revision 0 --file -`。
 - `group.task_list/add/assign/update/cancel` 按群隔离。新增按版本 0 创建，后续版本按任务独立递增。分配时验证活跃成员、Bot 和宿主。已派发或成功的关联任务仍可更正标题、说明或指派，不改变执行状态。成员退出后拒绝沿用旧指派继续操作，主人仍可重新指派或取消未派发任务。依赖只接受同群现有任务，拒绝重复和环。前置全部成功才解除阻塞。用 `hitch room task add Team --title Test --deps ID` 新建，更新时用 `--deps -` 清空依赖。
 - 执行仍走 [Direct 授权入口](m4-orchestrator.md)。创建或更新任务时用 `--linked-task-id` 或 `--linked-run-id` 关联群创建节点已有的调度任务。任务 ID 重名时提供 Run 消歧。远端须为原 Direct 控制者。父线程与任务 ID 唯一绑定，启动重试随原任务切换 Run。原请求重试按持久绑定复核控制者，返回首次回执。状态和 Run 都未变化时，重复反馈不推进版本。群内只展示状态、产物 ID 和有无待答门禁。已关联任务的取消须经原 Worker 入口，避免将取消意图误报成已停止。

@@ -167,6 +167,7 @@ impl Mesh {
             return;
         }
         if let Some(state) = self.owner.get().unwrap().upgrade() {
+            state.sync_tickets(true);
             if state.bots_enabled {
                 state.sync_groups();
             }
@@ -280,11 +281,13 @@ impl Mesh {
                             }
                             panel_epochs = current;
                         }
+                        state.sync_tickets(true);
                         if state.bots_enabled { state.sync_groups(); }
                     }
                     _ = sync.tick() => {
                         let Some(state) = owner.upgrade() else { break };
                         if state.bots_enabled { state.sync_groups(); }
+                        state.sync_tickets(false);
                         if !previous.is_empty() {
                             state.mesh.publish_approvals(&approvals.borrow_and_update(), &mut previous);
                         }
@@ -311,6 +314,7 @@ impl Mesh {
                                     eprintln!("Remote chat resync failed");
                                     continue;
                                 };
+                                state.sync_tickets(true);
                                 for peer in peers {
                                     let _ = state.dispatch.updates.send(PanelChange::Resync(peer.peer_node_id.clone()));
                                     let _ = state.mesh.chat_changes.send(ChatChange::Resync(peer.peer_node_id));
@@ -319,6 +323,20 @@ impl Mesh {
                             }
                             Err(broadcast::error::RecvError::Closed) => break,
                         };
+                        if let Some(head)=value.get("ticket_head").and_then(Value::as_u64) {
+                            let Some(state)=owner.upgrade() else {break};
+                            if route.is_direct() || route.is_origin_verified() {
+                                state.receive_ticket_head(&route.origin_node_id,head,value["request_reply"]==true);
+                            }
+                            continue;
+                        }
+                        if let Some(change)=value.get("ticket_changed") {
+                            let Some(state) = owner.upgrade() else {break};
+                            if route.is_direct() || route.is_origin_verified() {
+                                state.receive_ticket(&route.origin_node_id,change);
+                            }
+                            continue;
+                        }
                         if let Some(msg) = value.get("group_msg") {
                             let Some(state) = owner.upgrade() else { break };
                             if let Err(err) = state.receive_group_message(route, msg.clone()) {

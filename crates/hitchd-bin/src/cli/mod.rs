@@ -6,6 +6,7 @@ mod hosts;
 mod projects;
 mod rooms;
 mod threads;
+mod tickets;
 mod workspace;
 
 use args::Args;
@@ -170,6 +171,7 @@ pub async fn run(bin: &str) -> ExitCode {
     let raw: Vec<_> = env::args_os().skip(1).collect();
     let json = json_requested();
     let mut request_id = None;
+    let mut streaming = false;
     let result: Result<()> = async {
         let args = Args::parse(
             raw.into_iter()
@@ -183,6 +185,8 @@ pub async fn run(bin: &str) -> ExitCode {
             guide::topic_help(bin, args.path, json);
             return Ok(());
         }
+        streaming =
+            args.path == "ticket watch" || (args.path == "ticket show" && args.has("watch"));
         let duration = args.timeout()?;
         request_id = args.get("request-id").map(str::to_owned);
         if let Some(value) =
@@ -195,12 +199,12 @@ pub async fn run(bin: &str) -> ExitCode {
     .await;
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => e.report_with_id(bin, json, request_id.as_deref()),
+        Err(e) => e.report_with_id(bin, json && !streaming, request_id.as_deref()),
     }
 }
 
 fn print_result(args: &Args, mut value: Value) {
-    if args.has("json") {
+    if args.has("json") || args.path.starts_with("ticket ") {
         if let Some(id) = args.get("request-id") {
             if !value.is_object() {
                 value = json!({"result":value});
@@ -261,6 +265,12 @@ async fn execute(bin: &str, args: &Args) -> Result<Option<Value>> {
         return Ok(Some(json!(skill)));
     }
     let guide = matches!(args.path, "skills get" | "agent-context");
+    if crate::restricted() && args.path.starts_with("ticket ") {
+        return Err(Error::new(
+            "FORBIDDEN",
+            "Ticket commands require the owner CLI",
+        ));
+    }
     if crate::restricted() && !guide {
         return Err(Error::auth());
     }
@@ -328,6 +338,7 @@ async fn execute(bin: &str, args: &Args) -> Result<Option<Value>> {
                     .await?
             }
         }
+        "ticket" => return tickets::run(&mut client, args, &home).await,
         "room" => return rooms::run(&mut client, args, &home).await,
         "bot" => bots::run(&mut client, args).await?,
         "hosts" => hosts::run(&mut client, args).await?,

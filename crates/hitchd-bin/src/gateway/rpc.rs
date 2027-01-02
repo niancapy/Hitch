@@ -225,6 +225,12 @@ impl GatewayState {
     pub(super) fn check_bot_call(&self, call: &RpcCall) -> RpcResult<()> {
         match call {
             RpcCall::InboxListProposals(_)
+                if !self.bots_enabled && !self.ticket_proposals()?.is_empty() =>
+            {
+                Ok(())
+            }
+            RpcCall::InboxResolveProposal(p) if p.proposal_id.0.starts_with("ticket:") => Ok(()),
+            RpcCall::InboxListProposals(_)
             | RpcCall::InboxResolveProposal(_)
             | RpcCall::GroupCreate(_)
             | RpcCall::GroupGet(_)
@@ -317,7 +323,7 @@ impl GatewayState {
             | RpcCall::TicketClose(_)
             | RpcCall::TicketReopen(_)
             | RpcCall::TicketCancel(_)
-            | RpcCall::TicketHoldSet(_) => Err(error(-32601, "ticket RPC not implemented yet")),
+            | RpcCall::TicketHoldSet(_) => self.dispatch_ticket(call, None).await,
             RpcCall::GroupCreate(_)
             | RpcCall::GroupGet(_)
             | RpcCall::GroupUpdate(_)
@@ -477,6 +483,9 @@ impl GatewayState {
             }
             RpcCall::InboxList(_) => encode(self.chat_inbox()),
             RpcCall::InboxListProposals(_) => {
+                if !self.bots_enabled {
+                    return encode(self.ticket_proposals()?);
+                }
                 encode(self.hub.storage.pending_proposals().map_err(internal)?)
             }
             RpcCall::InboxResolveProposal(params) => encode(self.resolve_proposal(params).await?),

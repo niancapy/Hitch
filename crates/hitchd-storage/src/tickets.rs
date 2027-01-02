@@ -4,7 +4,9 @@ use StorageError::{Conflict, InvalidPlan, PlanNotFound};
 use hitchd_protocol::*;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
+
+mod sync;
 
 // Provider keys may have been registered since the last v18 write.
 pub(super) fn redact_legacy_tasks(
@@ -76,6 +78,9 @@ fn decode<T: DeserializeOwned>(row: &Row<'_>) -> Result<T> {
         };
         object.insert(name.trim_end_matches("_json").to_owned(), value);
     }
+    if let Some(Value::Object(fields)) = object.remove("mirror") {
+        object.extend(fields);
+    }
     Ok(serde_json::from_value(Value::Object(object))?)
 }
 
@@ -110,8 +115,9 @@ impl Storage {
     pub fn list_tickets(&self, p: &TicketListParams) -> Result<Vec<TicketRecord>> {
         self.db()?
             .prepare(
-                "SELECT * FROM tickets WHERE deleted=0 AND (?1 IS NULL OR host_node_id=?1)
-            AND (?2 IS NULL OR group_id=?2) AND (?3 IS NULL OR project_id=?3)
+                "SELECT t.*,e.payload_json->'$._mirror' AS mirror_json FROM tickets t
+            JOIN ticket_events e USING(ticket_id,host_node_id,host_seq) WHERE t.deleted=0 AND (?1 IS NULL OR host_node_id=?1)
+            AND (?2 IS NULL OR coalesce(group_id,e.payload_json->>'$._mirror.group_id')=?2) AND (?3 IS NULL OR project_id=?3)
             AND (?4 IS NULL OR status=?4) AND (?5 IS NULL OR assignee_id=?5)
             ORDER BY updated_at_ms DESC,ticket_id LIMIT ?6 OFFSET ?7",
             )?
@@ -143,7 +149,11 @@ impl Storage {
                     p.host_node_id.as_ref().map(|v| &v.0),
                     p.limit.clamp(1, 200)
                 ],
-                |row| self.visible(decode(row)?),
+                |row| {
+                    let mut event: TicketEventRecord = decode(row)?;
+                    sync::strip_meta(&mut event);
+                    self.visible(event)
+                },
             )?
             .collect()
     }
@@ -152,7 +162,8 @@ impl Storage {
 impl TicketTx<'_> {
     pub fn get(&self, id: &TicketId) -> Result<TicketRecord> {
         self.tx
-            .prepare("SELECT * FROM tickets WHERE ticket_id=? AND deleted=0")?
+            .prepare("SELECT t.*,e.payload_json->'$._mirror' AS mirror_json FROM tickets t
+            JOIN ticket_events e USING(ticket_id,host_node_id,host_seq) WHERE t.ticket_id=? AND t.deleted=0")?
             .query_and_then([&id.0], decode)?
             .next()
             .ok_or(PlanNotFound)?
@@ -295,7 +306,7 @@ impl TicketTx<'_> {
                 ?1->>'created_at_ms',?1->>'resolved_at_ms')
             ON CONFLICT(review_id) DO UPDATE SET verdict=excluded.verdict,findings_md=excluded.findings_md,
                 p0_count=excluded.p0_count,p1_count=excluded.p1_count,resolved_at_ms=excluded.resolved_at_ms
-            WHERE ticket_reviews.verdict='pending' AND excluded.verdict<>'pending'",[data])?;
+            WHERE ticket_reviews.ticket_id=excluded.ticket_id AND ticket_reviews.round=excluded.round AND ticket_reviews.verdict='pending' AND excluded.verdict<>'pending'",[data])?;
         if rows != 1 {
             return Err(Conflict);
         }
@@ -334,6 +345,42 @@ impl TicketTx<'_> {
             [&t.host_node_id.0],
             |r| r.get(0),
         )?;
+        if matches!(
+            t.block_kind,
+            Some(TicketBlockKind::DecisionGate | TicketBlockKind::ReworkExhausted)
+        ) && t.active_proposal_id.is_none()
+        {
+            let id = ProposalId(format!("ticket:{}:{}", t.ticket_id.0, t.revision));
+            let item = InboxItem::DecisionGate {
+                proposal_id: id.clone(),
+                bot_id: BotId(if t.assignee_kind == TicketAssigneeKind::Bot {
+                    t.assignee_id.clone().unwrap_or_default()
+                } else {
+                    String::new()
+                }),
+                project_id: t.project_id.clone(),
+                thread_id: ThreadId(String::new()),
+                title: format!(
+                    "#{} {}",
+                    t.display_seq,
+                    self.store.redactor.redact_str(&t.title)
+                ),
+                summary_md: self.store.redactor.redact_str(
+                    t.blocked_reason
+                        .as_deref()
+                        .unwrap_or("Rework limit reached"),
+                ),
+                options: vec!["Reopen".into(), "Cancel".into()],
+                created_at_ms: now,
+            };
+            self.store.insert_proposal_tx(self.tx, &item, None)?;
+            t.active_proposal_id = Some(id);
+        }
+        if t.status == TicketStatus::Cancelled
+            && let Some(id) = t.active_proposal_id.take()
+        {
+            self.tx.execute("UPDATE needs_you_proposals SET status='expired', resolved_at_ms=? WHERE proposal_id=? AND status='pending'",params![now,id.0])?;
+        }
         let data = self.store.redacted_json(&t)?;
         let clean: TicketRecord = serde_json::from_str(&data)?;
         if self.store.redactor.sensitive_identifier(request.key)
@@ -350,6 +397,7 @@ impl TicketTx<'_> {
             || clean.host_node_id != t.host_node_id
             || clean.assignee_id != t.assignee_id
             || clean.reviewer_id != t.reviewer_id
+            || clean.verify_commands != t.verify_commands
             || clean.deps != t.deps
             || clean.delegation_chain != t.delegation_chain
             || clean.linked_orch_task_id != t.linked_orch_task_id
@@ -369,6 +417,58 @@ impl TicketTx<'_> {
         }) {
             return Err(InvalidPlan);
         }
+        self.snapshot(&data)?;
+        if previous == Some(TicketStatus::InReview) && t.status == TicketStatus::Cancelled {
+            self.tx.execute(
+                "DELETE FROM ticket_reviews WHERE ticket_id=? AND verdict='pending'",
+                [&t.ticket_id.0],
+            )?;
+        }
+        self.save_budget(budget)?;
+        let mut payload = self.store.redactor.redact_json(&payload);
+        payload["_receipt"] = json!(request.key);
+        payload["_budget"] = json!(budget);
+        if let Some(id) = payload["review_id"].as_str() {
+            let review: TicketReviewRecord = self
+                .tx
+                .prepare("SELECT * FROM ticket_reviews WHERE review_id=?")?
+                .query_and_then([id], decode)?
+                .next()
+                .ok_or(Conflict)??;
+            payload["_review"] = json!(review);
+        }
+        let kind = if previous.is_none() {
+            "created"
+        } else {
+            request.method.trim_start_matches("ticket.")
+        };
+        self.tx.execute("INSERT INTO ticket_events VALUES(?1,
+            (SELECT coalesce(max(seq),0)+1 FROM ticket_events WHERE ticket_id=?1),?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![t.ticket_id.0,t.host_node_id.0,t.host_seq,kind,label(actor.kind)?,actor.id,actor.origin_node_id.0,
+                previous.map(label).transpose()?,label(t.status)?,payload.to_string(),now])?;
+        self.remember(request, &clean)?;
+        Ok(clean)
+    }
+
+    pub fn remember(&self, request: &TicketRequest<'_>, t: &TicketRecord) -> Result<()> {
+        let actor = request.actor;
+        let data = self.store.redacted_json(t)?;
+        let now = t.updated_at_ms;
+        self.tx.execute(
+            "INSERT INTO ticket_requests VALUES(?,?,?,?,?,?)",
+            params![
+                actor.origin_node_id.0,
+                request.key,
+                request.method,
+                request.digest,
+                data,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn snapshot(&self, data: &str) -> Result<()> {
         let rows=self.tx.execute("INSERT INTO tickets(
             ticket_id,host_node_id,display_seq,project_id,mount_id,group_id,parent_ticket_id,root_ticket_id,
             ticket_depth,origin_root_msg_id,origin_hold_id,creator_kind,creator_id,creator_node_id,
@@ -408,38 +508,17 @@ impl TicketTx<'_> {
         if rows != 1 {
             return Err(Conflict);
         }
-        if previous == Some(TicketStatus::InReview) && t.status == TicketStatus::Cancelled {
-            self.tx.execute(
-                "DELETE FROM ticket_reviews WHERE ticket_id=? AND verdict='pending'",
-                [&t.ticket_id.0],
-            )?;
-        }
+        Ok(())
+    }
+
+    fn save_budget(&self, budget: &TicketRootBudget) -> Result<()> {
+        let now = budget.updated_at_ms;
         self.tx.execute("INSERT INTO ticket_root_budgets(root_ticket_id,host_node_id,max_total_subtickets,
                 created_subtickets,hops_used,paused,updated_at_ms) VALUES(?,?,?,?,?,?,?)
             ON CONFLICT(root_ticket_id) DO UPDATE SET max_total_subtickets=excluded.max_total_subtickets,
                 created_subtickets=excluded.created_subtickets,hops_used=excluded.hops_used,paused=excluded.paused,
-                updated_at_ms=excluded.updated_at_ms",params![budget.root_ticket_id.0,budget.host_node_id.0,
+                updated_at_ms=excluded.updated_at_ms WHERE ticket_root_budgets.host_node_id=excluded.host_node_id",params![budget.root_ticket_id.0,budget.host_node_id.0,
                 budget.max_total_subtickets,budget.created_subtickets,budget.hops_used,budget.paused,now])?;
-        let kind = if previous.is_none() {
-            "created"
-        } else {
-            request.method.trim_start_matches("ticket.")
-        };
-        self.tx.execute("INSERT INTO ticket_events VALUES(?1,
-            (SELECT coalesce(max(seq),0)+1 FROM ticket_events WHERE ticket_id=?1),?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![t.ticket_id.0,t.host_node_id.0,t.host_seq,kind,label(actor.kind)?,actor.id,actor.origin_node_id.0,
-                previous.map(label).transpose()?,label(t.status)?,self.store.redactor.redact_json(&payload).to_string(),now])?;
-        self.tx.execute(
-            "INSERT INTO ticket_requests VALUES(?,?,?,?,?,?)",
-            params![
-                actor.origin_node_id.0,
-                request.key,
-                request.method,
-                request.digest,
-                data,
-                now
-            ],
-        )?;
-        Ok(clean)
+        Ok(())
     }
 }

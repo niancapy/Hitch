@@ -1898,3 +1898,5 @@ async fn pty_receipt_follows_parse_and_replays_unmounted_service() {
 
 #[path = "gateway/bot_owner.rs"]
 mod bot_owner;
+#[path = "gateway/tickets.rs"]
+mod tickets;

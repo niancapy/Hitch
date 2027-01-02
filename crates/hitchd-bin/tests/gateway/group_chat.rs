@@ -125,18 +125,20 @@ async fn disabled_gateway_preserves_sleeping_bots_without_resuming_their_turns()
         .unwrap();
     drop(ws);
     let dir = first.shutdown().await;
-    let mut state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap().with_bots_disabled_for_test();
+    let mut state = GatewayState::open(HitchHomePaths::new(dir.path()))
+        .unwrap()
+        .with_bots_disabled_for_test();
     state.spawner = Arc::new(recorder.clone());
     let server = Server::bind(dir, state).await;
     let mut ws = server.connect().await;
     let ticket = call(&mut ws, "ticket.list", json!({})).await;
-    assert_eq!(ticket["error"]["code"], -32601);
-    assert_eq!(ticket["error"]["message"], "ticket RPC not implemented yet");
+    assert_eq!(ticket["result"], json!([]));
+    assert!(ticket.get("error").is_none());
     for (method, params) in [
-        ("group.goal_get",json!({"group_id":"g"})),
-        ("group.task_add",json!({})),
-        ("bot.routine_run",json!({})),
-        ("bot.routine_list",json!({"bot":"alpha"})),
+        ("group.goal_get", json!({"group_id":"g"})),
+        ("group.task_add", json!({})),
+        ("bot.routine_run", json!({})),
+        ("bot.routine_list", json!({"bot":"alpha"})),
         ("bot.list", json!({})),
         ("bot.create", json!({"name":"B"})),
         ("bot.update", json!({"bot":"alpha","name":"A"})),
@@ -2005,4 +2007,94 @@ async fn planning_upgrade_registers_provider_keys_before_import() {
         .unwrap(),
         "[REDACTED]"
     );
+}
+
+#[tokio::test]
+async fn ticket_room_status_no_wakeup() {
+    let recorder = Recorder::default();
+    let host = node("alpha", &recorder).await;
+    let mut ws = host.connect().await;
+    let room = rpc(
+        &mut ws,
+        "group.create",
+        json!({"name":"Tickets","members":["alpha"],"reply_mode":"all"}),
+    )
+    .await;
+    use tickets::write;
+    let id = &room["group_id"];
+    let peer = mesh::bot_node().await;
+    let mut remote = peer.connect().await;
+    mesh::pair(&mut remote, &host).await;
+    until(|| !peer.hub.storage.list_groups(None).unwrap().is_empty()).await;
+    let p = json!({"host_node_id":peer.node,"group_id":id,"request_id":request(),"title":"@alpha audit"});
+    let t = rpc(&mut remote, "ticket.create", p.clone()).await;
+    assert_eq!(t["host_node_id"], host.node);
+    assert_eq!(rpc(&mut remote, "ticket.create", p).await, t);
+    let t = rpc(
+        &mut remote,
+        "ticket.comment",
+        write(&t, json!({"body_md":"silent"})),
+    )
+    .await;
+    let t = rpc(
+        &mut remote,
+        "ticket.block",
+        write(&t, json!({"reason":"decision_gate: deploy?"})),
+    )
+    .await;
+    rpc(
+        &mut ws,
+        "inbox.resolve_proposal",
+        json!({"action":"approve","proposal_id":t["active_proposal_id"]}),
+    )
+    .await;
+    let t = rpc(&mut ws, "ticket.get", json!({"ticket_id":t["ticket_id"]})).await;
+    let t = rpc(
+        &mut ws,
+        "ticket.assign",
+        write(
+            &t["ticket"],
+            json!({"assignee_kind":"human","assignee_node_id":host.node,"assignee_id":host.node}),
+        ),
+    )
+    .await;
+    let t = rpc(
+        &mut remote,
+        "ticket.transfer",
+        write(
+            &t,
+            json!({"assignee_kind":"human","assignee_node_id":peer.node,"assignee_id":peer.node}),
+        ),
+    )
+    .await;
+    let t = rpc(&mut remote, "ticket.claim", write(&t, json!({}))).await;
+    let mut t = rpc(&mut remote, "ticket.start", write(&t, json!({}))).await;
+    for verdict in ["rejected", "approved"] {
+        t=rpc(&mut remote,"ticket.submit_review",write(&t,json!({"reviewer_kind":"human","reviewer_id":host.node,"reviewer_node_id":host.node}))).await;
+        t = rpc(
+            &mut ws,
+            "ticket.review",
+            write(&t, json!({"verdict":verdict})),
+        )
+        .await;
+    }
+    let t = rpc(&mut ws, "ticket.reopen", write(&t, json!({}))).await;
+    rpc(&mut ws, "ticket.cancel", write(&t, json!({}))).await;
+    let cards = rpc(&mut ws, "group.list_messages", json!({"group_id":id})).await;
+    let expected = [
+        "created",
+        "decision_gate",
+        "in_review",
+        "rework",
+        "in_review",
+        "done",
+        "cancelled",
+    ];
+    assert_eq!(cards.as_array().unwrap().len(), expected.len(), "{cards}");
+    for (i, label) in expected.iter().enumerate() {
+        assert_eq!(cards[i]["message_kind"], "status");
+        assert!(cards[i]["body_md"].as_str().unwrap().contains(label));
+        assert_eq!(cards[i]["origin_node_id"], host.node);
+    }
+    assert!(recorder.0.lock().unwrap().is_empty());
 }
