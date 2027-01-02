@@ -41,6 +41,7 @@ pub(super) fn redact_legacy_tasks(
 pub struct TicketTx<'a> {
     tx: &'a Transaction<'a>,
     store: &'a Storage,
+    peers: &'a [BotDetails],
 }
 
 pub struct TicketActor {
@@ -86,7 +87,11 @@ fn decode<T: DeserializeOwned>(row: &Row<'_>) -> Result<T> {
 
 impl Storage {
     pub fn tickets<'a>(&'a self, tx: &'a Transaction<'_>) -> TicketTx<'a> {
-        TicketTx { tx, store: self }
+        TicketTx {
+            tx,
+            store: self,
+            peers: &[],
+        }
     }
 
     fn visible<T: DeserializeOwned + serde::Serialize>(&self, data: T) -> Result<T> {
@@ -185,12 +190,37 @@ impl TicketTx<'_> {
             |r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(PlanNotFound)
     }
 
+    pub fn with_peer_defaults<'a>(&'a self, peers: &'a [BotDetails]) -> TicketTx<'a> {
+        TicketTx {
+            tx: self.tx,
+            store: self.store,
+            peers,
+        }
+    }
+
+    pub fn direct_engine(&self, id: &str, node: &NodeId) -> Result<(String, Option<String>)> {
+        let slot: String = self
+            .tx
+            .query_row(
+                "SELECT adapter_slot FROM threads WHERE thread_id=? AND origin_node_id=?
+               AND thread_kind='direct' AND bot_id IS NULL",
+                params![id, node.0],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(Conflict)?;
+        let adapter = crate::parse_adapter_slot(slot.clone())?;
+        let model = Storage::model_change(self.tx, &ThreadId(id.to_owned()), &adapter)?;
+        Ok((slot, model.map(|pin| pin.model)))
+    }
+
     pub fn bot(
         &self,
         id: &str,
         group: Option<&GroupId>,
     ) -> Result<(NodeId, Option<String>, Option<String>)> {
-        self.tx
+        let (host, adapter, model): (NodeId, Option<String>, Option<String>) = self
+            .tx
             .query_row(
                 "SELECT host_node_id,default_adapter,default_model FROM bots b
             WHERE bot_id=?1 AND deleted=0 AND (?2 IS NULL OR EXISTS(
@@ -200,7 +230,28 @@ impl TicketTx<'_> {
                 |r| Ok((NodeId(r.get(0)?), r.get(1)?, r.get(2)?)),
             )
             .optional()?
-            .ok_or(InvalidPlan)
+            .ok_or(InvalidPlan)?;
+        if let Some(peer) = self
+            .peers
+            .iter()
+            .find(|b| b.record.bot_id.0 == id && b.record.host_node_id == host)
+        {
+            return Ok((
+                host,
+                peer.default_adapter
+                    .as_ref()
+                    .map(crate::adapter_slot)
+                    .transpose()?,
+                peer.default_model.clone(),
+            ));
+        }
+        let adapter = adapter
+            .map(crate::parse_adapter_slot)
+            .transpose()?
+            .as_ref()
+            .map(crate::adapter_slot)
+            .transpose()?;
+        Ok((host, adapter, model))
     }
 
     pub fn replay(&self, request: &TicketRequest<'_>) -> Result<Option<TicketRecord>> {
@@ -533,4 +584,28 @@ impl TicketTx<'_> {
                 budget.max_total_subtickets,budget.created_subtickets,budget.hops_used,budget.paused,now])?;
         Ok(())
     }
+}
+
+// Connection-local so v19 stays frozen. SQL dependency unlocks bypass TicketTx::save.
+pub(super) fn install_wakeups(db: &rusqlite::Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TEMP TRIGGER queue_ticket_wakeup AFTER INSERT ON main.ticket_events
+         WHEN NEW.payload_json->'$._mirror' IS NULL
+          AND (NEW.from_status IS NOT NEW.to_status OR NEW.event_kind IN ('assign','transfer'))
+         BEGIN
+           UPDATE ticket_wakeups SET status=CASE
+             WHEN NEW.actor_kind='bot' AND target_bot_id=NEW.actor_id AND target_node_id=NEW.actor_node_id
+               THEN 'delivered' ELSE 'expired' END
+             WHERE ticket_id=NEW.ticket_id AND status='pending';
+           INSERT INTO ticket_wakeups(ticket_id,event_seq,target_bot_id,target_node_id,reason,status,retry_at_ms)
+           SELECT ticket_id,NEW.seq,
+              CASE status WHEN 'in_review' THEN reviewer_id ELSE assignee_id END,
+              CASE status WHEN 'in_review' THEN reviewer_node_id ELSE assignee_node_id END,
+              status,'pending',0
+           FROM tickets WHERE ticket_id=NEW.ticket_id AND deleted=0 AND linked_run_id IS NULL AND
+              ((status IN ('open','rework') AND assignee_kind='bot')
+                OR (status='in_review' AND reviewer_kind='bot'));
+         END;"
+    )?;
+    Ok(())
 }

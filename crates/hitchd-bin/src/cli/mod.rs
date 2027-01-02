@@ -260,9 +260,17 @@ fn print_result(args: &Args, mut value: Value) {
 
 async fn execute(bin: &str, args: &Args) -> Result<Option<Value>> {
     if args.path == "skills get"
-        && let Some(skill) = args.words.first().and_then(|s| hitchd_acp::skills::get(s))
+        && let Some(name) = args.words.first()
     {
-        return Ok(Some(json!(skill)));
+        let alias = name == "tickets";
+        if let Some(skill) = hitchd_acp::skills::get(if alias { "hitch-tickets" } else { name }) {
+            let mut value = json!(skill);
+            if alias {
+                // Preserve the command catalog without guessing the daemon's live Bot setting.
+                value["commands"] = guide::guide(bin, Some("tickets"), false)?["commands"].take();
+            }
+            return Ok(Some(value));
+        }
     }
     let guide = matches!(args.path, "skills get" | "agent-context");
     if crate::restricted() && args.path.starts_with("ticket ") {

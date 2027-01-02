@@ -723,3 +723,30 @@ async fn ticket_guide_and_owner_boundary() {
         "FORBIDDEN"
     );
 }
+
+#[tokio::test]
+async fn ticket_skills_are_offline_and_byte_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("node.local.toml"), "bad = [").unwrap();
+    for name in ["tickets", "hitch-tickets"] {
+        let data: Value =
+            serde_json::from_str(&run(dir.path(), &["skills", "get", name, "--json"]).await)
+                .unwrap();
+        assert_eq!(data["name"], "hitch-tickets");
+        let skill = hitchd_acp::skills::get("hitch-tickets").unwrap();
+        assert_eq!(data["content"], skill.content);
+        assert_eq!(
+            run(dir.path(), &["skills", "get", name]).await.as_bytes(),
+            skill.content.as_bytes()
+        );
+        assert_eq!(data["sha256"], skill.sha256);
+        assert_eq!(
+            skill.content.as_bytes(),
+            std::fs::read(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../runtime-assets/skills/hitch-tickets/SKILL.md"
+            ))
+            .unwrap()
+        );
+    }
+}

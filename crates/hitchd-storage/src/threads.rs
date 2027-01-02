@@ -257,7 +257,14 @@ impl Storage {
         id: &ThreadId,
         adapter: &AdapterKind,
     ) -> Result<Option<ThreadSetModelParams>> {
-        let db = self.db()?;
+        Self::model_change(&*self.db()?, id, adapter)
+    }
+
+    pub(super) fn model_change(
+        db: &rusqlite::Connection,
+        id: &ThreadId,
+        adapter: &AdapterKind,
+    ) -> Result<Option<ThreadSetModelParams>> {
         let mut query = db.prepare(
             "SELECT payload_json FROM thread_events
              WHERE thread_id = ?1 AND event_kind = ?2 ORDER BY seq DESC",

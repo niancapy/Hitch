@@ -105,13 +105,23 @@ applies_to:
 
 `ticket_orchestration_feedback` 跟随控制线程与编排任务的稳定绑定，`ticket_dep_unblock` 仅在未绑定 Run 且所有依赖完成时解除 `blocked(deps)`。两者与事件序号同事务提交。关联时向线程空闲的 `issue_id` 写入工单 ID，沿用 Trace 反查。共享父线程保留第一次关联。补丁交付需核对原始元数据，保留工作树期间延后写入产物的 `issue_id`，确认清理后只对已验证且来源、线程、文件名和类型均匹配该 Run 的补丁补写。
 
-[原生工单](../../../crates/hitchd-bin/src/gateway/tickets.rs)仅在启用 Bot 时向 Room 写入系统 `status` 消息，覆盖创建、等待主人决策（`decision_gate` 或 `rework_exhausted`）、进入审阅、返工、完成和取消。卡片只展示短编号、阶段和脱敏标题，不传执行对话，不触发 Bot。重放原请求不重复投递。`bot_dispatch` 的正向白名单继续拒绝 `ticket.*`。
+[原生工单](../../../crates/hitchd-bin/src/gateway/tickets.rs)仅在启用 Bot 时向 Room 写入系统 `status` 消息，覆盖创建、等待主人决策（`decision_gate` 或 `rework_exhausted`）、进入审阅、返工、完成和取消。卡片只展示短编号、阶段和脱敏标题，不传执行对话，不触发 Bot。重放原请求不重复投递。`bot_dispatch` 继续拒绝原始 `ticket.*` RPC，只有受控的 `collaboration` 动作可用。
 
 `ticket.block` 默认手动阻塞。`hitch ticket block ID --decision-gate --expected-revision N --file -` 用 `decision_gate:` 原因前缀请求主人裁决。此时及第三次打回时，宿主同事务登记 `DecisionGate` 和 `active_proposal_id`。批准后清除认领、重新检查依赖，保留累计返工和跳数。拒绝则取消。直接取消使待决提案失效，提交后推送状态为 `expired` 的 `event.proposal_updated`。重复决议返回已缓存的回执。关闭 Bot 时，工单变更不写入或广播群消息，Inbox 仍能处理工单提案。`inbox.list_proposals` 只列出待决工单提案，无待决项时返回空数组。
 
 - [目标](../../../crates/hitchd-bin/src/gateway/planning/goals.rs) 由 `group.goal_get/set/clear` 读写。初始版本为 0。清除保留空正文和递增版本。修改必须提交当前 `expected_revision`，冲突返回 409。用 `hitch room goal show Team` 读取，首次写入可用 `hitch group goal set Team --expected-revision 0 --file -`。
 - `group.task_list/add/assign/update/cancel` 按群隔离。新增按版本 0 创建，后续版本按任务独立递增。分配时验证活跃成员、Bot 和宿主。已派发或成功的关联任务仍可更正标题、说明或指派，不改变执行状态。成员退出后拒绝沿用旧指派继续操作，主人仍可重新指派或取消未派发任务。依赖只接受同群现有任务，拒绝重复和环。前置全部成功才解除阻塞。用 `hitch room task add Team --title Test --deps ID` 新建，更新时用 `--deps -` 清空依赖。
 - 执行仍走 [Direct 授权入口](m4-orchestrator.md)。创建或更新任务时用 `--linked-task-id` 或 `--linked-run-id` 关联群创建节点已有的调度任务。任务 ID 重名时提供 Run 消歧。远端须为原 Direct 控制者。父线程与任务 ID 唯一绑定，启动重试随原任务切换 Run。原请求重试按持久绑定复核控制者，返回首次回执。状态和 Run 都未变化时，重复反馈不推进版本。群内只展示状态、产物 ID 和有无待答门禁。已关联任务的取消须经原 Worker 入口，避免将取消意图误报成已停止。
+
+## 工单席位与盲审
+
+BotHome 仍有七个 Tier-0 工具。先 `capability_load("ticket")` 再通过 `hitch_action` 传入 pack、action 和 payload。普通只读轮次只允许 `ticket_list`、`ticket_get`。执行席位还能 `ticket_create` 子单、`ticket_claim`、`ticket_start`、`ticket_comment`、`ticket_block`、`ticket_submit_review`、`ticket_transfer`、`ticket_cancel`。Bot 只能取消自己执行且未关联 Run、未提审、没有待决提案的单。盲审席位只可读本单、评论和 `ticket_review`。两类席位均拒绝心智写入和其他能力包。工单根、深度和流转链取自宿主记录，模型补传身份或权限字段返回 403。
+
+[存储连接](../../../crates/hitchd-storage/src/tickets.rs)在 v19 上安装临时触发器。宿主插入分配、转单、解锁、重新开放、返工或提审事件时，同事务向 `ticket_wakeups` 登记待唤醒的 Bot。已关联 Worker 的单和镜像不会入队。状态变化淘汰过时的待投项。根单 Hold、Room 暂停或急停批次变化、睡眠、删除、禁用 Bot 均禁止派发。
+
+[派发器](../../../crates/hitchd-bin/src/gateway/tickets/wakeups.rs)在启动、提交和重连时扫描，定期重试未确认项。跨机通过认证 Mesh 通知 Bot 宿主，目标反查权威节点并在 ACP 启动后再次验权。使用独立临时工作目录和隐藏线程，不注入 Home、Room 或旧轮次历史。按工单 ID、事件序号和 Bot ID 生成稳定轮次 ID。写入席位开始事件即视为已接收，重复投递只补确认。接收后异常中断的轮次不自动重做，防止重复执行。只记录席位开始和终态，普通历史、订阅和 Mesh 线程列表不提供席位。
+
+[上下文防火墙](../../../crates/hitchd-orchestrator/src/context_firewall.rs)只投影脱敏契约、验收条件、产物与工作树引用、验证回执和必要的操作字段。去掉命令输出和旧轮次意见，整段输入至多 8 KiB。盲审席位的查询和写入回执也复用该投影。用 `hitch skills get tickets` 查看操作纪律。
 
 ## 主人例程
 
@@ -139,7 +149,7 @@ applies_to:
 - **第一道围栏（宿主侧）**：调度及 `GatewayWorker` 跨机执行前由 `assert_node_visible` 与 `ProjectTakeoverManager::assert_bot_can_dispatch` 联合校验目标节点在 `visible_nodes` 内、Bot 持有该工程有效接管且请求工种满足 `allowed_profiles` 白名单，并签发/透传 `BotCapabilityToken`、`bot_id` 与 `requested_profile`（覆盖 `dispatch_bot_remote_request`、`board_verify` 与 `remote_turn`）。
 - **第二道围栏（目标侧）**：宿主经 [bot_token](../../../crates/hitchd-mesh/src/bot_token.rs) 使用本机 Ed25519 私钥签发带 `hitch-bot-cap-v1\0` 域分离前缀的 `BotCapabilityToken`。目标节点在 `receive_bot_dispatch`、`receive_board_verify` 与 `receive_worker` 中统一经 `verify_incoming_bot_token_from` 校验全字段：签发者 `issuer_node_id` 与认证来源一致、`bot_id` 匹配、互信公钥与 Ed25519 签名、有效期与时钟漂移、本机位于 `visible_nodes`，且当 `allowed_profiles` 非空时必须显式提供并命中 `requested_profile`；伪造、篡改、缺失工种、过期或越权请求均硬拒绝（403）。
 - 验签后的 `bot_dispatch` 每帧只允许一种载荷。可用 `bot_dm`、专用 `collaboration`，或仅含可见 BotHome 的 `thread.prompt` 和 `node.agents_probe` 之一的 `call`。混用载荷或调用主人方法（包括节点技能管理）均拒绝，禁止进入通用 Mesh 分发。见[有效签名的越权回归](../../../crates/hitchd-bin/tests/gateway/m5.rs)。
-- BotHome 保留七个 Tier-0 工具。先用 `capability_load` 加载 `skills`、`room_goal` 或 `bot_consult`，再用 `hitch_action` 调用包内动作。`skill_read` 只读本地内置资源。共享目标的 `goal_get/set/clear` 要求群成员资格，写操作要求可写上下文、请求 UUID 和当前版本。`bot_consult` 校验双方可见性并拒绝自询和链路回环，咨询会话没有 Broker。跨机动作只走 [collaboration](../../../crates/hitchd-bin/src/gateway/collaboration.rs)，接收方复核来源、可见性、成员及本机归属，不转发。
+- BotHome 保留七个 Tier-0 工具。先用 `capability_load` 加载 `skills`、`room_goal`、`ticket` 或 `bot_consult`，再用 `hitch_action` 调用包内动作。`skill_read` 只读本地内置资源。共享目标的 `goal_get/set/clear` 要求群成员资格，写操作要求可写上下文、请求 UUID 和当前版本。`bot_consult` 校验双方可见性并拒绝自询和链路回环，咨询会话没有 Broker。跨机动作只走 [collaboration](../../../crates/hitchd-bin/src/gateway/collaboration.rs)，接收方复核来源、可见性、成员及本机归属，不转发。
 - **规范 HLC 键与原子换帅**：[ProjectTakeoverManager](../../../crates/hitchd-orchestrator/src/takeover.rs) 与 [Storage](../../../crates/hitchd-storage/src/bots.rs) 通过 `bind_takeover_atomic` 与 `delete_bot_and_deactivate_takeovers` 在单条 SQLite `TransactionBehavior::Immediate` 事务内原子校验工程/Bot 存活、按 `(project_id, role)` 失活原活跃接管并写入新状态；编排层不再写入非规范伪 HLC 键，统一由网关 `record_and_broadcast_op` 赋予规范 HLC 键并广播 `event.takeover_updated` 与 oplog。
 
 ## board-mcp 与四大薄工作台不变量

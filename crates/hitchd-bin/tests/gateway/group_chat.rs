@@ -1798,6 +1798,9 @@ async fn p4_cli_edits_replay_across_reopen_and_delete() {
     )
     .await;
     assert_eq!(assigned["assignee_node_id"], a.node);
+    until(|| log.0.lock().unwrap().len() == 1).await;
+    assert!(log.0.lock().unwrap()[0].contains(t));
+    assert!(log.0.lock().unwrap()[0].contains("Build"));
     let update = cli(
         &a,
         &[
@@ -1903,7 +1906,8 @@ async fn p4_cli_edits_replay_across_reopen_and_delete() {
     let run = ["bot", "routine", "run", "alpha", id, "--request-id", &key];
     let result = cli(&a, &run).await;
     assert!(result["turn_id"].is_string());
-    until(|| log.0.lock().unwrap().len() == 1).await;
+    until(|| log.0.lock().unwrap().len() == 2).await;
+    assert!(log.0.lock().unwrap()[1].ends_with("check"));
     drop(ws);
     let dir = a.shutdown().await;
     let db = rusqlite::Connection::open(dir.path().join("state.sqlite")).unwrap();
@@ -1948,7 +1952,10 @@ async fn p4_cli_edits_replay_across_reopen_and_delete() {
         cli(&reopened, &["room", "goal", "show", "Team"]).await["revision"],
         2
     );
-    assert_eq!(log.0.lock().unwrap().len(), 1);
+    let prompts = log.0.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts.iter().filter(|p| p.ends_with("check")).count(), 1);
+    assert_eq!(prompts.iter().filter(|p| p.contains(t)).count(), 1);
     assert_eq!(
         cli(&reopened, &["bot", "routine", "delete", "alpha", id]).await["enabled"],
         false

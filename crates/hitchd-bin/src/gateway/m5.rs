@@ -381,9 +381,6 @@ impl GatewayState {
     }
 
     pub(super) fn receive_bot_dispatch(self: &Arc<Self>, route: Route, value: Value) {
-        if !self.bots_enabled {
-            return;
-        }
         if !(route.is_direct() || route.is_origin_verified()) {
             return;
         }
@@ -398,8 +395,9 @@ impl GatewayState {
         let req = req.clone();
         tokio::spawn(async move {
             let outcome: RpcResult<Value> = async {
-                let token: BotCapabilityToken =
-                    serde_json::from_value(req["token"].clone()).map_err(|_| error(403, "Invalid bot capability token"))?;
+                state.require_bots()?;
+                let token: BotCapabilityToken = serde_json::from_value(req["token"].clone())
+                    .map_err(|_| error(403, "Invalid bot capability token"))?;
                 let expected_bot_id = match req.get("bot_id") {
                     None | Some(Value::Null) => None,
                     Some(raw) => Some(
@@ -423,12 +421,23 @@ impl GatewayState {
                     }
                     state.local(&route.target_node_id)?;
                     state.require_bot_peer(&route.origin_node_id)?;
+                    let action: super::collaboration::BotAction =
+                        serde_json::from_value(action.clone()).map_err(|_| invalid())?;
+                    if action.action.starts_with("ticket_") {
+                        let seat: Option<super::tickets::agents::Seat> =
+                            serde_json::from_value(req["ticket_seat"].clone())
+                                .map_err(|_| error(403, "Invalid ticket seat"))?;
+                        return state
+                            .receive_ticket_action(
+                                &route.origin_node_id,
+                                &token,
+                                seat.as_ref(),
+                                action,
+                            )
+                            .await;
+                    }
                     return state
-                        .receive_bot_action(
-                            &route.origin_node_id,
-                            &token.bot_id,
-                            serde_json::from_value(action.clone()).map_err(|_| invalid())?,
-                        )
+                        .receive_bot_action(&route.origin_node_id, &token.bot_id, action)
                         .await;
                 }
                 if let Some(dm) = req.get("bot_dm") {

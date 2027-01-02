@@ -749,6 +749,10 @@ async fn collaboration_skills_paired_cli() {
     assert_eq!(install["config_revision"], 2, "{install}");
     assert!(install.to_string().contains("conflict"));
     assert!(home.join("codex/skills/hitch-rooms/SKILL.md").exists());
+    assert_eq!(
+        fs::read_to_string(home.join("codex/skills/hitch-tickets/SKILL.md")).unwrap(),
+        hitchd_acp::skills::get("hitch-tickets").unwrap().content
+    );
     assert!(!home.join("SKILL.md").exists());
     let path = root.join("hitch-cli/SKILL.md");
     assert!(

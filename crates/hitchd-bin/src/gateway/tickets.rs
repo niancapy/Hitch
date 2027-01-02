@@ -1,5 +1,7 @@
+pub(super) mod agents;
 mod gates;
 mod sync;
+mod wakeups;
 
 use super::{
     GatewayState, RpcResult,
@@ -28,6 +30,7 @@ pub(super) struct Tickets {
     pulls: Mutex<HashMap<NodeId, Arc<AsyncMutex<()>>>>,
     scheduled: Mutex<HashSet<NodeId>>,
     requests: Mutex<RequestLocks>,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl Tickets {
@@ -38,6 +41,7 @@ impl Tickets {
             pulls: Mutex::default(),
             scheduled: Mutex::default(),
             requests: Mutex::default(),
+            wake: Arc::default(),
         }
     }
 
@@ -287,12 +291,43 @@ impl GatewayState {
                 }
                 encode(changes)
             }
-            _ => self.write_ticket(&call, origin.unwrap_or(local)).await,
+            _ => {
+                self.write_ticket(&call, &self.ticket_actor(origin.unwrap_or(local)))
+                    .await
+            }
         }
     }
 
-    async fn write_ticket(self: &Arc<Self>, call: &RpcCall, origin: &NodeId) -> RpcResult<Value> {
-        let actor = self.ticket_actor(origin);
+    async fn write_ticket(
+        self: &Arc<Self>,
+        call: &RpcCall,
+        actor: &TicketActor,
+    ) -> RpcResult<Value> {
+        let origin = &actor.origin_node_id;
+        match call {
+            RpcCall::TicketSubmitReview(p) if p.reviewer_kind == TicketReviewerKind::Bot => {
+                self.require_bots()?
+            }
+            RpcCall::TicketTransfer(p) if p.assignee_kind == TicketAssigneeKind::Bot => {
+                self.require_bots()?
+            }
+            RpcCall::TicketSubmitReview(p)
+                if p.reviewer_kind == TicketReviewerKind::Human
+                    && p.reviewer_id != p.reviewer_node_id.0 =>
+            {
+                if self.remote(&p.reviewer_node_id) {
+                    return Err(invalid());
+                }
+                self.authorize_parent(&ThreadId(p.reviewer_id.clone()))?;
+            }
+            RpcCall::TicketTransfer(p)
+                if p.assignee_kind == TicketAssigneeKind::Human
+                    && p.assignee_id != p.assignee_node_id.0 =>
+            {
+                return Err(invalid());
+            }
+            _ => {}
+        }
         let store = &self.hub.storage;
         let wire = encode(call)?;
         let key = Uuid::parse_str(wire["params"]["request_id"].as_str().ok_or_else(invalid)?)
@@ -300,7 +335,7 @@ impl GatewayState {
         // Coalesce retries before any external side effect. SQLite still owns the CAS.
         let _guard = self.tickets.request(origin, key).lock_owned().await;
         if let Some(old) = store
-            .transaction(|tx| tickets::replay(&store.tickets(tx), &actor, call))
+            .transaction(|tx| tickets::replay(&store.tickets(tx), actor, call))
             .map_err(failure)?
         {
             return encode(old);
@@ -308,20 +343,41 @@ impl GatewayState {
         let evidence = match call {
             RpcCall::TicketStart(p) => {
                 if let Some(parent) = &p.linked_parent_thread_id {
-                    self.ticket_parent(parent, &actor)?;
+                    self.ticket_parent(parent, actor)?;
                 }
                 None
             }
-            RpcCall::TicketSubmitReview(p) => self.submit_gate(&actor, p).await?,
-            RpcCall::TicketCancel(p) => self.cancel_linked(&actor, p).await?,
+            RpcCall::TicketSubmitReview(p) => self.submit_gate(actor, p).await?,
+            RpcCall::TicketCancel(p) => self.cancel_linked(actor, p).await?,
             _ => None,
         };
         if self.remote(origin) {
             self.require_bot_peer(origin)?;
         }
+        let peers = match call {
+            RpcCall::TicketSubmitReview(p) if p.reviewer_kind == TicketReviewerKind::Bot => {
+                let mut t = store.ticket(&p.ticket_id).map_err(failure)?.ticket;
+                t.reviewer_kind = p.reviewer_kind;
+                t.reviewer_id = Some(p.reviewer_id.clone());
+                t.reviewer_node_id = Some(p.reviewer_node_id.clone());
+                self.review_peers(&t).await?
+            }
+            RpcCall::TicketReview(p) => {
+                self.review_peers(&store.ticket(&p.ticket_id).map_err(failure)?.ticket)
+                    .await?
+            }
+            _ => vec![],
+        };
         let result = store
             .transaction(|tx| {
-                tickets::apply_checked(&store.tickets(tx), &actor, call, None, None, evidence)
+                tickets::apply_checked(
+                    &store.tickets(tx).with_peer_defaults(&peers),
+                    actor,
+                    call,
+                    None,
+                    None,
+                    evidence,
+                )
             })
             .map_err(failure)?;
         self.publish_tickets();

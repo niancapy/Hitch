@@ -10,7 +10,7 @@ use std::{
 };
 use tokio::sync::broadcast;
 
-const ROOM_SEAT: &str = "room_seat_";
+pub(super) const ROOM_SEAT: &str = "room_seat_";
 
 pub(super) fn is_room_seat(id: &ThreadId) -> bool {
     id.0.starts_with(ROOM_SEAT)
@@ -53,6 +53,10 @@ impl ThreadEventHub {
 
     pub(super) fn turn_thread(&self, home: &ThreadSummary, turn: &TurnId) -> Result<ThreadId> {
         let id = turn_thread_id(home, turn);
+        self.internal_thread(home, id)
+    }
+
+    pub(super) fn internal_thread(&self, home: &ThreadSummary, id: ThreadId) -> Result<ThreadId> {
         if id != home.thread_id {
             // Inbound DMs are persisted before the Home session lock is taken.
             let writer = self.writer(&id);
@@ -157,7 +161,9 @@ impl ThreadEventHub {
         let _ordered = writer.lock().unwrap();
         let _publication = self.publication.read().unwrap();
         let event = append()?;
-        if let Some(event) = &event {
+        if let Some(event) = &event
+            && !is_room_seat(thread)
+        {
             if thread.0.starts_with("chat_") {
                 let _ = self.remote_changes.send((thread.clone(), event.seq));
             }

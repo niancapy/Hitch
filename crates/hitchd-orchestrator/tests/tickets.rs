@@ -917,3 +917,24 @@ fn ticket_oversized_change_rolls_back_before_host_sequence_is_consumed() {
     assert_eq!(list(0).len(), 2);
     assert_eq!(list(2)[0].ticket_id, t.ticket_id);
 }
+
+#[test]
+fn ticket_contract_excludes_logs_and_bounds_escaped_utf8() {
+    let (_dir, db) = store();
+    let mut t = ticket_with_receipt(&db, json!({"stderr_tail":"PRIVATE_EXECUTOR_TRACE"}));
+    t.acceptance_md = "Verify restart".into();
+    t.description_md = "🤝\n\t".repeat(2500);
+    t.latest_artifact_id = Some(ArtifactId("patch".into()));
+    let contract = hitchd_orchestrator::ticket_contract(&t, &SecretRedactor::default());
+    assert!(contract.to_string().len() <= 8192);
+    assert_eq!(contract["truncated"], true);
+    assert_eq!(contract["acceptance_md"], "Verify restart");
+    assert_eq!(contract["latest_verify_receipt"]["git_tree_oid"], "abc");
+    assert_eq!(contract["latest_artifact_id"], "patch");
+    assert!(!contract.to_string().contains("PRIVATE_EXECUTOR_TRACE"));
+    t.latest_verify_receipt.as_mut().unwrap().commands_run = vec!["x".repeat(10000)];
+    t.title = "文".repeat(3100);
+    let contract = hitchd_orchestrator::ticket_contract(&t, &SecretRedactor::default());
+    assert!(contract.to_string().len() <= 8192);
+    assert_eq!(contract["latest_verify_receipt"]["git_tree_oid"], "abc");
+}

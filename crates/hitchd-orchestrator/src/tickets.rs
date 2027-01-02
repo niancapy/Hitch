@@ -224,6 +224,32 @@ fn commit(
     t.updated_at_ms = now;
     budget.updated_at_ms = now;
     let mut payload = json!({});
+    // Direct roots have no separate claim/start tools.
+    if can_submit_direct(&t, actor)
+        && matches!(
+            call,
+            RpcCall::TicketStart(TicketStartParams {
+                linked_parent_thread_id: Some(_),
+                ..
+            }) | RpcCall::TicketSubmitReview(_)
+        )
+    {
+        assign(
+            db,
+            actor,
+            &mut t,
+            TicketAssigneeKind::Human,
+            &actor.id,
+            &actor.origin_node_id,
+        )?;
+        t.claimed_by_id = Some(actor.id.clone());
+        t.claimed_at_ms = Some(now);
+        t.status = if matches!(call, RpcCall::TicketStart(_)) {
+            Claimed
+        } else {
+            InProgress
+        };
+    }
     match call {
         RpcCall::TicketCreate(_) => set_dependencies(db, &mut t)?,
         RpcCall::TicketUpdate(p) => {
@@ -444,7 +470,10 @@ fn commit(
                 || !matches!(
                     (actor.kind, t.reviewer_kind),
                     (TicketActorKind::Bot, TicketReviewerKind::Bot)
-                        | (TicketActorKind::Human, TicketReviewerKind::Human)
+                        | (
+                            TicketActorKind::Human | TicketActorKind::Direct,
+                            TicketReviewerKind::Human
+                        )
                 )
             {
                 return Err(Conflict);
@@ -495,7 +524,12 @@ fn commit(
             set_dependencies(db, &mut t)?;
         }
         RpcCall::TicketCancel(_) => {
-            if !owner
+            let bot_cancel = actor.kind == TicketActorKind::Bot
+                && executor(&t, actor)
+                && t.linked_run_id.is_none()
+                && t.active_proposal_id.is_none()
+                && t.status != InReview;
+            if !(owner || bot_cancel)
                 || t.linked_run_id
                     .as_ref()
                     .is_some_and(|run| !matches!(&evidence,Some(Evidence::Exited(id)) if id==run))
@@ -619,7 +653,14 @@ fn direct_creator(t: &TicketRecord, actor: &TicketActor) -> bool {
         && t.creator_node_id == actor.origin_node_id
 }
 
-fn executor(t: &TicketRecord, actor: &TicketActor) -> bool {
+pub fn can_submit_direct(t: &TicketRecord, actor: &TicketActor) -> bool {
+    direct_creator(t, actor)
+        && t.assignee_kind == TicketAssigneeKind::Unassigned
+        && t.status == Open
+        && t.linked_run_id.is_none()
+}
+
+pub fn executor(t: &TicketRecord, actor: &TicketActor) -> bool {
     t.assignee_id.as_ref() == Some(&actor.id)
         && t.assignee_node_id.as_ref() == Some(&actor.origin_node_id)
         && (actor.kind == TicketActorKind::Bot) == (t.assignee_kind == TicketAssigneeKind::Bot)
@@ -655,7 +696,7 @@ fn assign(
     Ok(())
 }
 
-fn check_reviewer(
+pub fn check_reviewer(
     db: &TicketTx<'_>,
     t: &TicketRecord,
     actor: &TicketActor,
@@ -680,20 +721,38 @@ fn check_reviewer(
     if Some(node) != t.reviewer_node_id {
         return Err(Conflict);
     }
-    if t.assignee_kind != TicketAssigneeKind::Bot {
+    let assignee = t.assignee_id.as_deref().ok_or(InvalidPlan)?;
+    let node = t.assignee_node_id.as_ref().ok_or(InvalidPlan)?;
+    let (executor, other_model) = if t.assignee_kind == TicketAssigneeKind::Bot {
+        let (host, adapter, model) = db.bot(assignee, t.group_id.as_ref())?;
+        if &host != node {
+            return Err(Conflict);
+        }
+        (adapter, model)
+    } else if assignee != node.0 {
+        let (slot, model) = db.direct_engine(assignee, node)?;
+        (Some(slot), model)
+    } else {
         return Ok((None, reviewer));
-    }
-    let (host, executor, other_model) = db.bot(
-        t.assignee_id.as_deref().ok_or(InvalidPlan)?,
-        t.group_id.as_ref(),
-    )?;
-    if Some(host) != t.assignee_node_id {
-        return Err(Conflict);
-    }
+    };
     let different = |a: &Option<String>, b: &Option<String>| matches!((a,b),(Some(a),Some(b)) if !a.is_empty() && !b.is_empty() && !a.eq_ignore_ascii_case(b));
+    let family = |model: Option<String>| {
+        model.map(|m| {
+            let name = m
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            name.split(['-', ':', '.'])
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        })
+    };
     if t.require_heterogeneous_review
         && !different(&executor, &reviewer)
-        && !different(&model, &other_model)
+        && !different(&family(model), &family(other_model))
     {
         return Err(Conflict);
     }

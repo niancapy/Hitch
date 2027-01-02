@@ -21,7 +21,7 @@ pub struct Skill {
     pub sha256: String,
 }
 
-pub static SKILLS: LazyLock<[Skill; 4]> = LazyLock::new(|| {
+pub static SKILLS: LazyLock<[Skill; 5]> = LazyLock::new(|| {
     [
         (
             "hitch-orchestration",
@@ -34,6 +34,10 @@ pub static SKILLS: LazyLock<[Skill; 4]> = LazyLock::new(|| {
         (
             "hitch-rooms",
             include_str!("../../../runtime-assets/skills/hitch-rooms/SKILL.md"),
+        ),
+        (
+            "hitch-tickets",
+            include_str!("../../../runtime-assets/skills/hitch-tickets/SKILL.md"),
         ),
         (
             "hitch-cli",

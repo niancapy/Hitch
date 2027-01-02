@@ -147,11 +147,10 @@ impl GatewayState {
         if t.host_node_id != actor.host_node_id
             || t.revision != p.expected_revision
             || detail.budget.paused
-            || !matches!(t.status, TicketStatus::InProgress | TicketStatus::Rework)
+            || !(tickets::can_submit_direct(t, actor)
+                || (matches!(t.status, TicketStatus::InProgress | TicketStatus::Rework)
+                    && tickets::executor(t, actor)))
             || t.linked_run_id.is_some()
-            || t.assignee_kind != TicketAssigneeKind::Human
-            || t.assignee_id.as_ref() != Some(&actor.id)
-            || t.assignee_node_id.as_ref() != Some(&actor.origin_node_id)
             || p.reviewer_id == actor.id
             || p.reviewer_kind == TicketReviewerKind::None
             || p.reviewer_id.trim().is_empty()
@@ -231,9 +230,11 @@ impl GatewayState {
         let t = &detail.ticket;
         if t.revision != revision
             || detail.budget.paused
-            || !matches!(t.status, TicketStatus::InProgress | TicketStatus::Rework)
+            || !(matches!(t.status, TicketStatus::InProgress | TicketStatus::Rework)
+                || (t.status == TicketStatus::Open
+                    && t.creator_kind == TicketActorKind::Direct
+                    && t.assignee_kind == TicketAssigneeKind::Unassigned))
             || t.linked_run_id.is_some()
-            || t.assignee_kind != TicketAssigneeKind::Human
         {
             return Err(failure(StorageError::Conflict));
         }

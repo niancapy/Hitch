@@ -19,6 +19,7 @@ impl GatewayState {
     }
 
     pub(in crate::gateway) fn publish_tickets(&self) {
+        self.tickets.wake.notify_one();
         let mut head = self.tickets.published.lock().unwrap();
         let host = self.mesh.identity.node_id();
         let store = &self.hub.storage;
@@ -133,6 +134,9 @@ impl GatewayState {
 
     // Unsolicited RPCs break older peers. Advertise the durable head before pulling.
     pub(in crate::gateway) fn sync_tickets(&self, request_reply: bool) {
+        if request_reply {
+            self.tickets.wake.notify_one();
+        }
         if let Ok(peers) = self.mesh.peers.list_peers() {
             for peer in peers {
                 if self.mesh.router.link_epoch(&peer.peer_node_id).is_ok() {

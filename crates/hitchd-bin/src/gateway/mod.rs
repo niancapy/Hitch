@@ -295,6 +295,7 @@ impl GatewayServer {
             .with_state(state.clone());
         let runtime = Arc::new(Runtime::publish(&state, listener.local_addr()?)?);
         state.start_routines();
+        state.start_ticket_wakeups();
         let router = Router::new()
             .route("/health", get(health))
             .route(

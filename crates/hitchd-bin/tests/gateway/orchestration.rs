@@ -1604,6 +1604,7 @@ async fn collaboration_skills_direct_disabled_and_hot_turn() {
     let (server, mut rx) = node(m4::fixture(false)).await;
     let mut ws = server.connect().await;
     let (id, start) = root(&server, &mut rx, &mut ws).await;
+    assert!(start.prompt.contains("hitch-tickets"));
     assert!(start.prompt.contains("skill_read") && !start.prompt.contains("bot_ask"));
     assert!(start.prompt.ends_with("coordinate"));
     let (_p, mut m) = Mcp::connect(&start.tools);
@@ -1611,6 +1612,7 @@ async fn collaboration_skills_direct_disabled_and_hot_turn() {
         "hitch-bots",
         "hitch-orchestration",
         "hitch-rooms",
+        "hitch-tickets",
         "hitch-cli",
     ] {
         let skill = m.tool("skill_read", json!({"name":name})).await;
@@ -1896,3 +1898,6 @@ async fn ticket_cancel_after_confirmed_worker_failure() {
     assert_eq!(cancelled["status"], "cancelled");
     assert_eq!(cancelled["linked_run_id"], job["run_id"]);
 }
+
+#[path = "ticket_agents.rs"]
+mod ticket_agents;

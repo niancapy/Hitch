@@ -481,6 +481,7 @@ async fn collaboration_skills_offline_and_agent_isolation() {
         "hitch-bots",
         "hitch-orchestration",
         "hitch-rooms",
+        "hitch-tickets",
         "hitch-cli",
     ] {
         let data = result(

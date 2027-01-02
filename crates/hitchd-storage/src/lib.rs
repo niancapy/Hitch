@@ -187,6 +187,7 @@ impl Storage {
             tx.commit()?;
             db.execute_batch("PRAGMA foreign_keys = ON;")?;
         }
+        tickets::install_wakeups(&db)?;
         Ok(Self {
             connection: Mutex::new(db),
             redactor,
