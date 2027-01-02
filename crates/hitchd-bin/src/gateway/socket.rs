@@ -586,13 +586,21 @@ async fn subscribe(
     };
     let mut changes = state.mesh.chat_changes.subscribe();
     let mut live = state.hub.subscribe(&thread);
-    if owner.is_none()
-        && !thread.0.starts_with("consult_")
-        && let Err(e) = state.thread(&thread)
-    {
-        return out.reply(id, Err(e)).await;
-    }
-    let (mut replay, mut more) = match page(&state, &thread, owner.as_ref(), cursor).await {
+    let local_worker = if owner.is_none() && !thread.0.starts_with("consult_") {
+        match state.thread(&thread) {
+            Ok(t) => t.thread_kind == ThreadKind::WorkerRun,
+            Err(e) => return out.reply(id, Err(e)).await,
+        }
+    } else {
+        false
+    };
+    let read_page = async |after| {
+        if local_worker {
+            state.authorize_bot_subscription(&thread, state.mesh.identity.node_id())?;
+        }
+        page(&state, &thread, owner.as_ref(), after).await
+    };
+    let (mut replay, mut more) = match read_page(cursor).await {
         Ok(page) => page,
         Err(e) => return out.reply(id, Err(e)).await,
     };
@@ -635,7 +643,7 @@ async fn subscribe(
             return Ok(());
         }
         if more {
-            match page(&state, &thread, owner.as_ref(), cursor).await {
+            match read_page(cursor).await {
                 Ok(next) => (replay, more) = next,
                 // Only the owner can confirm a missing thread. An offline route also returns 404.
                 Err(e)
@@ -648,7 +656,10 @@ async fn subscribe(
                     state.thread_deleted(node, &thread);
                     return Ok(());
                 }
-                Err(e) if e.code == 403 || thread.0.starts_with("consult_") && e.code == 404 => {
+                Err(e)
+                    if e.code == 403
+                        || (local_worker || thread.0.starts_with("consult_")) && e.code == 404 =>
+                {
                     // Lost access ends this subscription without invalidating other controllers.
                     let end = ThreadDeletedNotification {
                         origin_node_id: owner
@@ -670,7 +681,10 @@ async fn subscribe(
             }
             continue;
         }
-        if thread.0.starts_with("consult_") || (owner.is_some() && !thread.0.starts_with("chat_")) {
+        if local_worker
+            || thread.0.starts_with("consult_")
+            || (owner.is_some() && !thread.0.starts_with("chat_"))
+        {
             tokio::time::sleep(Duration::from_millis(200)).await;
             more = true;
             continue;

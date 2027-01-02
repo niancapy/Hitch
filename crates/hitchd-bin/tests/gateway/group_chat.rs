@@ -144,6 +144,12 @@ async fn disabled_gateway_preserves_sleeping_bots_without_resuming_their_turns()
             json!({"bot":"alpha","fact_or_topic":"Hi"}),
         ),
         ("bot.wake", json!({"bot_id":"alpha"})),
+        ("bot.worker_runs_list", json!({"bot_id":"alpha"})),
+        ("bot.mind_list_files", json!({"bot_id":"alpha"})),
+        (
+            "bot.mind_topic_get",
+            json!({"bot_id":"alpha","path":"MEMORY.md"}),
+        ),
         ("bot.mind_history", json!({"bot_id":"alpha"})),
         ("group.list", json!({})),
         ("group.create", json!({"name":"g"})),

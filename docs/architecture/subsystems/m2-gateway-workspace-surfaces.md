@@ -51,6 +51,13 @@ applies_to:
 - SQLite 写事务复查保护条件及跨设备控制端互信和挂载写权限，删除该线程的提案和产物元数据，删除线程并级联清理事件、检查点、队列与续跑记录。保留工作区、工作树、Git 引用、索引及用户文件。提交后释放会话、事件流和订阅，向宿主与控制端发布 `event.thread_deleted({ origin_node_id, thread_id })`。
 - Bot 转发不能调用 `thread.delete` 或 `pty.remove`。若远端删除通知丢失，已有订阅在补拉时仅将宿主明确返回的 `404` 且 `data.kind = "thread_missing"` 视为删除。离线或超时继续保留订阅。客户端收到删除通知时一并结束未回包的首次回放。
 
+## 挂载目录和文件预览
+
+`workspace.list_dir` 和 `workspace.read_file` 由主人调用，独立于 Bot 开关。有 `target_node_id` 时按指定目标寻址，缺省沿用本机挂载记录的归属。跨机由目标验证认证来源和当前配对，不再次转发。目标从未删除且归属本机的 `mount_id` 解析目录，允许只读挂载。两种方法均复用 [checked_path](../../../crates/hitchd-workspace/src/lib.rs)，只接受挂载内的相对路径，禁止访问 `.git` 内部或沿链接读取。
+
+- [列目录](../../../crates/hitchd-workspace/src/preview.rs) 省略 `relative_path` 时从根开始。只枚举直接子项，目录优先，同组按名称排序。跳过 `.git`，Git 忽略项、`node_modules` 和 `target` 仅在 `include_ignored` 时返回并标记。链接只展示类型。默认 500 项，最多 1000 项，超限返回 `truncated`。
+- 文件预览只读普通文件。受保护文件名、目录和不安全路径返回 403，缺失路径返回 404。预览默认 64 KiB，最多 256 KiB。按已打开的文件获取原始字节数，前缀含 NUL 或非法 UTF-8 时返回 `is_binary: true` 和空正文。文本按工作区密钥及凭据规则脱敏，截断时保留完整 UTF-8 字符。
+
 ## Git 工作区
 
 - [Worktree 制备](../../../crates/hitchd-workspace/src/worktree.rs) 仅复制匹配 `.worktreeinclude` 或自定义模式的已忽略文件。先校验源和目标路径，在公共 Git 目录的 `info/exclude` 加锁追加字面路径，确认目标仍被忽略后再复制。

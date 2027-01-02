@@ -386,7 +386,7 @@ fn sanitize_text_secrets(redactor: &SecretRedactor, text: &str) -> String {
 }
 
 /// Strips `user:pass@` or `token@` credentials embedded in URLs inside freeform text.
-fn redact_url_userinfo(input: &str) -> String {
+pub(crate) fn redact_url_userinfo(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
     while let Some(rel_idx) = input[cursor..].find("://") {
@@ -409,7 +409,7 @@ fn redact_url_userinfo(input: &str) -> String {
     out
 }
 
-fn truncate_utf8_in_place(text: &mut String, max_bytes: usize) {
+pub(crate) fn truncate_utf8_in_place(text: &mut String, max_bytes: usize) {
     if text.len() <= max_bytes {
         return;
     }
@@ -420,23 +420,27 @@ fn truncate_utf8_in_place(text: &mut String, max_bytes: usize) {
     text.truncate(end);
 }
 
-fn inspect_git_metadata(
-    canonical_root: &Path,
-    redactor: &SecretRedactor,
-) -> (Option<String>, Option<String>, Vec<WorkspaceCommitSummary>) {
+pub(crate) fn local_repo(canonical_root: &Path) -> Option<Repository> {
     // NTFS junctions can redirect .git without reporting a symlink.
     let dot_git = canonical_root.join(".git");
     if dot_git.symlink_metadata().is_ok()
         && resolve_contained_path(canonical_root, &dot_git).is_none()
     {
-        return (None, None, Vec::new());
+        return None;
     }
-
-    let Ok(repo) = Repository::open_ext(
+    Repository::open_ext(
         canonical_root,
         RepositoryOpenFlags::NO_SEARCH,
         std::iter::empty::<&Path>(),
-    ) else {
+    )
+    .ok()
+}
+
+fn inspect_git_metadata(
+    canonical_root: &Path,
+    redactor: &SecretRedactor,
+) -> (Option<String>, Option<String>, Vec<WorkspaceCommitSummary>) {
+    let Some(repo) = local_repo(canonical_root) else {
         return (None, None, Vec::new());
     };
 

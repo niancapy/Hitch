@@ -385,3 +385,52 @@ fn inspect_candidate_rejects_missing_or_non_directory_paths() {
     assert!(inspect_candidate(&node_id, &dir.path().join("does-not-exist"), &redactor).is_err());
     assert!(inspect_candidate(&node_id, &file, &redactor).is_err());
 }
+
+#[test]
+fn workspace_preview_bounds_directory_pages_and_file_prefixes() {
+    use hitchd_protocol::{MountId, WorkspaceListDirParams, WorkspaceReadFileParams};
+    use hitchd_workspace::preview::{list_dir, read_file};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for i in (0..1001).rev() {
+        fs::write(root.join(format!("{i:04}")), []).unwrap();
+    }
+    let mount = MountId("m".into());
+    for (limit, expected) in [(None, 500), (Some(5000), 1000)] {
+        let page = list_dir(
+            &root,
+            WorkspaceListDirParams {
+                mount_id: mount.clone(),
+                target_node_id: None,
+                relative_path: None,
+                include_ignored: None,
+                limit,
+            },
+        )
+        .unwrap();
+        assert_eq!(page.entries.len(), expected);
+        assert_eq!(page.entries[0].name, "0000");
+        assert_eq!(
+            page.entries[expected - 1].name,
+            format!("{:04}", expected - 1)
+        );
+        assert!(page.truncated);
+    }
+    fs::write(root.join("large"), "界".repeat(100000)).unwrap();
+    for (max_bytes, expected) in [(None, 65535), (Some(u32::MAX), 262143)] {
+        let result = read_file(
+            &root,
+            WorkspaceReadFileParams {
+                mount_id: mount.clone(),
+                target_node_id: None,
+                relative_path: "large".into(),
+                max_bytes,
+            },
+            &SecretRedactor::default(),
+        )
+        .unwrap();
+        assert_eq!(result.content.len(), expected);
+        assert_eq!(result.size_bytes, 300000);
+        assert!(result.truncated && !result.is_binary);
+    }
+}
