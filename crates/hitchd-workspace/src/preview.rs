@@ -184,15 +184,44 @@ pub fn read_text_prefix(
         }
         Err(_) => return binary,
     };
-    // Never flush a potential credential split by the byte budget.
-    let mut content = if truncated {
-        let safe = StreamingRedactor::default().push(text, redactor);
-        redactor.redact_credentials(&safe)
-    } else {
-        redactor.redact_credentials(text)
-    };
-    content = inspect::redact_url_userinfo(&content);
+    let mut content = redact_preview(text, truncated, redactor);
     let truncated = truncated || content.len() > limit;
     inspect::truncate_utf8_in_place(&mut content, limit);
     Ok((Some(content), size, truncated))
+}
+
+fn redact_preview(text: &str, truncated: bool, redactor: &SecretRedactor) -> String {
+    let safe = if truncated {
+        StreamingRedactor::default().push(text, redactor)
+    } else {
+        redactor.redact_str(text)
+    };
+    let mut prefix = inspect::redact_url_userinfo(&safe, truncated);
+    // NUL cannot occur in text previews. Hide escaped quotes from the inline matcher.
+    let escaped = prefix.contains("\\\"") || prefix.contains("\\'");
+    if escaped {
+        prefix = prefix
+            .replace("\\\\", "\0b")
+            .replace("\\\"", "\0d")
+            .replace("\\'", "\0s");
+    }
+    if truncated {
+        // Close either kind of unfinished value, including on an arbitrarily long line.
+        prefix.push_str("\"'");
+    }
+    let mut content = redactor.redact_credentials(&prefix);
+    if truncated {
+        if content.ends_with("\"'") {
+            content.truncate(content.len() - 2);
+        } else if content.ends_with('\'') {
+            content.pop();
+        }
+    }
+    if escaped {
+        content = content
+            .replace("\0b", "\\\\")
+            .replace("\0d", "\\\"")
+            .replace("\0s", "\\'");
+    }
+    content
 }

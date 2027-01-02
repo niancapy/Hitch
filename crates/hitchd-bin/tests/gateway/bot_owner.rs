@@ -820,6 +820,23 @@ async fn inspector_worker_runs_replay_only_from_the_authoritative_home() {
     )
     .await;
     assert_eq!(all["runs"].as_array().unwrap().len(), 3);
+    host.hub
+        .storage
+        .update_thread_target(
+            &ThreadId("first".into()),
+            &NodeId("foreign".into()),
+            &AdapterKind::Codex,
+        )
+        .unwrap();
+    for ws in [&mut local, &mut remote] {
+        let r = call(
+            ws,
+            "thread.subscribe",
+            json!({"thread_id":"first","after_seq":0}),
+        )
+        .await;
+        assert_eq!(r["error"]["code"], 403);
+    }
     let mut moved = host
         .hub
         .storage
@@ -988,6 +1005,18 @@ async fn inspector_workspace_reads_are_mount_scoped_even_without_bots() {
         std::os::unix::fs::symlink(host.dir.path(), root.join("escape")).unwrap();
         std::os::unix::fs::symlink(root.join(".env"), root.join("alias")).unwrap();
     }
+    for (method, path) in [
+        ("workspace.list_dir", "src"),
+        ("workspace.read_file", "src/a"),
+    ] {
+        let reply = call(
+            &mut local,
+            method,
+            json!({"mount_id":"m","relative_path":path,"target_node_id":""}),
+        )
+        .await;
+        assert_eq!(reply["error"]["code"], 404, "{method}");
+    }
     for (ws, remote) in [(&mut local, false), (&mut remote, true)] {
         let mut p = json!({"mount_id":"m","limit":1});
         if remote {
@@ -1127,4 +1156,86 @@ async fn inspector_worker_page_limits_preserve_legacy_runs_without_events() {
     let page = ok(&mut ws, "bot.worker_runs_list", params).await;
     assert_eq!(page["runs"].as_array().unwrap().len(), 200);
     assert_eq!(page["runs"][199]["run_id"], "old-2");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inspector_worker_hints_reject_reserved_ids() {
+    let host = node_with_tui().await;
+    let controller = node_with_tui().await;
+    let mut ws = controller.connect().await;
+    mesh::pair(&mut ws, &host).await;
+    let bot = inspector_bot(&host).await;
+    let home = serde_json::from_value(bot["home_thread_id"].clone()).unwrap();
+    inspector_run(&host, &home, "child", 1, 2);
+    let mut run = host
+        .hub
+        .storage
+        .get_worker_run(&WorkerRunId("child".into()))
+        .unwrap()
+        .unwrap();
+    for id in ["chat_forged", "home_x", "consult_x", "room_seat_x", ""] {
+        run.thread_id = ThreadId(id.into());
+        host.hub.storage.upsert_worker_run(&run).unwrap();
+        let reply = call(
+            &mut ws,
+            "bot.worker_runs_list",
+            json!({"bot_id":bot["bot_id"]}),
+        )
+        .await;
+        assert_eq!(reply["error"]["code"], 403, "accepted {id:?}");
+    }
+    let reply = call(
+        &mut ws,
+        "thread.subscribe",
+        json!({"thread_id":"chat_forged","after_seq":0}),
+    )
+    .await;
+    assert_eq!(reply["error"]["code"], 404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inspector_worker_hints_stay_with_paired_host_until_revoked() {
+    let controller = node_with_tui().await;
+    let first = node_with_tui().await;
+    let second = node_with_tui().await;
+    let mut ws = controller.connect().await;
+    let child = ThreadId("shared".into());
+    let mut bots = vec![];
+    for (host, name) in [(&first, "First"), (&second, "Second")] {
+        mesh::pair(&mut ws, host).await;
+        let bot = ok(
+            &mut ws,
+            "bot.create",
+            json!({"name":name,"target_node_id":host.node}),
+        )
+        .await;
+        let home = serde_json::from_value(bot["home_thread_id"].clone()).unwrap();
+        inspector_run(host, &home, &child.0, 1, 2);
+        host.hub
+            .append(
+                &child,
+                &TurnId("task".into()),
+                ThreadEventKind::AssistantDelta,
+                &json!({"text":name}),
+            )
+            .unwrap();
+        bots.push(json!({"bot_id":bot["bot_id"]}));
+    }
+    ok(&mut ws, "bot.worker_runs_list", bots[0].clone()).await;
+    let conflict = call(&mut ws, "bot.worker_runs_list", bots[1].clone()).await;
+    let events = subscribe(&mut ws, &child, 2).await;
+    assert_eq!(events[0].payload["text"], "First");
+    assert_eq!(conflict["error"]["code"], 403);
+    revoke(&controller, &first);
+    expect_subscription_end(&mut ws, &first, &child).await;
+    let reply = call(
+        &mut ws,
+        "thread.subscribe",
+        json!({"thread_id":child,"after_seq":0}),
+    )
+    .await;
+    assert_eq!(reply["error"]["code"], 403);
+    ok(&mut ws, "bot.worker_runs_list", bots[1].clone()).await;
+    let events = subscribe(&mut ws, &child, 2).await;
+    assert_eq!(events[0].payload["text"], "Second");
 }

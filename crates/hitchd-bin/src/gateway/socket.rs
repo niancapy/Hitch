@@ -536,10 +536,23 @@ pub(super) async fn history(
         .map_err(rpc::internal)
 }
 
+pub(super) enum RemoteOwner {
+    DirectChat(NodeId),
+    BotOrWorker(NodeId),
+}
+
+impl RemoteOwner {
+    fn node(&self) -> &NodeId {
+        match self {
+            Self::DirectChat(node) | Self::BotOrWorker(node) => node,
+        }
+    }
+}
+
 pub(super) async fn page(
     state: &GatewayState,
     thread: &ThreadId,
-    owner: Option<&NodeId>,
+    owner: Option<&RemoteOwner>,
     cursor: u64,
 ) -> RpcResult<(Vec<ThreadEvent>, bool)> {
     let Some(owner) = owner else {
@@ -547,14 +560,17 @@ pub(super) async fn page(
         let more = events.len() == PAGE_SIZE;
         return Ok((events, more));
     };
-    if !thread.0.starts_with("chat_") {
-        state.require_bot_peer(owner)?;
+    if let RemoteOwner::BotOrWorker(node) = owner {
+        state.require_bot_peer(node)?;
     }
     let call = RpcCall::ThreadSubscribe(ThreadSubscribeParams {
         thread_id: thread.clone(),
         after_seq: cursor,
     });
-    let value = state.mesh.request(owner, JsonRpcId::Null, call).await?;
+    let value = state
+        .mesh
+        .request(owner.node(), JsonRpcId::Null, call)
+        .await?;
     let events: Vec<ThreadEvent> = serde_json::from_value(value).map_err(rpc::internal)?;
     for (i, event) in events.iter().enumerate() {
         if &event.thread_id != thread || event.seq != cursor + i as u64 + 1 {
@@ -578,12 +594,13 @@ async fn subscribe(
     }
     let mut cursor = params.after_seq;
     let owner = match state.chat_owner(&thread) {
-        Some(node) => Some(node),
+        Some(node) => Some(RemoteOwner::DirectChat(node)),
         None => match state.remote_bot_thread(&thread) {
-            Ok(node) => node,
+            Ok(node) => node.map(RemoteOwner::BotOrWorker),
             Err(e) => return out.reply(id, Err(e)).await,
         },
     };
+    let node = owner.as_ref().map(RemoteOwner::node);
     let mut changes = state.mesh.chat_changes.subscribe();
     let mut live = state.hub.subscribe(&thread);
     let local_worker = if owner.is_none() && !thread.0.starts_with("consult_") {
@@ -647,7 +664,7 @@ async fn subscribe(
                 Ok(next) => (replay, more) = next,
                 // Only the owner can confirm a missing thread. An offline route also returns 404.
                 Err(e)
-                    if let Some(node) = &owner
+                    if let Some(node) = node
                         && e.code == 404
                         && e.data
                             .as_ref()
@@ -662,8 +679,9 @@ async fn subscribe(
                 {
                     // Lost access ends this subscription without invalidating other controllers.
                     let end = ThreadDeletedNotification {
-                        origin_node_id: owner
-                            .unwrap_or_else(|| state.mesh.identity.node_id().clone()),
+                        origin_node_id: node
+                            .unwrap_or_else(|| state.mesh.identity.node_id())
+                            .clone(),
                         thread_id: thread,
                     };
                     return out
@@ -683,13 +701,13 @@ async fn subscribe(
         }
         if local_worker
             || thread.0.starts_with("consult_")
-            || (owner.is_some() && !thread.0.starts_with("chat_"))
+            || matches!(owner, Some(RemoteOwner::BotOrWorker(_)))
         {
             tokio::time::sleep(Duration::from_millis(200)).await;
             more = true;
             continue;
         }
-        if let Some(owner) = &owner {
+        if let Some(RemoteOwner::DirectChat(owner)) = &owner {
             // Recover the last page even when a hint was lost to Mesh backpressure.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
             while !more {

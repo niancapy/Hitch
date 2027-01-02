@@ -179,6 +179,9 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
                 state.require_bot_peer(&owner)?;
                 return Ok(Call::Remote(owner, call));
             }
+            if let Some(target) = target_node_id {
+                state.local(target)?;
+            }
         }
         RpcCall::ThreadCancel(p) | RpcCall::ThreadRollback(p) => {
             if let Some(id) = &p.target_node_id {

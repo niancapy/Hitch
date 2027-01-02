@@ -86,6 +86,12 @@ impl WorkerExecutor for &Backend {
                 format!("{SECRET}{}", "测".repeat(18000))
             }
             "block" => std::future::pending().await,
+            "credential success" => "done password='test fixture'".into(),
+            "credential failure" => {
+                return Ok(WorkerRawOutcome::Failed {
+                    error: "failed access_token=fixture".into(),
+                });
+            }
             "cost" => "billed".into(),
             _ => "done".into(),
         };
@@ -610,6 +616,50 @@ async fn mcp_stdio_three_parallel_nodes() {
     );
     write.shutdown().await.unwrap();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn bot_worker_replay_and_report_hide_inline_credentials() {
+    let (_dir, store, svc) = setup(1);
+    let home: ThreadSummary = serde_json::from_value(json!({
+        "thread_id":"home", "origin_node_id":"a", "trace_id":"trace", "thread_kind":"bot_home",
+        "bot_id":"bot", "adapter":{"slot":"codex"}, "status":"idle", "last_seq":0,
+        "created_at_ms":1, "updated_at_ms":1
+    }))
+    .unwrap();
+    store.create_thread(&home).unwrap();
+    store.upsert_bot(&serde_json::from_value(json!({
+        "bot_id":"bot", "name":"Bot", "host_node_id":"a", "default_profile":"p", "home_thread_id":"home"
+    })).unwrap()).unwrap();
+    let scope = CallerScope {
+        parent_thread_id: Some(home.thread_id),
+        bot_id: home.bot_id,
+        ..Default::default()
+    };
+    for (prompt, field, expected) in [
+        ("credential success", "final_text", "done [REDACTED]"),
+        ("credential failure", "error", "failed [REDACTED]"),
+    ] {
+        let run = svc.worker_spawn(&scope, request(prompt)).await.unwrap();
+        svc.worker_wait(&scope, std::slice::from_ref(&run.run_id), 5000)
+            .await
+            .unwrap();
+        let events = store.query_events_after(&run.thread_id, 0, None).unwrap();
+        let saved = store
+            .get_worker_run(&run.run_id)
+            .unwrap()
+            .unwrap()
+            .report
+            .unwrap();
+        assert_eq!(events.last().unwrap().payload[field], expected);
+        assert_eq!(
+            saved.error_summary.as_ref().unwrap_or(&saved.summary),
+            expected
+        );
+        let child = store.get_thread(&run.thread_id).unwrap().unwrap();
+        assert_eq!(child.thread_kind, ThreadKind::WorkerRun);
+        assert_eq!(child.bot_id, None);
+    }
 }
 
 #[tokio::test]

@@ -53,10 +53,10 @@ applies_to:
 
 ## 挂载目录和文件预览
 
-`workspace.list_dir` 和 `workspace.read_file` 由主人调用，独立于 Bot 开关。有 `target_node_id` 时按指定目标寻址，缺省沿用本机挂载记录的归属。跨机由目标验证认证来源和当前配对，不再次转发。目标从未删除且归属本机的 `mount_id` 解析目录，允许只读挂载。两种方法均复用 [checked_path](../../../crates/hitchd-workspace/src/lib.rs)，只接受挂载内的相对路径，禁止访问 `.git` 内部或沿链接读取。
+`workspace.list_dir` 和 `workspace.read_file` 由主人调用，独立于 Bot 开关。指定 `target_node_id` 时按该节点寻址，空字符串返回 404。省略时沿用本机挂载记录的归属。跨机由目标验证认证来源和当前配对，不再次转发。目标从未删除且归属本机的 `mount_id` 解析目录，允许只读挂载。两种方法均复用 [checked_path](../../../crates/hitchd-workspace/src/lib.rs)，只接受挂载内的相对路径，禁止访问 `.git` 内部或沿链接读取。
 
 - [列目录](../../../crates/hitchd-workspace/src/preview.rs) 省略 `relative_path` 时从根开始。只枚举直接子项，目录优先，同组按名称排序。跳过 `.git`，Git 忽略项、`node_modules` 和 `target` 仅在 `include_ignored` 时返回并标记。链接只展示类型。默认 500 项，最多 1000 项，超限返回 `truncated`。
-- 文件预览只读普通文件。受保护文件名、目录和不安全路径返回 403，缺失路径返回 404。预览默认 64 KiB，最多 256 KiB。按已打开的文件获取原始字节数，前缀含 NUL 或非法 UTF-8 时返回 `is_binary: true` 和空正文。文本按工作区密钥及凭据规则脱敏，截断时保留完整 UTF-8 字符。
+- 文件预览只读普通文件。受保护文件名、目录和不安全路径返回 403，缺失路径返回 404。预览默认 64 KiB，最多 256 KiB。按已打开的文件获取原始字节数，前缀含 NUL 或非法 UTF-8 时返回 `is_binary: true` 和空正文。文本按工作区密钥及凭据规则脱敏，截断时保留完整 UTF-8 字符。文件预览和 Bot 心智读取共用前缀脱敏逻辑。截断时即使尚未读到 URL 用户信息的 `@` 或凭据的结束引号，也会遮盖可疑内容。
 
 ## Git 工作区
 

@@ -193,11 +193,12 @@ impl GatewayState {
         if !id.0.starts_with("consult_") {
             return Err(super::rpc::invalid());
         }
+        let owner = owner.cloned().map(super::socket::RemoteOwner::BotOrWorker);
         let wait = async {
             let mut cursor = 0;
             let mut deltas = String::new();
             loop {
-                let (events, more) = super::socket::page(self, id, owner, cursor).await?;
+                let (events, more) = super::socket::page(self, id, owner.as_ref(), cursor).await?;
                 for event in events {
                     if event.turn_id != *turn {
                         return Err(super::rpc::invalid());

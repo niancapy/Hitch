@@ -14,6 +14,14 @@ use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
+fn valid_worker_id(id: &ThreadId) -> bool {
+    !id.0.trim().is_empty()
+        && !super::events::is_room_seat(id)
+        && !["chat_", "home_", "consult_"]
+            .iter()
+            .any(|prefix| id.0.starts_with(prefix))
+}
+
 pub(super) fn handles(call: &RpcCall) -> bool {
     matches!(
         call,
@@ -247,16 +255,28 @@ impl GatewayState {
                 if page.host_node_id != target
                     || Some(&page.bot_id) != resolved.as_ref()
                     || page.runs.len() > 200
+                    || page.runs.iter().any(|run| !valid_worker_id(&run.thread_id))
                 {
                     return Err(error(403, "Invalid worker list origin"));
                 }
                 // Opaque worker IDs carry no host. Hints only route reads, never authorize them.
-                let ids: std::collections::HashSet<_> =
+                self.require_bot_peer(&target)?;
+                let mut ids: std::collections::HashSet<_> =
                     page.runs.iter().map(|r| &r.thread_id).collect();
                 let mut hosts = self.worker_hosts.lock().unwrap();
+                for (id, node) in hosts.iter() {
+                    if node != &target
+                        && ids.contains(id)
+                        && self.mesh.peers.get_peer(node).map_err(internal)?.is_some()
+                    {
+                        return Err(error(403, "Worker thread belongs to another paired host"));
+                    }
+                }
                 hosts.retain(|(id, _)| !ids.contains(id));
-                for id in ids {
-                    hosts.push_front((id.clone(), target.clone()));
+                for run in page.runs.iter().rev() {
+                    if ids.remove(&run.thread_id) {
+                        hosts.push_front((run.thread_id.clone(), target.clone()));
+                    }
                 }
                 hosts.truncate(4096);
                 drop(hosts);
@@ -513,6 +533,9 @@ impl GatewayState {
         if let Some(host) = host {
             return Ok(self.remote(&host).then_some(host));
         }
+        if !valid_worker_id(id) {
+            return Ok(None);
+        }
         let hint = self
             .worker_hosts
             .lock()
@@ -546,7 +569,10 @@ impl GatewayState {
                 .map_err(internal)?
                 .ok_or_else(denied)?;
             let home = self.thread(&parent).map_err(|_| denied())?;
-            if thread.bot_id.is_some() && thread.bot_id != home.bot_id {
+            if !valid_worker_id(id)
+                || thread.origin_node_id != home.origin_node_id
+                || (thread.bot_id.is_some() && thread.bot_id != home.bot_id)
+            {
                 return Err(denied());
             }
             home

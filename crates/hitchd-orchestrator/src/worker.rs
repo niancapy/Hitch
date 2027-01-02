@@ -450,6 +450,7 @@ impl WorkerOrchestrator {
             let child = ThreadSummary {
                 thread_id: run.thread_id.clone(),
                 thread_kind: ThreadKind::WorkerRun,
+                bot_id: None,
                 adapter: run.adapter.clone(),
                 workspace_path: run.workspace_path.clone(),
                 mount_id: plan.request.target_mount_id.clone(),
@@ -667,7 +668,7 @@ impl WorkerOrchestrator {
                 diff_stats,
                 ..
             } => {
-                report.summary = summary;
+                report.summary = self.redactor.redact_credentials(&summary);
                 report.changed_files = changed_files;
                 report.diff_stats = diff_stats;
                 WorkerRunStatus::Completed
@@ -675,7 +676,7 @@ impl WorkerOrchestrator {
             WorkerRawOutcome::Cancelled => WorkerRunStatus::Cancelled,
             WorkerRawOutcome::Failed { error }
             | WorkerRawOutcome::QuotaExhausted { reason: error, .. } => {
-                report.error_summary = Some(error);
+                report.error_summary = Some(self.redactor.redact_credentials(&error));
                 WorkerRunStatus::Failed
             }
         };

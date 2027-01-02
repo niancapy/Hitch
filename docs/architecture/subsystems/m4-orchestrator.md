@@ -38,7 +38,7 @@ quota.status_get 与 quota.cooldown_clear 省略 target_node_id 时查询本机�
 
 [远端执行](../../../crates/hitchd-bin/src/gateway/orchestration/remote.rs) 使用经过认证的 Mesh 事件、旧版交接或 Bot 每次执行独立的传输 ID 和连接世代。无挂载时对端在临时目录执行。旧版交接和 Bot 缺少 Direct 父线程与派发授权，工具权限请求按 reject_once 拒绝。发起端释放任务时发送结束信号，旧流式交接断开连接也会终止远端执行。阶段 3A 的 Direct 子任务改用下述持久派发通道。接收确认限时 30 秒，单次远端执行限时一小时。
 
-[Bot 派发](../../../crates/hitchd-orchestrator/src/worker.rs) 在当前绑定的 BotHome 宿主保存 WorkerRun 子线程和脱敏的首条任务指令。即使执行节点不同，回放仍由 Bot 宿主提供。运行结束写入成功、失败或取消事件，正文取自脱敏报告。旧运行没有子线程时仍可列出，标题为空，不补造历史。控制端的只读订阅与 Worker 邮箱、权限处理和编排工具相互独立。
+[Bot 派发](../../../crates/hitchd-orchestrator/src/worker.rs) 在当前绑定的 BotHome 宿主保存 WorkerRun 子线程和脱敏的首条任务指令。子线程不继承 `bot_id`，通过运行的父线程关联 BotHome。即使执行节点不同，回放仍由 Bot 宿主提供。运行结束写入成功、失败或取消事件，正文取自报告。成功和错误摘要在限长与持久化前先脱敏，包括行内凭据。旧运行没有子线程时仍可列出，标题为空，不补造历史。控制端的只读订阅与 Worker 邮箱、权限处理和编排工具相互独立。
 
 ## 3A · Direct 父线程调度与反馈
 
