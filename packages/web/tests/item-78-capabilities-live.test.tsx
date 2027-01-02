@@ -33,6 +33,7 @@ const baseSlot: NodeAgentSlotConfig = {
 
 function makeNodeSettings(nodeId: string, displayName: string): NodeSettingsSnapshot {
   return {
+    external_skill_sync: { enabled: false, targets: ["shared"] },
     node_id: nodeId,
     display_name: displayName,
     os_arch: "darwin-aarch64",

@@ -29,6 +29,7 @@ const nodes = [
 ];
 
 const snapshot: NodeSettingsSnapshot = {
+  external_skill_sync: { enabled: false, targets: ["shared"] },
   node_id: "local",
   display_name: "Local-Dev",
   os_arch: "windows-x86_64",

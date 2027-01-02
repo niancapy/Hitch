@@ -11,7 +11,7 @@ import type {
   WorkerProfile,
 } from "@hitch/protocol";
 import { App } from "../src/App";
-import { openNewChatDraft, openThreadInWorkspace } from "./testHelpers";
+import { openTabHandoff, openNewChatDraft, openThreadInWorkspace } from "./testHelpers";
 
 afterEach(() => {
   cleanup();
@@ -38,6 +38,7 @@ const baseSlot: NodeAgentSlotConfig = {
 
 function makeSettings(overrides: Partial<NodeSettingsSnapshot> = {}): NodeSettingsSnapshot {
   return {
+    external_skill_sync: { enabled: false, targets: ["shared"] },
     node_id: "local",
     display_name: "Node A",
     os_arch: "windows-x86_64",
@@ -746,7 +747,7 @@ describe("Item 69 Package 3 blind review fixes (web e2e)", () => {
 
     fireEvent.click(within(recentMenu).getByRole("menuitem", { name: "Hitch Agent · b1111111" }));
     await act(async () => {});
-    await clickButton("换引擎接力");
+    await openTabHandoff();
     const dialog = screen.getByRole("dialog");
     expect(dialog.textContent).toContain("Coder · Hitch Agent");
     expect(dialog.textContent).toContain("Runner · Pi");

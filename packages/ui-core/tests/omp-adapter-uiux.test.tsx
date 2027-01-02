@@ -48,6 +48,7 @@ const samplePrefs: UiSurfacePreferences = {
 
 function makeSnapshot(ompProbe?: NodeAgentProbeStatus): NodeSettingsSnapshot {
   return {
+    external_skill_sync: { enabled: false, targets: ["shared"] },
     node_id: "local",
     display_name: "Local Mac",
     os_arch: "darwin-arm64",

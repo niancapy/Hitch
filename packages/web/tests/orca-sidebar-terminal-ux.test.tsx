@@ -41,6 +41,7 @@ const baseSlot: NodeAgentSlotConfig = {
 
 function makeSettings(overrides: Partial<NodeSettingsSnapshot> = {}): NodeSettingsSnapshot {
   return {
+    external_skill_sync: { enabled: false, targets: ["shared"] },
     node_id: "local",
     display_name: "MacBook-Pro",
     os_arch: "darwin-aarch64",
@@ -784,7 +785,7 @@ describe("Item 75-B: Orca sidebar, terminal UX, capability alert filtering & fri
     openThreadInWorkspace("Codex · t-unboun");
     await act(async () => {});
     await act(async () => {
-      fireEvent.mouseDown(screen.getByRole("tab", { name: "Diff" }), { button: 0 });
+      fireEvent.mouseDown(screen.getByRole("tab", { name: "Git 更改" }), { button: 0 });
     });
     const bindBtn = screen.getByRole("button", { name: /前往.*绑定/ });
     await act(async () => {

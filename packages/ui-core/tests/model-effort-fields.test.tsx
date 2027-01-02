@@ -10,6 +10,7 @@ const codex: NodeAgentSlotConfig = {
   opens_as: "follow_default", tui_command: null, tui_extra_args: [],
 };
 const snapshot: NodeSettingsSnapshot = {
+  external_skill_sync: { enabled: false, targets: ["shared"] },
   node_id: "lab", display_name: "Lab", os_arch: "test", daemon_version: "2", config_revision: 3,
   worktree_root: "/test", enable_os_sandbox: false, auto_allow_command_prefixes: [],
   today_api_spent_usd: 0, daily_api_cap_usd: 0, agent_probes: [], agent_configs: [codex],

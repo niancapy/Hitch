@@ -81,6 +81,7 @@ const ompCapabilities: CachedAgentCapability[] = [
 ];
 
 const snapshot: NodeSettingsSnapshot = {
+  external_skill_sync: { enabled: false, targets: ["shared"] },
   node_id: "local",
   display_name: "Local Mac",
   os_arch: "darwin-arm64",
@@ -319,7 +320,7 @@ describe("Web App OMP end-to-end UI/UX integration", () => {
       });
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /设置/ }));
+    fireEvent.click(screen.getByRole("button", { name: "设备设置" }));
     const ompHeading = await screen.findByRole("heading", { name: "OMP" });
     const ompCard = ompHeading.closest(".card") as HTMLElement;
     expect(ompCard.textContent).toContain("OMP 登录状态待确认，可运行命令核实当前账号：");

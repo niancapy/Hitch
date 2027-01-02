@@ -21,6 +21,7 @@ const codex: NodeAgentSlotConfig = {
 };
 
 const localSettings: NodeSettingsSnapshot = {
+  external_skill_sync: { enabled: false, targets: ["shared"] },
   node_id: "local",
   display_name: "Local",
   os_arch: "test",

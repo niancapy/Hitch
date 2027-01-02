@@ -1,4 +1,4 @@
-import { fireEvent, screen, within } from "@testing-library/react";
+import { act, fireEvent, screen, within } from "@testing-library/react";
 
 /**
  * Ensures an Agent chat draft tab is open in the active workspace so Composer is mounted.
@@ -28,4 +28,9 @@ export function openThreadInWorkspace(name: string | RegExp) {
   fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
   const menu = screen.getByRole("menu", { name: "新建标签页菜单" });
   fireEvent.click(within(menu).getByRole("menuitem", { name }));
+}
+
+export async function openTabHandoff() {
+  fireEvent.contextMenu(document.querySelector(".ws-tab.is-active")!);
+  await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "换引擎接力" })));
 }

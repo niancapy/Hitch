@@ -15,7 +15,8 @@ function time(ms: number | null) {
   return ms === null ? "—" : new Date(ms).toLocaleString();
 }
 
-export function BotRoutines({ gateway, bot, online, runs }: {
+export function BotRoutines({ gateway, bot, online, runs, onManage }: {
+  onManage?: () => void;
   gateway: Gateway; bot: BotDetails; online: boolean; runs: Map<string, BotRoutineActionParams>;
 }) {
   const { client } = gateway;
@@ -31,6 +32,15 @@ export function BotRoutines({ gateway, bot, online, runs }: {
     if (rows.some(row => row.bot_id !== id || row.host_node_id !== host_node_id)) throw new Error("例程归属不匹配");
     return rows;
   });
+  if (onManage) return <div className="inspector-card">
+    <button className="inspector-row" type="button" onClick={onManage}>管理例程
+      <span>{data && data.filter(row => row.enabled).length + " / " + data.length + " 已启用"} ›</span>
+    </button>
+    {data?.slice(0, 3).map(row => <div className="inspector-row" key={row.routine_id}>
+      <span className="truncate">{row.name}</span><small>{row.enabled ? row.schedule_expr : "已暂停"}</small>
+    </div>)}
+    {feedback(() => {})}
+  </div>;
   const initial = editing === "new" ? undefined : editing;
   const original = initial ?? deleting;
   const stale = original && data?.find(r => r.routine_id === original.routine_id)?.revision !== original.revision;

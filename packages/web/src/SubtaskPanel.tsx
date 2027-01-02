@@ -78,7 +78,7 @@ function Delivery({ value, device }: { value: WorkerDelivery; device: string }) 
   </div>;
 }
 
-export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epoch, onOpenDevice }: {
+export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epoch, onOpenDevice, onWaiting }: {
   client: HitchRpcClient;
   parentId: string;
   host: string;
@@ -87,6 +87,7 @@ export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epo
   ready: boolean;
   epoch: number;
   onOpenDevice: (id: string) => void;
+  onWaiting: (count: number) => void;
 }) {
   const [snapshot, setSnapshot] = useState<OrchestratorSnapshot>();
   const [expanded, setExpanded] = useState<boolean>();
@@ -151,11 +152,15 @@ export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epo
 
   const tasks = snapshot?.tasks ?? [];
   const hold = snapshot?.hold ?? false;
+  const waiting = tasks.filter(task => task.pending_gate).length;
+  useLayoutEffect(() => {
+    onWaiting(waiting);
+    return () => onWaiting(0);
+  }, [waiting, onWaiting]);
   if (!hold && !tasks.length && !readError && !writeError) return null;
 
   const scope = { parent_thread_id: parentId, target_node_id: host };
   const locked = !ready || !synced;
-  const waiting = tasks.filter(task => task.pending_gate).length;
   const runs = new Map(snapshot?.runs.map(run => [run.run_id, run]));
 
   async function submit(key: string, action: () => Promise<boolean>) {

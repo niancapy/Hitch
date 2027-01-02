@@ -455,6 +455,7 @@ describe("Item 75-B review regressions in ui-core", () => {
   it("P1-7: Settings recommended Nerd Font preset includes CJK fallback stack", () => {
     vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
     const snapshot: NodeSettingsSnapshot = {
+      external_skill_sync: { enabled: false, targets: ["shared"] },
       node_id: "local",
       display_name: "MacBook",
       os_arch: "darwin-aarch64",

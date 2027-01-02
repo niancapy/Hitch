@@ -9,6 +9,7 @@ const agent: NodeAgentSlotConfig = {
   tui_command: null, tui_extra_args: [],
 };
 const snapshot: NodeSettingsSnapshot = {
+  external_skill_sync: { enabled: false, targets: ["shared"] },
   node_id: "local", display_name: "Local", os_arch: "test", daemon_version: "2", config_revision: 1,
   worktree_root: "/test", enable_os_sandbox: false, auto_allow_command_prefixes: [], agent_probes: [],
   today_api_spent_usd: 0, daily_api_cap_usd: 10, builtin_pi_providers: [],
