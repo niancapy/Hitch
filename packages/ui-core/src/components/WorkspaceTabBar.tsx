@@ -13,6 +13,7 @@ import {
 } from "../icons";
 import { Button } from "../primitives";
 import type { Layout } from "../Workbench";
+import { ChatPaneActions, type ChatDisplayPreferences } from "./ChatPaneActions";
 import { ContextMenu, type ContextMenuEntry, type ContextMenuItemEntry, resolveTabColorHex } from "./ContextMenu";
 
 export type WorkspaceTabItem = {
@@ -87,6 +88,9 @@ export type WorkspaceTabBarProps = WorkspaceCreateProps & {
   recentThreads: WorkspaceRecentThreadOption[];
   layout?: Layout;
   onHandoff?: () => void;
+  compactActions?: boolean;
+  chatPreferences?: ChatDisplayPreferences;
+  onChatPreferencesChange?: (preferences: ChatDisplayPreferences) => void;
   onLayout?: (layout: Layout) => void;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
@@ -103,6 +107,9 @@ export function WorkspaceTabBar({
   layout = "single",
   onLayout,
   onHandoff,
+  compactActions,
+  chatPreferences,
+  onChatPreferencesChange,
   onSelectTab,
   onCloseTab,
   onTabContextMenu,
@@ -243,10 +250,13 @@ export function WorkspaceTabBar({
         </button>
       </nav>
 
-      {onHandoff && <Button className="ws-handoff" aria-label="交接" title="交接" onClick={onHandoff} disabled={busy}>
+      {compactActions && <ChatPaneActions busy={busy} onHandoff={onHandoff} layout={layout}
+        onLayout={tabs.length > 1 ? onLayout : undefined}
+        preferences={chatPreferences} onPreferencesChange={onChatPreferencesChange} />}
+      {!compactActions && onHandoff && <Button className="ws-handoff" aria-label="交接" title="交接" onClick={onHandoff} disabled={busy}>
         <IconHandoff size={15} /><span>交接</span>
       </Button>}
-      {onLayout && tabs.length > 1 && (
+      {!compactActions && onLayout && tabs.length > 1 && (
         <div className="ws-tabbar-layout" aria-label="分屏布局">
           {(
             [
