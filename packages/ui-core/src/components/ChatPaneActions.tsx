@@ -77,6 +77,10 @@ export function ChatPaneActions({
   function close() {
     setTrigger(undefined);
     trigger?.focus({ preventScroll: true });
+    // Native mousedown can clear focus after the menu dismisses on pointerdown.
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body) trigger?.focus({ preventScroll: true });
+    });
   }
 
   function settings(): ContextMenuEntry[] {

@@ -14,6 +14,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   storage.clear();
 });
@@ -71,6 +72,23 @@ describe("OrcaSidebar sections", () => {
     fireEvent.click(button("展开 Bots"));
     expect(screen.queryByText("头像")).toBeNull();
     expect(button("打开 Bot")).toBeTruthy();
+  });
+
+  it("reveals filtered sessions temporarily without overwriting the saved fold", () => {
+    storage.set("hitch.sidebar.sections", '{"workspacesSectionCollapsed":true}');
+    render(<OrcaSidebar {...sidebar} bots="机器人" sessions={new Map([["__home__", [
+      { id: "a", kind: "chat", label: "Alpha" }, { id: "b", kind: "chat", label: "Beta" },
+    ]]])} />);
+    const search = screen.getByLabelText("筛选项目与工作区");
+    fireEvent.change(search, { target: { value: "alpha" } });
+    expect(button("收起工作区").getAttribute("aria-expanded")).toBe("true");
+    expect(button("切换到 Alpha")).toBeTruthy();
+    expect(screen.queryByLabelText("切换到 Beta")).toBeNull();
+    fireEvent.change(search, { target: { value: "missing" } });
+    expect(screen.getByText("无匹配项目或工作区")).toBeTruthy();
+    fireEvent.click(button("清空筛选"));
+    expect(button("展开工作区").getAttribute("aria-expanded")).toBe("false");
+    expect(storage.get("hitch.sidebar.sections")).toBe('{"workspacesSectionCollapsed":true}');
   });
 
   it("respects initial preferences and never hides Home when Bots are disabled", () => {
@@ -253,6 +271,27 @@ describe("ChatPaneActions", () => {
     fireEvent.pointerDown(document.body);
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
     expect(document.activeElement).toBe(trigger);
+  });
+
+  it("restores focus after a background click without stealing focus from an outside field", () => {
+    vi.useFakeTimers();
+    render(<><ChatPaneActions /><input aria-label="搜索" /></>);
+    const trigger = button("聊天设置");
+    const field = screen.getByLabelText("搜索");
+    for (const target of [document.body, field]) {
+      fireEvent.click(trigger);
+      fireEvent.pointerDown(target);
+      // jsdom does not perform the browser's default mousedown focus change.
+      if (fireEvent.mouseDown(target)) {
+        if (target === document.body) trigger.blur();
+        else target.focus();
+      }
+      fireEvent.pointerUp(target);
+      fireEvent.mouseUp(target);
+      fireEvent.click(target);
+      vi.advanceTimersToNextFrame();
+      expect(document.activeElement).toBe(target === document.body ? trigger : field);
+    }
   });
 
   it("retains keyboard navigation after changing size and selects exactly one reading width", () => {

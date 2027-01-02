@@ -242,7 +242,6 @@ export function OrcaSidebar({
     writeDisplayPreference(SECTIONS_KEY, next);
   }
   const botsClosed = sections.botsSectionCollapsed;
-  const workspacesClosed = hasBots && sections.workspacesSectionCollapsed;
   const hiddenProjectSet = useMemo(() => new Set(safePrefs.hiddenProjectIds ?? []), [safePrefs.hiddenProjectIds]);
   const collapsedProjectSet = useMemo(
     () => new Set(safePrefs.collapsedProjectIds ?? []),
@@ -383,6 +382,7 @@ export function OrcaSidebar({
   }, [projects, mounts, threads, terminals, localNodeId, deviceNameMap, hiddenProjectSet, safePrefs, sessions, searchQuery]);
 
   const query = searchQuery.trim().toLowerCase();
+  const workspacesClosed = hasBots && !query && sections.workspacesSectionCollapsed;
   function workspaceRow(ws?: SidebarWorkspaceItem) {
     const id = ws?.id ?? SIDEBAR_HOME_WORKSPACE_ID;
     const name = ws?.name ?? "Home";
@@ -645,6 +645,7 @@ export function OrcaSidebar({
         <section className="orca-section" aria-label="工作区" data-collapsed={workspacesClosed}>
           {hasBots && <div className="orca-section-bar">
             <button type="button" aria-expanded={!workspacesClosed} aria-label={workspacesClosed ? "展开工作区" : "收起工作区"}
+              disabled={!!query} title={query ? "清空筛选后可收起工作区" : undefined}
               onClick={() => toggleSection("workspacesSectionCollapsed")}>
               工作区{workspacesClosed ? <IconChevronRight size={13} /> : <IconChevronDown size={13} />}
             </button>
