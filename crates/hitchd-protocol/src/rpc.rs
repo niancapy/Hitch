@@ -107,6 +107,10 @@ pub enum RpcEvent {
     QuotaUpdated(NodeQuotaSummary),
     #[serde(rename = "event.bot_updated")]
     BotUpdated(BotRecord),
+    #[serde(rename = "event.ticket_updated")]
+    TicketUpdated(Box<TicketChangedNotification>),
+    #[serde(rename = "event.ticket_resync")]
+    TicketResync(EmptyParams),
     #[serde(rename = "event.group_updated")]
     GroupUpdated(RoomRecord),
     #[serde(rename = "event.group_goal_updated")]
@@ -224,6 +228,24 @@ methods! {
     MountLeaseRenew: "mount.lease_renew" (MountLeaseRenewParams) -> MountLease,
     MountLeaseRelease: "mount.lease_release" (MountLeaseReleaseParams) -> (),
     MountLeaseVerify: "mount.lease_verify" (MountLeaseVerifyParams) -> MountLeaseVerifyResult,
+    TicketList: "ticket.list" (TicketListParams) -> Vec<TicketRecord>,
+    TicketGet: "ticket.get" (TicketGetParams) -> TicketGetResult,
+    TicketEvents: "ticket.events" (TicketEventsParams) -> Vec<TicketEventRecord>,
+    TicketSyncSince: "ticket.sync_since" (TicketSyncSinceParams) -> Vec<TicketChangedNotification>,
+    TicketCreate: "ticket.create" (TicketCreateParams) -> TicketRecord,
+    TicketUpdate: "ticket.update" (TicketUpdateParams) -> TicketRecord,
+    TicketAssign: "ticket.assign" (TicketAssignParams) -> TicketRecord,
+    TicketClaim: "ticket.claim" (TicketClaimParams) -> TicketRecord,
+    TicketStart: "ticket.start" (TicketStartParams) -> TicketRecord,
+    TicketComment: "ticket.comment" (TicketCommentParams) -> TicketRecord,
+    TicketBlock: "ticket.block" (TicketBlockParams) -> TicketRecord,
+    TicketSubmitReview: "ticket.submit_review" (TicketSubmitReviewParams) -> TicketRecord,
+    TicketReview: "ticket.review" (TicketReviewParams) -> TicketRecord,
+    TicketTransfer: "ticket.transfer" (TicketTransferParams) -> TicketRecord,
+    TicketClose: "ticket.close" (TicketCloseParams) -> TicketRecord,
+    TicketReopen: "ticket.reopen" (TicketReopenParams) -> TicketRecord,
+    TicketCancel: "ticket.cancel" (TicketCancelParams) -> TicketRecord,
+    TicketHoldSet: "ticket.hold_set" (TicketHoldSetParams) -> TicketRecord,
     GroupGoalGet: "group.goal_get" (GroupGetParams) -> RoomGoal,
     GroupGoalSet: "group.goal_set" (GroupGoalSetParams) -> RoomGoal,
     GroupGoalClear: "group.goal_clear" (GroupGoalClearParams) -> RoomGoal,

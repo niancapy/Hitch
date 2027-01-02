@@ -224,8 +224,9 @@ impl GatewayState {
 
     pub(super) fn check_bot_call(&self, call: &RpcCall) -> RpcResult<()> {
         match call {
-            RpcCall::InboxListProposals(_)
-            | RpcCall::InboxResolveProposal(_)
+            RpcCall::InboxListProposals(_) => Ok(()),
+            RpcCall::InboxResolveProposal(p) if p.proposal_id.0.starts_with("ticket:") => Ok(()),
+            RpcCall::InboxResolveProposal(_)
             | RpcCall::GroupCreate(_)
             | RpcCall::GroupGet(_)
             | RpcCall::GroupUpdate(_)
@@ -300,6 +301,24 @@ impl GatewayState {
         }
         let profiles = WorkerProfileRegistry::new(self.hub.storage.clone());
         match call {
+            RpcCall::TicketList(_)
+            | RpcCall::TicketGet(_)
+            | RpcCall::TicketEvents(_)
+            | RpcCall::TicketSyncSince(_)
+            | RpcCall::TicketCreate(_)
+            | RpcCall::TicketUpdate(_)
+            | RpcCall::TicketAssign(_)
+            | RpcCall::TicketClaim(_)
+            | RpcCall::TicketStart(_)
+            | RpcCall::TicketComment(_)
+            | RpcCall::TicketBlock(_)
+            | RpcCall::TicketSubmitReview(_)
+            | RpcCall::TicketReview(_)
+            | RpcCall::TicketTransfer(_)
+            | RpcCall::TicketClose(_)
+            | RpcCall::TicketReopen(_)
+            | RpcCall::TicketCancel(_)
+            | RpcCall::TicketHoldSet(_) => self.dispatch_ticket(call, None).await,
             RpcCall::GroupCreate(_)
             | RpcCall::GroupGet(_)
             | RpcCall::GroupUpdate(_)
@@ -459,6 +478,9 @@ impl GatewayState {
             }
             RpcCall::InboxList(_) => encode(self.chat_inbox()),
             RpcCall::InboxListProposals(_) => {
+                if !self.bots_enabled {
+                    return encode(self.ticket_proposals()?);
+                }
                 encode(self.hub.storage.pending_proposals().map_err(internal)?)
             }
             RpcCall::InboxResolveProposal(params) => encode(self.resolve_proposal(params).await?),

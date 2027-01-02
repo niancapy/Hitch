@@ -14,6 +14,7 @@ mod pty;
 mod quota;
 mod redaction;
 mod threads;
+pub mod tickets;
 mod workers;
 
 pub use groups::{GroupDelivery, GroupDeliveryPage};
@@ -170,6 +171,9 @@ impl Storage {
                 .enumerate()
                 .skip(version as usize)
             {
+                if idx == 18 {
+                    tickets::redact_legacy_tasks(&tx, &redactor)?;
+                }
                 if idx == 8 {
                     apply_v9_migration_idempotent(&tx, sql)?;
                 } else {
@@ -183,6 +187,7 @@ impl Storage {
             tx.commit()?;
             db.execute_batch("PRAGMA foreign_keys = ON;")?;
         }
+        tickets::install_wakeups(&db)?;
         Ok(Self {
             connection: Mutex::new(db),
             redactor,

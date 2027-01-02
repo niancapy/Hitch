@@ -642,7 +642,7 @@ impl GatewayState {
                 Some((_, Some(_))) => Some(concat!(
                     "BotHome: mind_read, mind_write (authorized turns), msg_send, worker_dispatch, needs_you. ",
                     "Use capability_load(\"skills\") then hitch_action skills/skill_read. ",
-                    "Also load room_goal or bot_consult as needed."
+                    "Also load ticket, room_goal or bot_consult as needed."
                 ).to_owned()),
                 Some((_, None)) => {
                     let bots = if self.bots_enabled {
@@ -651,7 +651,7 @@ impl GatewayState {
                         ""
                     };
                     Some(format!(
-                        "Direct: hosts_list, worker_catalog, worker_spawn (async), worker_list, worker_inspect, worker_wait, worker_reply, worker_cancel, worker_release.{bots} Read via skill_read(name)."
+                        "Direct: hosts_list, ticket_list/get/create/update/submit_review/review/link_run, worker_catalog, worker_spawn (async), worker_list, worker_inspect, worker_wait, worker_reply, worker_cancel, worker_release.{bots} Read via skill_read(name)."
                     ))
                 }
                 None if config.adapter == AdapterKind::SystemPi => {
@@ -667,7 +667,7 @@ impl GatewayState {
                 None => None,
             };
             spawned.directory = access.map(|a| format!(
-                "<hitch_skills>{a} Guides: hitch-orchestration, hitch-bots, hitch-rooms, hitch-cli. Use only granted tools.</hitch_skills>\n"
+                "<hitch_skills>{a} Guides: hitch-orchestration, hitch-bots, hitch-rooms, hitch-tickets, hitch-cli. Use only granted tools.</hitch_skills>\n"
             ));
         }
         if let Some((tools, _)) = &broker {

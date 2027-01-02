@@ -74,6 +74,7 @@ struct Agent(
     std::path::PathBuf,
     Option<Arc<tokio::sync::Notify>>,
     Arc<dyn AcpPermissionHandler>,
+    Option<mpsc::UnboundedSender<(std::path::PathBuf, bool)>>,
 );
 
 #[async_trait]
@@ -104,6 +105,7 @@ impl EndpointSpawner for Capture {
             (config.model.as_deref() == Some("gated-shutdown"))
                 .then(|| Arc::new(tokio::sync::Notify::new())),
             permission,
+            None,
         )))
     }
 }
@@ -156,6 +158,9 @@ impl AcpEndpoint for Agent {
         Ok(())
     }
     async fn shutdown(self: Box<Self>) -> Result<(), AcpError> {
+        if let Some(probe) = self.5 {
+            let _ = probe.send((self.2.clone(), self.2.is_dir()));
+        }
         if let Some(gate) = self.3 {
             gate.notified().await;
         }
@@ -1604,6 +1609,7 @@ async fn collaboration_skills_direct_disabled_and_hot_turn() {
     let (server, mut rx) = node(m4::fixture(false)).await;
     let mut ws = server.connect().await;
     let (id, start) = root(&server, &mut rx, &mut ws).await;
+    assert!(start.prompt.contains("hitch-tickets"));
     assert!(start.prompt.contains("skill_read") && !start.prompt.contains("bot_ask"));
     assert!(start.prompt.ends_with("coordinate"));
     let (_p, mut m) = Mcp::connect(&start.tools);
@@ -1611,6 +1617,7 @@ async fn collaboration_skills_direct_disabled_and_hot_turn() {
         "hitch-bots",
         "hitch-orchestration",
         "hitch-rooms",
+        "hitch-tickets",
         "hitch-cli",
     ] {
         let skill = m.tool("skill_read", json!({"name":name})).await;
@@ -1819,3 +1826,83 @@ async fn collaboration_skills_system_pi_uses_private_files_without_broker() {
         0
     );
 }
+
+#[tokio::test]
+async fn ticket_cancel_requires_dispatch_exit() {
+    let (server, mut rx) = node(m4::fixture(false)).await;
+    let mut ws = server.connect().await;
+    let (id, root) = root(&server, &mut rx, &mut ws).await;
+    let (_p, mut tools) = Mcp::connect(&root.tools);
+    let mut request = task("cancel");
+    request["model"] = json!("gated-shutdown");
+    let task = tools.tool("worker_spawn", request).await;
+    let mut child = turn(&mut rx).await;
+    let t = tickets::claimed(&mut ws, json!({})).await;
+    let t = group_chat::rpc(
+        &mut ws,
+        "ticket.start",
+        tickets::write(
+            &t,
+            json!({"linked_parent_thread_id":id,"linked_run_id":task["run_id"]}),
+        ),
+    )
+    .await;
+    assert_eq!(t["status"], "in_progress");
+    let req = tickets::write(&t, json!({}));
+    let mut second = server.connect().await;
+    let cancel = group_chat::rpc(&mut ws, "ticket.cancel", req.clone());
+    tokio::pin!(cancel);
+    tokio::select! {
+        _ = child.finish.closed() => {},
+        _ = &mut cancel => panic!("cancel returned before shutdown"),
+    }
+    let key = json!({"ticket_id":t["ticket_id"]});
+    assert_eq!(
+        group_chat::rpc(&mut second, "ticket.get", key).await["ticket"]["status"],
+        "in_progress"
+    );
+    child.shutdown_gate.unwrap().notify_one();
+    let result = cancel.await;
+    assert_eq!(result["status"], "cancelled");
+    assert_eq!(
+        group_chat::rpc(&mut second, "ticket.cancel", req).await,
+        result
+    );
+    status(&mut second, &id, "cancel", "cancelled").await;
+}
+
+#[tokio::test]
+async fn ticket_cancel_after_confirmed_worker_failure() {
+    let (server, mut rx) = node(m4::fixture(false)).await;
+    let mut ws = server.connect().await;
+    let (id, root) = root(&server, &mut rx, &mut ws).await;
+    let (_proxy, mut tools) = Mcp::connect(&root.tools);
+    let job = tools.tool("worker_spawn", task("error")).await;
+    let child = turn(&mut rx).await;
+    let t = tickets::claimed(&mut ws, json!({})).await;
+    let running = group_chat::rpc(
+        &mut ws,
+        "ticket.start",
+        tickets::write(
+            &t,
+            json!({"linked_parent_thread_id":id,"linked_run_id":job["run_id"]}),
+        ),
+    )
+    .await;
+    assert_eq!(running["status"], "in_progress");
+    child.finish.send(()).unwrap();
+    status(&mut ws, &id, "error", "failed").await;
+    let detail = group_chat::rpc(&mut ws, "ticket.get", json!({"ticket_id":t["ticket_id"]})).await;
+    assert_eq!(detail["ticket"]["block_kind"], "failure");
+    let cancelled = group_chat::rpc(
+        &mut ws,
+        "ticket.cancel",
+        tickets::write(&detail["ticket"], json!({})),
+    )
+    .await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["linked_run_id"], job["run_id"]);
+}
+
+#[path = "ticket_agents.rs"]
+mod ticket_agents;

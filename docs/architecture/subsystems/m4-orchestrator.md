@@ -105,6 +105,32 @@ thread.handoff 提取源工作区差异，HandoffEngine 校验目标与降级链
 
 ## Direct 根线程的协作工具
 
-[同一会话 Broker](../../../crates/hitchd-bin/src/gateway/collaboration.rs) 为 depth 0 提供 `skill_read` 和 `hosts_list`。设备摘要只投影节点、别名、在线状态、启用的引擎及挂载摘要，排除 SSH 与 Relay 连接参数。关闭 `bots_enabled` 保留这两个工具和原有 Worker 工具，拒绝 Bot、群聊和目标操作。depth 1 仍只可调用 `worker_ask` 与 `worker_done`。
+[同一会话 Broker](../../../crates/hitchd-bin/src/gateway/collaboration.rs) 为 depth 0 提供 `skill_read` 和 `hosts_list`。设备摘要只投影节点、别名、在线状态、启用的引擎及挂载摘要，排除 SSH 与 Relay 连接参数。关闭 `bots_enabled` 保留这两个工具、工单工具和原有 Worker 工具，拒绝 Bot、群聊和目标操作。depth 1 仍只可调用 `worker_ask` 与 `worker_done`。
+
+[Direct 工单工具](../../../crates/hitchd-bin/src/gateway/tickets/agents.rs)包括 `ticket_list/get/create/update/submit_review/review/link_run`。当前根线程和本机节点共同标识 Direct，所有者权限、预算、验证命令和异构豁免均不可通过工具指定。Direct 可以编辑本线程在本机创建的单，提交未指派的 open 工单时在同一事务认领。用 `ticket_link_run` 传 `linked_orch_task_id` 或 `linked_run_id`，宿主仅关联当前根线程已派发且未被占用的任务。无单独 Direct 责任人枚举，执行或审阅身份沿用 human 槽位，以线程 ID 和节点 ID 区分。提审给本机另一 Direct 时传 `reviewer_kind=human` 与目标根线程 ID，宿主先校验线程归属，原执行者不能代审。主人 RPC 的 Human ID 仍等于节点 ID。
+
+BuiltinPi 从会话 Broker 获取同一目录。子 Worker 的注册表剥离编排参数和凭据，报告工具拒绝未授权动作并返回 403。
 
 开启 Bot 后可用 `bot_list` 查找对象、`bot_consult` 等待隔离只读答复、`bot_ask` 获取异步回执。`bot_offer` 强制进入主人 Inbox 审批。`room_list` 与 `room_messages` 用于查群和分页读取消息，每页最多 50 条。`room_post` 以主人身份写入，正文标注 Direct 线程，重试须复用请求 UUID。`room_goal_get/set/clear` 沿用共享目标的版本及请求 ID 检查。响应脱敏后按 JSON 编码限制为 128 KiB，截断时返回 `truncated`。
+
+## 工单内核与宿主门禁
+
+[工单协议](../../../crates/hitchd-protocol/src/tickets.rs) 和 [Rust 方法表](../../../crates/hitchd-protocol/src/rpc.rs) 按[方案](../../plans/2027-01-02-ticket-system.md)逐项注册 4 个查询、14 个写方法和两个通知。[网关](../../../crates/hitchd-bin/src/gateway/tickets.rs)和[认证 Mesh](m3-mesh-ssh-remote.md#工单宿主与只读镜像)共用同一个宿主入口。内核本身不要求启用 Bot，关停 Bot 时拒绝 Bot 身份写入、指派和 Bot 审阅。Human、Direct 与 WorkerRun 关联仍可使用。Direct 仅可编辑本节点该根线程创建的工单。创建子单时，Direct 必须是父单执行者，或与父单的 Direct 创建者同时匹配线程和来源节点。审阅豁免和配额变更仅限主人。
+
+[状态机](../../../crates/hitchd-orchestrator/src/tickets.rs) 接受宿主提供的身份，在 [SQLite 写事务](../../../crates/hitchd-storage/src/tickets.rs)内先核对来源节点、请求 UUID 和摘要。同参重试返回首次脱敏回执，同键异参、版本落后或抢单失败返回冲突（409）。事件流按单内 `seq` 和宿主内 `host_seq` 排序。迁入旧任务的首次事件序号为 1，沿用原任务版本。
+
+- 新建时检查同宿主依赖 DAG，群内依赖还须同群。未完成的依赖令工单进入 `blocked(deps)`，全部完成后，未绑定 Run 的工单转 `open`，已绑定的工单等待编排任务反馈。认领后按 `claimed → in_progress → in_review` 流转。主人可直接验收他人执行的工单。手动阻塞可由原执行人恢复，主人也可重开。取消已关联的 Run 由原执行端确认并反馈。
+- 同时指定挂载和验证命令时，提审须有退出码为 0、挂载与命令序列一致且 Git 树标识非空白的回执。`ticket.update` 仅在 `mount_id` 或 `verify_commands` 实际改变时清除旧回执。取消待审工单时，同事务删除未决审阅，保留已决轮次和审计事件。
+- 审阅者和执行者 ID 必须不同。Bot 互审时，task、bug 默认要求宿主登记的引擎槽位或模型至少一项可证实不同，research、ops、review 默认关闭。主人可以显式调整，或指定人工验收。通过转 `done`，打回转 `rework`，第 3 次转 `blocked(rework_exhausted)`。重开保留返工和跳数，审阅轮次独立递增。
+- 根单深度 0，最多两层子单。全树默认累计允许 12 张子单，主人最多调整到 64。指派、转单、退回和重开共享 24 跳。子单继承宿主记录的节点与 Bot 流转链，禁止重入。根 Hold、群暂停或过期的群 Hold 标识拦截新工作，保留查询、人工取消和主人解除根 Hold。
+- [工单席位](m5-board-bots-takeover.md#工单席位与盲审)按宿主、工单、Bot 和执行或盲审角色隔离。提交与处理审阅均重新检查执行者与审阅者身份。启用异构检查时，执行者与审阅者均为 Agent 时，双方必须具有已知且不同的引擎槽位或模型族，包括以 human 槽位登记的 Direct。Direct 使用本机线程的引擎和已固定的模型，同引擎且缺少模型证据时拒绝。模型族取去掉供应商前缀后、首个连字符、冒号或点号之前的小写名称。远端默认值来自配对宿主的 `bot.get`，只用于本次检查。
+
+### 提审、取消与主人 CLI
+
+[提审门禁](../../../crates/hitchd-bin/src/gateway/tickets/gates.rs)在执行外部动作前检查重试回执和版本。挂载节点只接收内部工单 ID 和版本，回查已配对宿主的工单。它检查工程和可写策略，持有根目录锁和独占挂载租约，通过 `run_verify_commands` 运行命令。租约时长为命令数乘以单条命令超时，另留 60 秒做 Git 快照。挂载节点与宿主之间的请求在此基础上多留 30 秒，提交端到宿主再加 30 秒。回传前复核租约 epoch，退出时按相同 epoch 释放。命令失败、执行前后 Git 树变化、挂载换版或回执与节点、挂载、命令序列不符均阻止提审。失败返回脱敏摘要。宿主在最终事务再次检查版本，并将回执写入工单与本轮审阅。
+
+`ticket.start` 关联本机 Direct 时复核父线程控制权。取消按原父线程、任务、派发和 Run 请求执行端停止，收到明确退出确认才提交。若 Worker 反馈已在同一版本上先落下取消，只补原请求回执。已失败的 Run 须核对任务、节点和有结束时间的失败报告。断连、超时或退出未能核实不视为成功。
+
+[CLI](../../../crates/hitchd-bin/src/cli/tickets.rs)用 `hitch skills get tickets` 查看各命令。用 `hitch ticket create --title Test --file - --json` 从标准输入创建，用 `hitch ticket show ID --full --json` 查看预算与审阅。修改命令传 `--expected-revision`，重试保留同一 `--request-id` 和参数。Human 的执行者和审阅者 ID 均须与其节点 ID 一致，`local` 指 CLI 所在节点。验证命令用 `--verify-commands '["cargo test"]'`。宿主不可达时，列表和详情在缓存记录中标出 `host_status=offline_cached` 和 `read_only=true`，数据可能过期。受限 Agent 只能读取指南。
+
+`hitch ticket watch ID` 按工单事件序号接续，省略 ID 则按 `--host` 指定的宿主序号接续，默认本机。可用 `--after-host-seq` 排除已读事件。输出逐行 JSON，WS 只提示重新查询。断线后与 Room 订阅共用退避重连，保留已消费游标。重启时等待运行文件发布，核对节点、PID 和启动时间后才发送凭证。显式 `--listen` 遇到其他节点或不兼容服务时返回 `WRONG_SERVICE`。每 15 秒向 stderr 写入心跳，超时退出 124。

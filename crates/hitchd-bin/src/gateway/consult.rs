@@ -22,7 +22,7 @@ pub(super) struct Consultation {
     events: Vec<ThreadEvent>,
 }
 
-struct ReadOnly;
+pub(super) struct ReadOnly;
 
 #[async_trait]
 impl AcpPermissionHandler for ReadOnly {

@@ -2,8 +2,9 @@ use super::{
     GatewayState,
     rpc::{RpcResult, conflict, error, internal, invalid},
 };
-use hitchd_acp::config::ConfigError;
+use hitchd_acp::config::{ConfigError, HitchHomePaths, NodeLocalConfig};
 use hitchd_protocol::*;
+use hitchd_storage::SecretRedactor;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, io, time::SystemTime};
@@ -50,8 +51,8 @@ impl GatewayState {
         serde_json::from_reader::<_, Revision>(file).ok()?.config_revision
     }
 
-    fn models(&self) -> io::Result<Models> {
-        let path = self.home.builtin_pi_agent_dir().join("models.json");
+    fn models(home: &HitchHomePaths) -> io::Result<Models> {
+        let path = home.builtin_pi_agent_dir().join("models.json");
         let models: Models = match fs::File::open(path) {
             Ok(file) => serde_json::from_reader(file)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Models::default(),
@@ -68,18 +69,22 @@ impl GatewayState {
         Ok(models)
     }
 
-    fn register_provider_keys(&self, models: &Models) {
+    fn register_provider_keys(redactor: &SecretRedactor, models: &Models) {
         for key in models
             .providers
             .values()
             .filter_map(|p| p.api_key.as_deref())
         {
-            self.redactor.register_secret(key);
+            redactor.register_secret(key);
         }
     }
 
-    pub(super) fn register_secrets(&self) -> io::Result<()> {
-        let config = self.registry.config();
+    // Daemon and offline peer bootstrap can both run data migrations.
+    pub fn storage_redactor(
+        home: &HitchHomePaths,
+        config: &NodeLocalConfig,
+    ) -> io::Result<SecretRedactor> {
+        let redactor = SecretRedactor::default();
         let agents = &config.agents;
         for env in [
             &agents.codex,
@@ -114,12 +119,12 @@ impl GatewayState {
                     )
                 });
                 if sensitive || value.len() >= 8 {
-                    self.redactor.register_secret(value);
+                    redactor.register_secret(value);
                 }
             }
         }
-        self.register_provider_keys(&self.models()?);
-        Ok(())
+        Self::register_provider_keys(&redactor, &Self::models(home)?);
+        Ok(redactor)
     }
 
     pub(super) fn settings(
@@ -165,7 +170,7 @@ impl GatewayState {
     ) -> RpcResult<BuiltinPiProvidersSnapshot> {
         // The key and its revision live in the same atomic replacement.
         let mut probes = self.probes.lock().unwrap();
-        let mut file = self.models().map_err(internal)?;
+        let mut file = Self::models(&self.home).map_err(internal)?;
         let config = self.registry.config();
         let mut revision = file.config_revision.unwrap_or(config.config_revision);
         if let Some(mut params) = put {
@@ -234,11 +239,11 @@ impl GatewayState {
             // Events must see the new redaction set as soon as Pi can read the new keys.
             let _pause = self.hub.pause_appends();
             tmp.persist(dir.join("models.json")).map_err(internal)?;
-            self.register_provider_keys(&file);
+            Self::register_provider_keys(&self.redactor, &file);
             probes.retain(|probe| probe.adapter != AdapterKind::BuiltinPi);
             self.lody.invalidate_capability_slot("builtin_pi");
         } else {
-            self.register_provider_keys(&file);
+            Self::register_provider_keys(&self.redactor, &file);
         }
         Ok(BuiltinPiProvidersSnapshot {
             node_id: NodeId(config.node_id.clone()),

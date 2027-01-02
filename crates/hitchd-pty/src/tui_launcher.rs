@@ -160,7 +160,7 @@ pub(super) fn guide(
         dir.to_owned()
     };
     let catalog = format!(
-        "Hitch guides in {}: read hitch-{{orchestration,bots,rooms,cli}}/SKILL.md as needed. Restricted Agent: use only granted tools.",
+        "Hitch guides in {}: read hitch-{{orchestration,bots,rooms,tickets,cli}}/SKILL.md as needed. Restricted Agent: use only granted tools.",
         guide_root.display()
     );
     let args = command.get_argv_mut();

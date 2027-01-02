@@ -201,7 +201,7 @@ struct WireWorkerLaunch {
 
 const REMOTE_WORKER_LEASE_TTL_MS: i64 = 3_600_000;
 
-pub(super) struct ExclusiveLeaseGuard {
+pub(in crate::gateway) struct ExclusiveLeaseGuard {
     data_dir: PathBuf,
     storage: Arc<hitchd_storage::Storage>,
     mount_id: MountId,
@@ -210,7 +210,41 @@ pub(super) struct ExclusiveLeaseGuard {
     released: bool,
 }
 
+impl GatewayState {
+    pub(in crate::gateway) fn acquire_mount_guard(
+        &self,
+        mount_id: MountId,
+        run_id: RunId,
+        holder: &NodeId,
+        ttl_ms: i64,
+    ) -> RpcResult<ExclusiveLeaseGuard> {
+        let data_dir = self.data_dir();
+        let storage = self.hub.storage.clone();
+        let lease = hitchd_workspace::LeaseStore::open(&data_dir, &storage)
+            .and_then(|mut store| {
+                store.acquire_exclusive_lease(&mount_id, &run_id, holder, ttl_ms, now_ms())
+            })
+            .map_err(crate::gateway::m5::workspace_lease_error)?;
+        Ok(ExclusiveLeaseGuard {
+            data_dir,
+            storage,
+            mount_id,
+            run_id,
+            lease_epoch: lease.lease_epoch,
+            released: false,
+        })
+    }
+}
+
 impl ExclusiveLeaseGuard {
+    pub(in crate::gateway) fn verify(&self) -> RpcResult<()> {
+        hitchd_workspace::LeaseStore::open(&self.data_dir, &self.storage)
+            .and_then(|store| {
+                store.verify_fencing_epoch(&self.mount_id, &self.run_id, self.lease_epoch, now_ms())
+            })
+            .map_err(crate::gateway::m5::workspace_lease_error)
+    }
+
     fn release(&mut self) {
         if self.released {
             return;
@@ -298,30 +332,14 @@ impl PreparedMountWorkspace {
                 Ok(Self::Worktree(wt_path))
             }
             WorkspaceStrategyKind::InPlaceExclusive => {
-                let data_dir = state.data_dir();
-                let storage = state.hub.storage.clone();
-                let run_id = RunId(format!("worker-{run_token}"));
-                let mut store = hitchd_workspace::LeaseStore::open(&data_dir, &storage)
-                    .map_err(crate::gateway::m5::workspace_lease_error)?;
-                let lease = store
-                    .acquire_exclusive_lease(
-                        &mount.mount_id,
-                        &run_id,
-                        holder_node_id,
-                        REMOTE_WORKER_LEASE_TTL_MS,
-                        now_ms(),
-                    )
-                    .map_err(crate::gateway::m5::workspace_lease_error)?;
                 Ok(Self::InPlaceExclusive {
                     path: local_path,
-                    _lease: ExclusiveLeaseGuard {
-                        data_dir,
-                        storage,
-                        mount_id: mount.mount_id,
-                        run_id,
-                        lease_epoch: lease.lease_epoch,
-                        released: false,
-                    },
+                    _lease: state.acquire_mount_guard(
+                        mount.mount_id,
+                        RunId(format!("worker-{run_token}")),
+                        holder_node_id,
+                        REMOTE_WORKER_LEASE_TTL_MS,
+                    )?,
                 })
             }
             WorkspaceStrategyKind::ReadOnly => Ok(Self::ReadOnly { path: local_path }),

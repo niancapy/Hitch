@@ -749,6 +749,10 @@ async fn collaboration_skills_paired_cli() {
     assert_eq!(install["config_revision"], 2, "{install}");
     assert!(install.to_string().contains("conflict"));
     assert!(home.join("codex/skills/hitch-rooms/SKILL.md").exists());
+    assert_eq!(
+        fs::read_to_string(home.join("codex/skills/hitch-tickets/SKILL.md")).unwrap(),
+        hitchd_acp::skills::get("hitch-tickets").unwrap().content
+    );
     assert!(!home.join("SKILL.md").exists());
     let path = root.join("hitch-cli/SKILL.md");
     assert!(
@@ -781,4 +785,60 @@ async fn collaboration_skills_paired_cli() {
         }
     }
     assert!(!home.join(".pi").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ticket_signed_relay_and_rework_exhaustion() {
+    use group_chat::rpc;
+    use tickets::write;
+    let (a, b, c) = (node().await, node().await, node().await);
+    let mut ws = relay_client(&a, &b, &c).await;
+    let mut owner = c.connect().await;
+    let t = tickets::claimed(&mut ws, json!({"host_node_id":c.node})).await;
+    assert_eq!(t["host_node_id"], c.node);
+    assert_eq!(t["assignee_node_id"], a.node);
+    let mut t = rpc(&mut ws, "ticket.start", write(&t, json!({}))).await;
+    for i in 1..=3 {
+        let review = write(
+            &t,
+            json!({"reviewer_id":c.node,"reviewer_node_id":c.node,"reviewer_kind":"human"}),
+        );
+        t = rpc(&mut ws, "ticket.submit_review", review).await;
+        assert_eq!(t["status"], "in_review");
+        t = rpc(
+            &mut owner,
+            "ticket.review",
+            write(&t, json!({"verdict":"rejected","findings_md":"fix"})),
+        )
+        .await;
+        assert_eq!(t["rework_count"], i);
+        if i < 3 {
+            assert_eq!(t["status"], "rework");
+        }
+    }
+    assert_eq!(t["block_kind"], "rework_exhausted");
+    let proposals = rpc(&mut owner, "inbox.list_proposals", json!({})).await;
+    assert_eq!(proposals[0]["proposal_id"], t["active_proposal_id"]);
+    assert_eq!(
+        rpc(
+            &mut owner,
+            "inbox.resolve_proposal",
+            json!({"action":"reject","proposal_id":t["active_proposal_id"]})
+        )
+        .await["status"],
+        "rejected"
+    );
+    let id = json!({"ticket_id":t["ticket_id"]});
+    let detail = rpc(&mut owner, "ticket.get", id.clone()).await;
+    assert_eq!(detail["ticket"]["status"], "cancelled");
+    timeout(Duration::from_secs(5), async {
+        let key = hitchd_protocol::TicketId(t["ticket_id"].as_str().unwrap().into());
+        while json!(a.hub.storage.ticket(&key).unwrap()) != detail {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(detail["reviews"].as_array().unwrap().len(), 3);
+    assert_eq!(detail["budget"]["hops_used"], 3);
 }

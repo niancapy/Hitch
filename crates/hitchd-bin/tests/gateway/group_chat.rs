@@ -101,6 +101,18 @@ async fn disabled_gateway_preserves_sleeping_bots_without_resuming_their_turns()
         .as_millis() as i64;
     let storage = &first.hub.storage;
     storage
+        .insert_proposal(&InboxItem::DecisionGate {
+            proposal_id: ProposalId("bot-decision".into()),
+            bot_id: BotId("alpha".into()),
+            project_id: None,
+            thread_id: id.clone(),
+            title: "Bot only".into(),
+            summary_md: "Private".into(),
+            options: vec!["Yes".into(), "No".into()],
+            created_at_ms: now,
+        })
+        .unwrap();
+    storage
         .append_thread_event(
             &id,
             &turn,
@@ -125,15 +137,25 @@ async fn disabled_gateway_preserves_sleeping_bots_without_resuming_their_turns()
         .unwrap();
     drop(ws);
     let dir = first.shutdown().await;
-    let mut state = GatewayState::open(HitchHomePaths::new(dir.path())).unwrap().with_bots_disabled_for_test();
+    let mut state = GatewayState::open(HitchHomePaths::new(dir.path()))
+        .unwrap()
+        .with_bots_disabled_for_test();
     state.spawner = Arc::new(recorder.clone());
     let server = Server::bind(dir, state).await;
     let mut ws = server.connect().await;
+    let ticket = call(&mut ws, "ticket.list", json!({})).await;
+    assert_eq!(ticket["result"], json!([]));
+    assert!(ticket.get("error").is_none());
+    assert_eq!(server.hub.storage.pending_proposals().unwrap().len(), 1);
+    assert_eq!(
+        rpc(&mut ws, "inbox.list_proposals", json!({})).await,
+        json!([])
+    );
     for (method, params) in [
-        ("group.goal_get",json!({"group_id":"g"})),
-        ("group.task_add",json!({})),
-        ("bot.routine_run",json!({})),
-        ("bot.routine_list",json!({"bot":"alpha"})),
+        ("group.goal_get", json!({"group_id":"g"})),
+        ("group.task_add", json!({})),
+        ("bot.routine_run", json!({})),
+        ("bot.routine_list", json!({"bot":"alpha"})),
         ("bot.list", json!({})),
         ("bot.create", json!({"name":"B"})),
         ("bot.update", json!({"bot":"alpha","name":"A"})),
@@ -169,9 +191,11 @@ async fn disabled_gateway_preserves_sleeping_bots_without_resuming_their_turns()
         ("group.list_messages", json!({"group_id":"g"})),
         ("group.sync_since", json!({"group_id":"g"})),
         ("takeover.list", json!({})),
-        ("inbox.list_proposals", json!({})),
         ("thread.prompt", json!({"thread_id":id, "text":"wake"})),
-        ("thread.handoff", json!({"thread_id":id, "target_adapter":{"slot":"codex"}})),
+        (
+            "thread.handoff",
+            json!({"thread_id":id, "target_adapter":{"slot":"codex"}}),
+        ),
     ] {
         let response = call(&mut ws, method, params).await;
         assert_eq!(response["error"]["code"], -32004, "{method} {response}");
@@ -1087,7 +1111,7 @@ async fn rooms_v16_upgrade_keeps_history_and_cursor_on_reopen() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
             .unwrap(),
-        18
+        19
     );
     let row = db.query_row(
         "SELECT description,reply_mode,max_root_turns,paused,message_kind,seq,body_md,c.message_id
@@ -1389,6 +1413,12 @@ async fn p4_goal_authority_races_replay_and_task_dag() {
         json!({"group_id":id,"bot_id":"alpha"}),
     )
     .await;
+    assert_eq!(
+        call(&mut remote, "group.task_update", json!({
+            "group_id":id,"task_id":t,"title":"stale","expected_revision":2,"request_id":request()
+        })).await["error"]["code"],
+        -32602
+    );
     let cancelled = rpc(
         &mut remote,
         "group.task_cancel",
@@ -1636,7 +1666,7 @@ async fn p4_routine_reopen_skip_coalesce_and_duplicate_slot() {
 async fn p4_task_feedback_is_a_projection_not_a_second_dispatch() {
     let a = node("alpha", &Recorder::default()).await;
     let mut ws = a.connect().await;
-    let room = rpc(&mut ws, "group.create", json!({"name":"Tasks"})).await;
+    let room = rpc(&mut ws, "group.create", json!({"name":"Tasks","members":["alpha"]})).await;
     let id = &room["group_id"];
     let parent = rpc(&mut ws, "thread.create", a.create_params()).await;
     let db = rusqlite::Connection::open(a.dir.path().join("state.sqlite")).unwrap();
@@ -1653,6 +1683,15 @@ async fn p4_task_feedback_is_a_projection_not_a_second_dispatch() {
     let add = json!({"group_id":id,"title":"Review","linked_task_id":"t","linked_run_id":"r","expected_revision":0,"request_id":request()});
     let t = rpc(&mut ws, "group.task_add", add.clone()).await;
     assert_eq!(t["status"], "dispatched");
+    assert_eq!(
+        db.query_row(
+            "SELECT status FROM tickets WHERE ticket_id=? AND group_id=?",
+            rusqlite::params![t["task_id"].as_str(), id.as_str()],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "in_progress"
+    );
     assert_eq!(t["artifact_id"], "a");
     assert_eq!(t["gate_pending"], true);
     assert!(!t.to_string().contains("private text"));
@@ -1680,6 +1719,26 @@ async fn p4_task_feedback_is_a_projection_not_a_second_dispatch() {
         assert_eq!(page[0]["gate_pending"], false);
         assert!(!page.to_string().contains("private text"));
     }
+    assert_eq!(
+        db.query_row(
+            "SELECT count(DISTINCT host_seq) FROM ticket_events",
+            [],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        5
+    );
+    let renamed = rpc(&mut ws, "group.task_update", json!({
+        "group_id":id,"task_id":t["task_id"],"expected_revision":3,"title":"Reviewed","request_id":request()
+    })).await;
+    assert_eq!(renamed["title"],"Reviewed");
+    assert_eq!(renamed["status"],"succeeded");
+    let assigned = rpc(&mut ws,"group.task_assign", json!({
+        "group_id":id,"task_id":t["task_id"],"expected_revision":4,"assignee_bot_id":"alpha","request_id":request()
+    })).await;
+    assert_eq!(assigned["linked_run_id"],"retry");
+    assert_eq!(assigned["status"],"succeeded");
+    assert_eq!(assigned["assignee_bot_id"],"alpha");
     assert_eq!(
         db.query_row("SELECT count(*) FROM orchestration_tasks", [], |r| r
             .get::<_, u32>(0))
@@ -1739,6 +1798,9 @@ async fn p4_cli_edits_replay_across_reopen_and_delete() {
     )
     .await;
     assert_eq!(assigned["assignee_node_id"], a.node);
+    until(|| log.0.lock().unwrap().len() == 1).await;
+    assert!(log.0.lock().unwrap()[0].contains(t));
+    assert!(log.0.lock().unwrap()[0].contains("Build"));
     let update = cli(
         &a,
         &[
@@ -1844,7 +1906,8 @@ async fn p4_cli_edits_replay_across_reopen_and_delete() {
     let run = ["bot", "routine", "run", "alpha", id, "--request-id", &key];
     let result = cli(&a, &run).await;
     assert!(result["turn_id"].is_string());
-    until(|| log.0.lock().unwrap().len() == 1).await;
+    until(|| log.0.lock().unwrap().len() == 2).await;
+    assert!(log.0.lock().unwrap()[1].ends_with("check"));
     drop(ws);
     let dir = a.shutdown().await;
     let db = rusqlite::Connection::open(dir.path().join("state.sqlite")).unwrap();
@@ -1889,7 +1952,10 @@ async fn p4_cli_edits_replay_across_reopen_and_delete() {
         cli(&reopened, &["room", "goal", "show", "Team"]).await["revision"],
         2
     );
-    assert_eq!(log.0.lock().unwrap().len(), 1);
+    let prompts = log.0.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts.iter().filter(|p| p.ends_with("check")).count(), 1);
+    assert_eq!(prompts.iter().filter(|p| p.contains(t)).count(), 1);
     assert_eq!(
         cli(&reopened, &["bot", "routine", "delete", "alpha", id]).await["enabled"],
         false
@@ -1938,4 +2004,197 @@ async fn routine_update_requires_a_change_before_sending() {
     )
     .await;
     assert_eq!(current, r);
+}
+
+#[tokio::test]
+async fn planning_upgrade_registers_provider_keys_before_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = HitchHomePaths::new(dir.path());
+    let db = rusqlite::Connection::open(home.state_sqlite()).unwrap();
+    for sql in &migrations::MIGRATIONS[..18] {
+        db.execute_batch(sql).unwrap();
+    }
+    db.execute_batch("PRAGMA user_version=18;
+        INSERT INTO bot_groups(group_id,name,created_at_ms) VALUES('g','Group',1);
+        INSERT INTO room_goal_tasks VALUES('legacy','g','keep','sample-future-provider-key','ready',NULL,NULL,'[]',NULL,NULL,NULL,1,1,1)").unwrap();
+    std::fs::create_dir_all(home.builtin_pi_agent_dir()).unwrap();
+    std::fs::write(
+        home.builtin_pi_agent_dir().join("models.json"),
+        r#"{"providers":{"test":{"apiKey":"sample-future-provider-key"}}}"#,
+    )
+    .unwrap();
+    let _state = GatewayState::open(home).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT description_md FROM tickets WHERE ticket_id='legacy'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "[REDACTED]"
+    );
+}
+
+#[tokio::test]
+async fn ticket_room_status_no_wakeup() {
+    let recorder = Recorder::default();
+    let host = node("alpha", &recorder).await;
+    let mut ws = host.connect().await;
+    let room = rpc(
+        &mut ws,
+        "group.create",
+        json!({"name":"Tickets","members":["alpha"],"reply_mode":"all"}),
+    )
+    .await;
+    use tickets::write;
+    let id = &room["group_id"];
+    let peer = mesh::bot_node().await;
+    let mut remote = peer.connect().await;
+    mesh::pair(&mut remote, &host).await;
+    until(|| !peer.hub.storage.list_groups(None).unwrap().is_empty()).await;
+    let p = json!({"host_node_id":peer.node,"group_id":id,"request_id":request(),"title":"@alpha audit"});
+    let t = rpc(&mut remote, "ticket.create", p.clone()).await;
+    assert_eq!(t["host_node_id"], host.node);
+    assert_eq!(rpc(&mut remote, "ticket.create", p).await, t);
+    let t = rpc(
+        &mut remote,
+        "ticket.comment",
+        write(&t, json!({"body_md":"silent"})),
+    )
+    .await;
+    let t = rpc(
+        &mut remote,
+        "ticket.block",
+        write(&t, json!({"reason":"decision_gate: deploy?"})),
+    )
+    .await;
+    rpc(
+        &mut ws,
+        "inbox.resolve_proposal",
+        json!({"action":"approve","proposal_id":t["active_proposal_id"]}),
+    )
+    .await;
+    let t = rpc(&mut ws, "ticket.get", json!({"ticket_id":t["ticket_id"]})).await;
+    let t = rpc(
+        &mut ws,
+        "ticket.assign",
+        write(
+            &t["ticket"],
+            json!({"assignee_kind":"human","assignee_node_id":host.node,"assignee_id":host.node}),
+        ),
+    )
+    .await;
+    let t = rpc(
+        &mut remote,
+        "ticket.transfer",
+        write(
+            &t,
+            json!({"assignee_kind":"human","assignee_node_id":peer.node,"assignee_id":peer.node}),
+        ),
+    )
+    .await;
+    let t = rpc(&mut remote, "ticket.claim", write(&t, json!({}))).await;
+    let mut t = rpc(&mut remote, "ticket.start", write(&t, json!({}))).await;
+    for verdict in ["rejected", "rejected", "rejected", "approved"] {
+        if t["block_kind"] == "rework_exhausted" {
+            rpc(
+                &mut ws,
+                "inbox.resolve_proposal",
+                json!({"action":"approve","proposal_id":t["active_proposal_id"]}),
+            )
+            .await;
+            let detail = rpc(
+                &mut remote,
+                "ticket.get",
+                json!({"ticket_id": t["ticket_id"]}),
+            )
+            .await;
+            t = rpc(
+                &mut remote,
+                "ticket.claim",
+                write(&detail["ticket"], json!({})),
+            )
+            .await;
+            t = rpc(&mut remote, "ticket.start", write(&t, json!({}))).await;
+        }
+        let review =
+            json!({"reviewer_kind":"human","reviewer_id":host.node,"reviewer_node_id":host.node});
+        t = rpc(&mut remote, "ticket.submit_review", write(&t, review)).await;
+        t = rpc(
+            &mut ws,
+            "ticket.review",
+            write(&t, json!({"verdict":verdict})),
+        )
+        .await;
+    }
+    let t = rpc(&mut ws, "ticket.reopen", write(&t, json!({}))).await;
+    rpc(&mut ws, "ticket.cancel", write(&t, json!({}))).await;
+    let cards = rpc(&mut ws, "group.list_messages", json!({"group_id":id})).await;
+    let expected = [
+        "created",
+        "decision_gate",
+        "in_review",
+        "rework",
+        "in_review",
+        "rework",
+        "in_review",
+        "rework_exhausted",
+        "in_review",
+        "done",
+        "cancelled",
+    ];
+    assert_eq!(cards.as_array().unwrap().len(), expected.len(), "{cards}");
+    for (i, label) in expected.iter().enumerate() {
+        assert_eq!(cards[i]["message_kind"], "status");
+        assert!(cards[i]["body_md"].as_str().unwrap().contains(label));
+        assert_eq!(cards[i]["origin_node_id"], host.node);
+    }
+    assert!(recorder.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ticket_disabled_bots_do_not_publish_room_status() {
+    let recorder = Recorder::default();
+    let host = node("alpha", &recorder).await;
+    let mut ws = host.connect().await;
+    let room = rpc(
+        &mut ws,
+        "group.create",
+        json!({"name":"Tickets","members":["alpha"],"reply_mode":"all"}),
+    )
+    .await;
+    let id = GroupId(room["group_id"].as_str().unwrap().into());
+    let t = tickets::claimed(&mut ws, json!({"group_id":id})).await;
+    let messages = |s: &Server| {
+        s.hub
+            .storage
+            .group_messages_since(&id, None, 100, None)
+            .unwrap()
+            .messages
+    };
+    let before = messages(&host);
+    assert_eq!(before.len(), 1);
+    drop(ws);
+    let dir = host.shutdown().await;
+    let state = GatewayState::open(HitchHomePaths::new(dir.path()))
+        .unwrap()
+        .with_bots_disabled_for_test();
+    let host = Server::bind(dir, state).await;
+    let mut ws = host.connect().await;
+    let blocked = rpc(
+        &mut ws,
+        "ticket.block",
+        tickets::write(&t, json!({"reason":"decision_gate: ship?"})),
+    )
+    .await;
+    assert_eq!(blocked["block_kind"], "decision_gate");
+    let cancelled = rpc(
+        &mut ws,
+        "ticket.cancel",
+        tickets::write(&blocked, json!({})),
+    )
+    .await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(messages(&host), before);
+    assert!(recorder.0.lock().unwrap().is_empty());
 }

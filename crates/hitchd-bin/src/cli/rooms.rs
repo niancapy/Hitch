@@ -134,44 +134,7 @@ pub async fn run(c: &mut Client, a: &Args, home: &HitchHomePaths) -> Result<Opti
                 loop {
                     match watch(c, &mut p, limit).await {
                         Err(e) if e.code == "CONNECTION_CLOSED" => {
-                            let listen = a.get("listen");
-                            let discovered = listen.is_none() && c.runtime_identity.is_some();
-                            let mut delay = Duration::from_millis(250);
-                            loop {
-                                tokio::time::sleep(delay).await;
-                                delay = (delay * 2).min(Duration::from_secs(3));
-                                let local = Local::discover(home, listen)?;
-                                if local.config.node_id != c.node {
-                                    return Err(Error::auth());
-                                }
-                                let identity = local.runtime_identity();
-                                // During restart neither the fallback nor a recycled port identifies our daemon.
-                                if discovered
-                                    && identity.is_none()
-                                    && local.runtime_problem.is_none()
-                                {
-                                    continue;
-                                }
-                                let health = match local.health().await {
-                                    Err(e)
-                                        if discovered
-                                            && identity == c.runtime_identity
-                                            && e.code == "WRONG_SERVICE" =>
-                                    {
-                                        continue;
-                                    }
-                                    Err(e) if e.retryable => continue,
-                                    result => result?,
-                                };
-                                match local.connect(&health, None).await {
-                                    Ok(next) => {
-                                        *c = next;
-                                        break;
-                                    }
-                                    Err(e) if e.retryable => continue,
-                                    Err(e) => return Err(e),
-                                }
-                            }
+                            c.reconnect_watch(home, a.get("listen")).await?;
                         }
                         result => return result,
                     }

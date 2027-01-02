@@ -3008,6 +3008,11 @@ async fn pty_remove_and_thread_delete_reject_valid_bot_dispatch() {
             json!({"name":"illegal","target_node_id":node}),
         ),
         rpc("bot.update", json!({"bot":"bot","name":"illegal"})),
+        rpc("ticket.list", json!({})),
+        rpc(
+            "ticket.create",
+            json!({"title":"blocked","request_id":"00000000-0000-4000-8000-000000000001"}),
+        ),
         rpc("group.goal_get", json!({"group_id":"g"})),
         rpc("group.task_list", json!({"group_id":"g"})),
         rpc("bot.routine_list", json!({"bot":"bot"})),
@@ -3309,4 +3314,65 @@ async fn cli_settled_write_failure_is_not_retryable_after_reconnect() {
             .is_some()
     );
     assert_eq!(failure["error"]["retryable"], false);
+}
+
+#[tokio::test]
+async fn ticket_dispatch_expired_token_and_disabled_host() {
+    use hitchd_mesh::transport::MeshFrame;
+    let dir = tempfile::tempdir().unwrap();
+    let disabled = GatewayState::open(HitchHomePaths::new(dir.path()))
+        .unwrap()
+        .with_bots_disabled_for_test();
+    for (host, expected) in [
+        (bot_node().await, 403),
+        (Server::bind(dir, disabled).await, -32004),
+    ] {
+        let caller = bot_node().await;
+        let router = paired_router(&caller, &host).await;
+        group_chat::rpc(&mut caller.connect().await,"bot.upsert",json!({"bot_id":"author","name":"Bot","host_node_id":caller.node,"visible_nodes":[caller.node,host.node],"default_profile":"profile"})).await;
+        let token = caller
+            .state
+            .issue_bot_token(
+                &BotId("author".into()),
+                None,
+                if expected == 403 { 1 } else { 60_000 },
+            )
+            .unwrap();
+        let mut frames = router.subscribe();
+        if expected == 403 {
+            tokio::time::sleep(Duration::from_millis(8)).await;
+        }
+        router.route_binary_stream(&NodeId(host.node.clone()),MeshFrame::Event(json!({
+            "bot_dispatch":{"request_id":"ticket-test","bot_id":"author","token":token,
+            "collaboration":{"action":"ticket_create","payload":{"title":"denied","request_id":uuid::Uuid::new_v4().to_string()}}}
+        }))).unwrap();
+        let e = timeout(Duration::from_secs(2), async {
+            loop {
+                if let (_, MeshFrame::Event(v)) = frames.recv().await.unwrap()
+                    && v["bot_dispatch_reply"]["request_id"] == "ticket-test"
+                {
+                    break v["bot_dispatch_reply"]["error"].clone();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(e["code"], expected, "{e}");
+        if expected == 403 {
+            assert!(
+                e["message"]
+                    .as_str()
+                    .unwrap()
+                    .to_lowercase()
+                    .contains("expired")
+            );
+        }
+        assert_eq!(
+            host.hub
+                .storage
+                .ticket_head(&NodeId(host.node.clone()))
+                .unwrap(),
+            0
+        );
+    }
 }

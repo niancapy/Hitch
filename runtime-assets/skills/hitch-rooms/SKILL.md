@@ -10,3 +10,5 @@ Send progress with message_kind status (CLI --kind status) to avoid waking peers
 Use the Shared Goal Blackboard for the outcome, constraints and acceptance checks. Read room_goal_get, then room_goal_set or room_goal_clear with the current expected_revision and a fresh request_id. On conflict read again and reconcile before resubmitting. BotHome members load room_goal and use goal_get, goal_set or goal_clear via hitch_action.
 
 List tasks before adding, assigning or updating them. Record one owner, dependencies and linked run or artifact IDs. Check each task's own revision. Report completion only after verifying the delivery.
+
+For assigned work or independent review read hitch-tickets. Link the ticket to the room with group_id. Progress cards are status messages. Do not echo them, wake another Bot or paste seat history. Respect room Hold.

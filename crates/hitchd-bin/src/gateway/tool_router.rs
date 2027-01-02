@@ -122,6 +122,7 @@ pub(super) struct BotToolRouter {
     gateway: Weak<GatewayState>,
     scope: Mutex<CallerScope>,
     loaded: Mutex<HashSet<String>>,
+    seat: Option<super::tickets::agents::Seat>,
 }
 
 impl BotToolRouter {
@@ -129,6 +130,15 @@ impl BotToolRouter {
         state: &Arc<GatewayState>,
         thread: &ThreadSummary,
         mind_access_mode: BotMindAccessMode,
+    ) -> RpcResult<Option<(BotToolBroker, Arc<Self>)>> {
+        Self::bind(state, thread, mind_access_mode, None).await
+    }
+
+    pub(super) async fn bind(
+        state: &Arc<GatewayState>,
+        thread: &ThreadSummary,
+        mind_access_mode: BotMindAccessMode,
+        seat: Option<super::tickets::agents::Seat>,
     ) -> RpcResult<Option<(BotToolBroker, Arc<Self>)>> {
         let (ThreadKind::BotHome, Some(id)) = (&thread.thread_kind, &thread.bot_id) else {
             return Ok(None);
@@ -150,6 +160,7 @@ impl BotToolRouter {
             gateway: Arc::downgrade(state),
             scope: Mutex::new(scope),
             loaded: Mutex::default(),
+            seat,
         });
         let broker = BotToolBroker::start(depth, Arc::new(RoomTools(router.clone())))
             .await
@@ -173,6 +184,14 @@ impl BotToolRouter {
             .get_bot(id)
             .map_err(|_| "bot_lookup_failed")?
             .ok_or(DENIED)?;
+        if self.seat.is_some() {
+            match &tool {
+                Tool::MindWrite(_) => return Err("ReadOnly"),
+                Tool::CapabilityLoad { pack } | Tool::HitchAction { pack, .. }
+                    if pack == "ticket" => {}
+                _ => return Err(DENIED),
+            }
+        }
         // Only the host owner's decision for this exact group turn can authorize a mistake.
         if matches!(tool, Tool::MindWrite(MindOperation::RecordMistake { .. }))
             && scope.mind_access_mode == BotMindAccessMode::ReadOnly
@@ -266,6 +285,21 @@ impl BotToolRouter {
                     return Err(INVALID);
                 }
                 match (pack.as_str(), action.as_str()) {
+                    ("ticket", _) => {
+                        if self.seat.is_none()
+                            && scope.mind_access_mode == BotMindAccessMode::ReadOnly
+                            && !matches!(action.as_str(), "ticket_get" | "ticket_list")
+                        {
+                            return Err(DENIED);
+                        }
+                        let request = super::collaboration::BotAction { action, payload };
+                        Ok(state
+                            .bot_ticket(&bot, self.seat.as_ref(), request)
+                            .await
+                            .unwrap_or_else(
+                                |e| json!({"error":e.message,"code":e.code,"data":e.data}),
+                            ))
+                    }
                     ("skills", "skill_read") => {
                         super::collaboration::read(&payload).map_err(|_| INVALID)
                     }
@@ -557,6 +591,12 @@ impl BotToolRouter {
             "skills" => {
                 actions["skill_read"] = super::collaboration::skill_schema();
                 "Read a built-in guide by name."
+            }
+            "ticket" => {
+                for name in super::tickets::agents::BOT {
+                    actions[*name] = super::tickets::agents::schema(name);
+                }
+                "Read the current revision. Writes need a request UUID. In execution seats create only children. Blind reviewers may comment or review."
             }
             "room_goal" => {
                 for action in ["goal_get", "goal_set", "goal_clear"] {

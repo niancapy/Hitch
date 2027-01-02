@@ -58,12 +58,22 @@ pub(super) fn room_step(value: Value) -> RpcResult<RpcCall> {
     Ok(RpcCall::MeshHandoff(encode(Step::RoomV1(value))?))
 }
 
+pub(super) fn ticket_verify_step(t: &TicketRecord) -> RpcResult<RpcCall> {
+    Ok(RpcCall::MeshHandoff(encode(Step::TicketVerifyV1(
+        t.ticket_id.clone(),
+        t.revision,
+    ))?))
+}
+
 pub(super) fn worker_step(value: Value) -> RpcResult<RpcCall> {
     Ok(RpcCall::MeshHandoff(encode(Step::WorkerV1(value))?))
 }
 
 #[derive(Serialize, Deserialize)]
 enum Step {
+    TicketVerifyV1(TicketId, u64),
+    TicketWakeV1(super::tickets::agents::Seat, BotId),
+    TicketContextV1(super::tickets::agents::Seat, BotId),
     RoomV1(Value),
     WorkerV1(Value),
     GuardedMountWorker(Value),
@@ -693,10 +703,19 @@ impl GatewayState {
             return Err(error(403, "Invalid handoff controller"));
         }
         match serde_json::from_value(value).map_err(|_| invalid())? {
+            Step::TicketWakeV1(seat, bot) => self.accept_ticket_wake(peer, seat, bot).await,
+            Step::TicketContextV1(seat, bot) => self.ticket_wake_context(peer, &seat, &bot).await,
+            Step::TicketVerifyV1(id, revision) => self.verify_peer_ticket(peer, id, revision).await,
             Step::RoomV1(command) => self.room_control(peer, command).await,
             Step::ParentV1(command) => {
                 let call = serde_json::from_value(command).map_err(|_| invalid())?;
-                if !matches!(call, RpcCall::OrchestratorTasksList(_) | RpcCall::OrchestratorHoldSet(_) | RpcCall::OrchestratorGateResolve(_) | RpcCall::OrchestratorTaskCancel(_)) {
+                if !matches!(
+                    call,
+                    RpcCall::OrchestratorTasksList(_)
+                        | RpcCall::OrchestratorHoldSet(_)
+                        | RpcCall::OrchestratorGateResolve(_)
+                        | RpcCall::OrchestratorTaskCancel(_)
+                ) {
                     return Err(invalid());
                 }
                 self.incoming_chat(route, call).await
@@ -771,6 +790,21 @@ impl GatewayState {
     ) -> RpcResult<()> {
         self.handoff_step(node, Step::GuardedMountWorker(payload))
             .await
+    }
+
+    pub(super) async fn ticket_handoff(
+        &self,
+        node: &NodeId,
+        seat: &super::tickets::agents::Seat,
+        bot: &BotId,
+        context: bool,
+    ) -> RpcResult<Value> {
+        let step = if context {
+            Step::TicketContextV1(seat.clone(), bot.clone())
+        } else {
+            Step::TicketWakeV1(seat.clone(), bot.clone())
+        };
+        self.handoff_step(node, step).await
     }
 
     async fn handoff_step<T: serde::de::DeserializeOwned>(

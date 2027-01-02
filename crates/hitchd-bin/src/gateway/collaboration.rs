@@ -102,6 +102,15 @@ pub(super) fn tools(bots: bool) -> Vec<Value> {
             skill_schema(),
         ),
     ];
+    list.extend(super::tickets::agents::DIRECT.iter().map(|name| {
+        let description = match *name {
+            "ticket_link_run" => "Link a task or run dispatched by this Direct thread. Supply linked_orch_task_id or linked_run_id.",
+            "ticket_submit_review" => "Submit own work to a different reviewer.",
+            "ticket_review" => "Resolve an independent review addressed to this Direct thread.",
+            _ => "Use the authoritative ticket host. Reuse the request UUID only on identical retries.",
+        };
+        tool(name, description, super::tickets::agents::schema(name))
+    }));
     if bots {
         let send = schema(
             json!({"bot":string,"text":string,"request_id":{"type":"string","format":"uuid"}}),
@@ -175,6 +184,7 @@ impl GatewayState {
         args: Value,
     ) -> RpcResult<Value> {
         match name {
+            name if name.starts_with("ticket_") => return self.direct_ticket(t, name, args).await,
             "skill_read" => return read(&args),
             "hosts_list" if args == json!({}) => return self.collaboration_hosts(t).await,
             "bot_list" | "bot_consult" | "bot_ask" | "bot_offer" | "room_list"
@@ -308,7 +318,7 @@ impl GatewayState {
         .await
     }
 
-    fn check_goal_member(&self, sender: &BotRecord, id: &GroupId) -> RpcResult<()> {
+    pub(super) fn check_goal_member(&self, sender: &BotRecord, id: &GroupId) -> RpcResult<()> {
         if !super::groups::member_host(&self.group(id)?, &sender.bot_id.0, &sender.host_node_id) {
             return Err(error(403, "not_room_member"));
         }

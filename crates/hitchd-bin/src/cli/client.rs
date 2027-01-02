@@ -56,7 +56,7 @@ impl Local {
         })
     }
 
-    pub fn runtime_identity(&self) -> Option<(u32, u64)> {
+    fn runtime_identity(&self) -> Option<(u32, u64)> {
         self.runtime
             .as_ref()
             .map(|r| (r.pid, r.started_at_ms as u64))
@@ -84,12 +84,17 @@ impl Local {
         Ok(health)
     }
 
+    fn matches_process(&self, health: &Value) -> bool {
+        self.runtime.as_ref().is_some_and(|info| {
+            health["pid"] == info.pid && health["started_at_ms"] == info.started_at_ms
+        })
+    }
+
     pub async fn connect(&self, health: &Value, request_id: Option<&str>) -> Result<Client> {
         let info = self.runtime.as_ref().ok_or_else(Error::auth)?;
         if crate::restricted()
             || info.listen_addr != self.addr
-            || health["pid"] != info.pid
-            || health["started_at_ms"] != info.started_at_ms
+            || !self.matches_process(health)
             || std::env::var_os("HITCH_CLI_TOKEN").is_some_and(|t| t != info.cli_token.as_str())
         {
             return Err(Error::auth());
@@ -115,6 +120,7 @@ impl Local {
             node: self.config.node_id.clone(),
             runtime_identity: self.runtime_identity(),
             room_dirty: false,
+            ticket_dirty: false,
             request_id: request_id.map(str::to_owned),
         })
     }
@@ -123,9 +129,10 @@ impl Local {
 pub struct Client {
     ws: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
     pub node: String,
-    pub runtime_identity: Option<(u32, u64)>,
+    runtime_identity: Option<(u32, u64)>,
     request_id: Option<String>,
     pub room_dirty: bool,
+    pub ticket_dirty: bool,
 }
 
 fn closed() -> Error {
@@ -133,6 +140,50 @@ fn closed() -> Error {
 }
 
 impl Client {
+    pub(super) async fn reconnect_watch(
+        &mut self,
+        home: &HitchHomePaths,
+        listen: Option<&str>,
+    ) -> Result<()> {
+        let discovered = listen.is_none() && self.runtime_identity.is_some();
+        let mut delay = Duration::from_millis(250);
+        loop {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(3));
+            let local = Local::discover(home, listen)?;
+            if local.config.node_id != self.node {
+                return Err(Error::auth());
+            }
+            let identity = local.runtime_identity();
+            // A fixed port can be live before the replacement publishes its credentials.
+            if discovered && identity.is_none() && local.runtime_problem.is_none() {
+                continue;
+            }
+            let health = match local.health().await {
+                Err(e)
+                    if discovered
+                        && identity == self.runtime_identity
+                        && e.code == "WRONG_SERVICE" =>
+                {
+                    continue;
+                }
+                Err(e) if e.retryable => continue,
+                result => result?,
+            };
+            if local.runtime_problem.is_none() && !local.matches_process(&health) {
+                continue;
+            }
+            match local.connect(&health, None).await {
+                Ok(next) => {
+                    *self = next;
+                    return Ok(());
+                }
+                Err(e) if e.retryable => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     pub async fn next(&mut self) -> Result<Value> {
         while let Some(frame) = self.ws.next().await {
             match frame.map_err(|_| closed())? {
@@ -166,6 +217,12 @@ impl Client {
         loop {
             let reply = self.next().await?;
             if reply["id"] != id {
+                if matches!(
+                    reply["method"].as_str(),
+                    Some("event.ticket_updated" | "event.ticket_resync")
+                ) {
+                    self.ticket_dirty = true;
+                }
                 if reply["method"]
                     .as_str()
                     .is_some_and(|m| m.starts_with("event.group_"))
@@ -236,6 +293,7 @@ mod tests {
             node: "local".into(),
             runtime_identity: None,
             room_dirty: false,
+            ticket_dirty: false,
             request_id: None,
         };
         for (id, expected) in [

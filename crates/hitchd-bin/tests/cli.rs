@@ -684,3 +684,68 @@ async fn native_hitch_rejects_recursive_links_and_propagates_signals() {
     std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(run().await.unwrap().status.code(), Some(143));
 }
+
+#[tokio::test]
+async fn ticket_guide_and_owner_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["agent-context", "--json"],
+        vec!["skills", "get", "tickets", "--json"],
+        vec!["ticket", "--help", "--json"],
+    ] {
+        let v: Value = serde_json::from_str(&run(dir.path(), &args).await).unwrap();
+        let names: Vec<_> = v["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["path"].as_str()?.strip_prefix("ticket "))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "list", "show", "create", "update", "assign", "claim", "start", "comment", "block",
+                "submit", "review", "transfer", "close", "reopen", "cancel", "hold", "watch"
+            ]
+        );
+    }
+    let out = spawn_and_capture(
+        ManagedCommandSpec::new(env!("CARGO_BIN_EXE_hitchd"))
+            .env("HITCH_HOME", dir.path())
+            .env("HITCH_AGENT_CONTEXT", "1")
+            .args(["ticket", "list", "--json"]),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"]["code"],
+        "FORBIDDEN"
+    );
+}
+
+#[tokio::test]
+async fn ticket_skills_are_offline_and_byte_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["tickets", "hitch-tickets"] {
+        let data: Value =
+            serde_json::from_str(&run(dir.path(), &["skills", "get", name, "--json"]).await)
+                .unwrap();
+        assert_eq!(data["name"], "hitch-tickets");
+        let skill = hitchd_acp::skills::get("hitch-tickets").unwrap();
+        assert_eq!(data["content"], skill.content);
+        assert_eq!(
+            run(dir.path(), &["skills", "get", name]).await.as_bytes(),
+            skill.content.as_bytes()
+        );
+        assert_eq!(data["sha256"], skill.sha256);
+        assert_eq!(
+            skill.content.as_bytes(),
+            std::fs::read(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../runtime-assets/skills/hitch-tickets/SKILL.md"
+            ))
+            .unwrap()
+        );
+    }
+}

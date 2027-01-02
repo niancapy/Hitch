@@ -434,6 +434,20 @@ async fn scaffold_owner_approval_upgrade_silence_and_cutoff() {
     let t = miya.turn("脚手架不兼容").await;
     let (_proxy, mut tools) = t.tools();
     tools.reject("mind_write", mistake(), "ReadOnly").await;
+    tools
+        .tool("capability_load", json!({"pack":"ticket"}))
+        .await;
+    assert_eq!(
+        tools
+            .tool(
+                "hitch_action",
+                json!({"pack":"ticket","action":"ticket_list","payload":{}})
+            )
+            .await,
+        json!([])
+    );
+    let denied=tools.request("tools/call",json!({"name":"hitch_action","arguments":{"pack":"ticket","action":"ticket_create","payload":{"request_id":uuid::Uuid::new_v4().to_string(),"title":"forged"}}})).await;
+    assert_eq!(denied["structuredContent"]["code"], 403);
     gate(&mut tools, &miya).await;
     tools
         .reject(

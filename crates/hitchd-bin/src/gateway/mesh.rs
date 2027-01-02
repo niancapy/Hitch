@@ -345,6 +345,15 @@ impl GatewayState {
     ) -> RpcResult<Value> {
         self.local(&route.target_node_id)?;
         self.check_bot_call(&call)?;
+        if super::tickets::target(&call).is_some() {
+            if !(route.is_direct() || route.is_origin_verified()) {
+                return Err(error(403, "Unverified ticket peer"));
+            }
+            self.require_bot_peer(&route.origin_node_id)?;
+            return self
+                .dispatch_ticket(call, Some(&route.origin_node_id))
+                .await;
+        }
         if super::bot_owner::handles(&call) || super::planning::room_id(&call).is_some() {
             if !(route.is_direct() || route.is_origin_verified()) {
                 return Err(error(403, "Unverified bot controller"));

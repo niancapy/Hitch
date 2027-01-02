@@ -255,6 +255,9 @@ impl GatewayState {
                 .ok_or_else(|| error(404, "Unknown proposal"))
         };
         let proposal = load()?;
+        if params.proposal_id.0.starts_with("ticket:") {
+            return self.resolve_ticket_gate(params, proposal);
+        }
         let mut guard = None;
         if matches!(proposal.item, InboxItem::TakeoverConfirm { .. }) {
             // Serialize approval and rejection across remote preparation. Keep the
