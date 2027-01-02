@@ -1,8 +1,7 @@
-import { useState } from "react";
-import { Minus } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { detectDesktopPlatform } from "../desktopWindow";
 import { readDisplayPreference, writeDisplayPreference } from "../displayPreferences";
-import { IconHandoff, IconLayoutSplitRight, IconPlus, IconRollback, IconSettings } from "../icons";
+import { IconHandoff, IconLayoutSplitRight, IconMinus, IconPlus, IconRollback, IconSettings } from "../icons";
 import type { Layout } from "../Workbench";
 import { ContextMenu, formatMenuShortcut, type ContextMenuEntry } from "./ContextMenu";
 
@@ -39,10 +38,19 @@ export function writeChatDisplayPreferences(preferences: ChatDisplayPreferences)
 }
 
 export function chatFontSizeForShortcut(
-  event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey">, size: number,
+  event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey"> & {
+    shiftKey?: boolean;
+    isComposing?: boolean;
+    nativeEvent?: { isComposing?: boolean };
+    target?: EventTarget | null;
+  },
+  size: number,
 ) {
-  if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+  if (event.ctrlKey === event.metaKey || event.altKey || event.isComposing || event.nativeEvent?.isComposing) return;
+  if (event.target instanceof Element &&
+    event.target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false']), .xterm")) return;
   if (event.key === "=" || event.key === "+") return clampSize(size + 1);
+  if (event.shiftKey) return;
   if (event.key === "-") return clampSize(size - 1);
   if (event.key === "0") return DEFAULT_SIZE;
 }
@@ -61,6 +69,7 @@ export function ChatPaneActions({
 }: ChatPaneActionsProps) {
   const [local, setLocal] = useState(readChatDisplayPreferences);
   const [trigger, setTrigger] = useState<HTMLButtonElement>();
+  const focusFrame = useRef<number | undefined>(undefined);
   const { fontSizePx, readingWidth } = preferences ? sanitizeDisplay(preferences) : local;
   const split = layout === "right";
   const anchor = trigger?.getBoundingClientRect();
@@ -74,11 +83,18 @@ export function ChatPaneActions({
     onPreferencesChange?.(next);
   }
 
+  function cancelFocusFrame() {
+    if (focusFrame.current !== undefined) cancelAnimationFrame(focusFrame.current);
+  }
+  useEffect(() => cancelFocusFrame, []);
+
   function close() {
+    cancelFocusFrame();
     setTrigger(undefined);
     trigger?.focus({ preventScroll: true });
     // Native mousedown can clear focus after the menu dismisses on pointerdown.
-    requestAnimationFrame(() => {
+    focusFrame.current = requestAnimationFrame(() => {
+      focusFrame.current = undefined;
       if (document.activeElement === document.body) trigger?.focus({ preventScroll: true });
     });
   }
@@ -90,7 +106,7 @@ export function ChatPaneActions({
       { type: "item", id: "increase", label: "增大字体大小", icon: <IconPlus />, keepOpen: true,
         shortcut: formatMenuShortcut("=", platform), disabled: fontSizePx === MAX_SIZE,
         onSelect: () => change({ fontSizePx: fontSizePx + 1 }) },
-      { type: "item", id: "decrease", label: "减小字体大小", icon: <Minus aria-hidden />, keepOpen: true,
+      { type: "item", id: "decrease", label: "减小字体大小", icon: <IconMinus />, keepOpen: true,
         shortcut: formatMenuShortcut("-", platform), disabled: fontSizePx === MIN_SIZE,
         onSelect: () => change({ fontSizePx: fontSizePx - 1 }) },
       { type: "item", id: "reset", label: "重置", icon: <IconRollback />, keepOpen: true,

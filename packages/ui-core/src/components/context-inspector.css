@@ -8,6 +8,11 @@
   font-size: 13px;
 }
 
+.sheet.right > .context-inspector {
+  flex: 1;
+  height: auto;
+}
+
 .context-inspector-header,
 .context-inspector-back {
   display: flex;
@@ -101,6 +106,7 @@
 }
 
 .inspector-card {
+  overflow: hidden;
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
@@ -117,6 +123,7 @@
 }
 
 .inspector-card > * + * { border-top: 1px solid var(--border-subtle); }
+.inspector-card :focus-visible { outline-offset: -2px; }
 .inspector-row > :last-child:nth-child(n+3) { margin-left: auto; }
 .inspector-danger-btn { color: var(--status-danger); }
 button.inspector-row:hover { background: var(--bg-hover); }

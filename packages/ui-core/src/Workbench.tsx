@@ -375,9 +375,18 @@ export function Workbench(props: WorkbenchProps) {
         setResizing(side);
         const axis = vertical ? "clientX" : "clientY";
         const start = e[axis];
-        let latest = value;
+        let startSize = value;
+        let dragMax = max;
+        if (side === "right") {
+          // The stage caps the visible inspector at 55% even when a wider preference was saved.
+          const stageWidth = e.currentTarget.parentElement?.getBoundingClientRect().width;
+          const actualWidth = e.currentTarget.nextElementSibling?.getBoundingClientRect().width;
+          if (stageWidth) dragMax = Math.max(min, Math.min(max, Math.floor(stageWidth * 0.55)));
+          startSize = Math.min(value, actualWidth || value, dragMax);
+        }
+        let latest = startSize;
         function move(event: PointerEvent) {
-          latest = value + direction * (event[axis] - start);
+          latest = Math.min(dragMax, startSize + direction * (event[axis] - start));
           resize(latest, false);
         }
         function finish() {

@@ -122,7 +122,8 @@ async function loadStylesContext() {
   const lightTokens = parseTokens(extractBlock(stylesSource, ":root"));
   const darkTokens = parseTokens(extractBlock(stylesSource, ':root[data-theme="dark"]'));
 
-  return { fs, path, repoRoot, cssFiles, stylesSource, lightTokens, darkTokens, webIndexHtml };
+  const css = (name: string) => stripComments(fs.readFileSync(path.join(componentsDir, name + ".css"), "utf8"));
+  return { fs, path, repoRoot, cssFiles, css, stylesSource, lightTokens, darkTokens, webIndexHtml };
 }
 
 describe("unslop design system static contract", () => {
@@ -352,10 +353,7 @@ it("keeps destructive session actions readable on both menus", async () => {
 });
 
 it("bounds workbench lists independently and keeps inspector and chat controls flat and readable", async () => {
-  const { fs, path, repoRoot, stylesSource, lightTokens, darkTokens } = await loadStylesContext();
-  const css = (name: string) => stripComments(fs.readFileSync(
-    path.join(repoRoot, "packages/ui-core/src/components", name + ".css"), "utf8",
-  ));
+  const { css, stylesSource, lightTokens, darkTokens } = await loadStylesContext();
   for (const name of ["context-inspector", "chat-pane-actions"]) {
     expect(stylesSource).toContain(`@import "./components/${name}.css"`);
     expect(css(name)).not.toMatch(/box-shadow\s*:(?!\s*none;)/);
@@ -369,9 +367,35 @@ it("bounds workbench lists independently and keeps inspector and chat controls f
     expect(block).toContain("overflow: auto;");
   }
   expect(extractBlock(css("context-inspector"), ".context-inspector-header")).toContain("height: 36px;");
+  const sheet = extractBlock(css("context-inspector"), ".sheet.right > .context-inspector");
+  expect(sheet).toContain("flex: 1;");
+  expect(sheet).toContain("height: auto;");
+  expect(extractBlock(css("context-inspector"), ".inspector-card")).toContain("overflow: hidden;");
   for (const theme of [lightTokens, darkTokens]) {
     for (const fg of ["--text-primary", "--text-secondary"]) {
       expect(contrastRatio(theme.get(fg)!, theme.get("--bg-active")!)).toBeGreaterThanOrEqual(4.5);
+    }
+  }
+});
+
+it("keeps disabled chat controls and sidebar actions at full AA contrast in both themes", async () => {
+  const { css, lightTokens, darkTokens } = await loadStylesContext();
+  const chat = css("chat-pane-actions").replace(/,\s*/g, ", ");
+  const selectors = [
+    ".chat-pane-actions > button:disabled",
+    ".chat-display-menu .hitch-context-menu-item:disabled",
+    ".chat-display-menu .hitch-context-menu-item:disabled :is(.hitch-context-menu-icon, .hitch-context-menu-shortcut)",
+  ];
+  for (const block of [
+    extractBlock(chat, selectors.join(", ")),
+    extractBlock(css("orca-sidebar"), ".orca-section > .orca-section-bar > button:disabled"),
+  ]) {
+    expect(block).toContain("opacity: 1;");
+    expect(block).toContain("color: var(--text-muted);");
+  }
+  for (const tokens of [lightTokens, darkTokens]) {
+    for (const bg of ["--bg-popover", "--bg-sidebar"]) {
+      expect(contrastRatio(tokens.get("--text-muted")!, tokens.get(bg)!), bg).toBeGreaterThanOrEqual(4.5);
     }
   }
 });

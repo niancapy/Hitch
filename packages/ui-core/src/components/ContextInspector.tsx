@@ -12,11 +12,12 @@ export type ContextInspectorProps = {
 };
 
 export function ContextInspector({ tabs, activeTab, onSelectTab, onClose, subHeader, children }: ContextInspectorProps) {
-  return <Tabs.Root className="context-inspector" value={activeTab} activationMode="manual">
+  return <Tabs.Root className="context-inspector" value={activeTab} activationMode="manual" onValueChange={onSelectTab}>
     <div className="context-inspector-header">
       <Tabs.List aria-label="侧边栏">
         {tabs.map(({ id, label, icon, badge }) => (
-          <Tabs.Trigger key={id} value={id} aria-label={label} title={label} onClick={() => onSelectTab(id)}>
+          <Tabs.Trigger key={id} value={id} aria-label={label} title={label}
+            onClick={() => { if (id !== activeTab) onSelectTab(id); }}>
             <span aria-hidden="true">{icon}</span>
             {id === activeTab && <span className="truncate">{label}</span>}
             {badge != null && <span className="context-inspector-badge">{badge}</span>}

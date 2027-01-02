@@ -130,6 +130,11 @@ button.orca-search-clear {
   font-weight: 500;
 }
 
+.orca-section > .orca-section-bar > button:disabled {
+  opacity: 1;
+  color: var(--text-muted);
+}
+
 .orca-section-actions {
   display: flex;
   align-items: center;
@@ -184,7 +189,7 @@ button.orca-search-clear {
   padding: 4px;
   border-radius: 6px;
 }
-.orca-section-bar > button:hover, .orca-side-foot button:hover {
+.orca-section-bar > button:hover:not(:disabled), .orca-side-foot button:hover {
   color: var(--text-primary);
   background: var(--bg-hover);
 }

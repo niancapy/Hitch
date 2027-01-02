@@ -16,7 +16,7 @@
 
 .chat-pane-actions > button:hover:not(:disabled),
 .chat-pane-actions > button[aria-expanded="true"],
-.chat-pane-actions > button[aria-pressed="true"] {
+.chat-pane-actions > button[aria-pressed="true"]:not(:disabled) {
   background: var(--bg-active);
   color: var(--text-primary);
 }
@@ -34,6 +34,13 @@
 
 .chat-display-menu .hitch-context-menu-shortcut {
   color: var(--text-secondary);
+}
+
+.chat-pane-actions > button:disabled,
+.chat-display-menu .hitch-context-menu-item:disabled,
+.chat-display-menu .hitch-context-menu-item:disabled :is(.hitch-context-menu-icon, .hitch-context-menu-shortcut) {
+  opacity: 1;
+  color: var(--text-muted);
 }
 
 .chat-display-menu [role="menuitemradio"]::before {

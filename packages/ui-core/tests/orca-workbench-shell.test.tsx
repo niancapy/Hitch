@@ -1,8 +1,8 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ChatPaneActions, ContextInspector, OrcaSidebar, Workbench, WorkspaceTabBar,
-  readChatDisplayPreferences, sanitizeOrcaSidebarPreferences, writeChatDisplayPreferences,
+  chatFontSizeForShortcut, readChatDisplayPreferences, sanitizeOrcaSidebarPreferences, writeChatDisplayPreferences,
 } from "../src";
 
 const storage = new Map<string, string>();
@@ -133,6 +133,23 @@ describe("Workbench inspector", () => {
     expect(storage.get("hitch.sidebar.width")).toBe("250");
   });
 
+  it("drags from the rendered inspector width and caps the saved width at 55% of the stage", () => {
+    storage.set("hitch.inspector.width", "900");
+    mount();
+    const inspector = screen.getByText("面板");
+    const stage = inspector.closest(".orca-stage")!;
+    vi.spyOn(stage, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1100, 700));
+    vi.spyOn(inspector, "getBoundingClientRect").mockReturnValue(new DOMRect(500, 0, 600, 700));
+    fireEvent.pointerDown(handle(), { clientX: 500 });
+    fireEvent.pointerMove(window, { clientX: 501 });
+    expect(inspector.style.width).toBe("599px");
+    expect(storage.get("hitch.inspector.width")).toBe("900");
+    fireEvent.pointerMove(window, { clientX: 400 });
+    expect(handle().getAttribute("aria-valuenow")).toBe("605");
+    fireEvent.pointerUp(window);
+    expect(storage.get("hitch.inspector.width")).toBe("605");
+  });
+
   it("keeps the compact sheet independent of the saved width", () => {
     storage.set("hitch.inspector.width", "750");
     mount(true);
@@ -162,11 +179,44 @@ describe("Workbench inspector", () => {
   });
 });
 
+const inspectorTabs = [
+  { id: "home", label: "主页", icon: <svg /> }, { id: "files", label: "文件", icon: <svg />, badge: 3 },
+];
+
+it.each(["Enter", " "])("ContextInspector selects a focused tab with %j after ArrowRight", key => {
+  vi.useFakeTimers();
+  const select = vi.fn();
+  render(<ContextInspector tabs={inspectorTabs} activeTab="home" onSelectTab={select}>首页</ContextInspector>);
+  const home = screen.getByRole("tab", { name: "主页" });
+  const files = screen.getByRole("tab", { name: "文件" });
+  act(() => home.focus());
+  fireEvent.keyDown(home, { key: "ArrowRight" });
+  act(() => { vi.advanceTimersByTime(0); });
+  expect(document.activeElement).toBe(files);
+  expect(select).not.toHaveBeenCalled();
+  fireEvent.keyDown(files, { key });
+  expect(select.mock.calls).toEqual([["files"]]);
+});
+
+it("ContextInspector selects on mouse down without repeating the selection on click", () => {
+  const select = vi.fn();
+  const view = (id: string) =>
+    <ContextInspector tabs={inspectorTabs} activeTab={id} onSelectTab={select}>{id}</ContextInspector>;
+  const { rerender } = render(view("home"));
+  const files = screen.getByRole("tab", { name: "文件" });
+  fireEvent.mouseDown(files);
+  expect(select.mock.calls).toEqual([["files"]]);
+  rerender(view("files"));
+  fireEvent.mouseUp(files);
+  fireEvent.click(files);
+  expect(select.mock.calls).toEqual([["files"]]);
+});
+
 it("ContextInspector labels icon tabs, exposes the current panel and supports back and close", () => {
   const select = vi.fn();
   const actions: string[] = [];
   const props = {
-    tabs: [{ id: "home", label: "主页", icon: <svg /> }, { id: "files", label: "文件", icon: <svg />, badge: 3 }],
+    tabs: inspectorTabs,
     onSelectTab: select, onClose: () => actions.push("close"),
   };
   const { rerender } = render(<ContextInspector {...props} activeTab="home">首页</ContextInspector>);
@@ -190,6 +240,42 @@ it("ContextInspector labels icon tabs, exposes the current panel and supports ba
   fireEvent.click(button("返回 助手"));
   fireEvent.click(button("收起侧边栏"));
   expect(actions).toEqual(["back", "close"]);
+});
+
+describe("chatFontSizeForShortcut", () => {
+  const increase = { key: "=", ctrlKey: true, metaKey: false, altKey: false };
+
+  it("ignores composition in both native and React events", () => {
+    expect(chatFontSizeForShortcut({ ...increase, isComposing: true }, 13)).toBeUndefined();
+    expect(chatFontSizeForShortcut({ ...increase, nativeEvent: { isComposing: true } }, 13)).toBeUndefined();
+    render(<ChatPaneActions />);
+    expect(fireEvent.keyDown(button("聊天设置"), { ...increase, isComposing: true })).toBe(true);
+    expect(storage.has("hitch.chat.display")).toBe(false);
+  });
+
+  it("leaves editable fields, their descendants and the terminal alone", () => {
+    const { container } = render(<>
+      <input /><textarea /><select />
+      <div contentEditable="plaintext-only"><span /></div>
+      <div className="xterm"><span /></div>
+      <div contentEditable={false} />
+    </>);
+    for (const target of container.querySelectorAll("input, textarea, select, span")) {
+      expect(chatFontSizeForShortcut({ ...increase, target }, 13), target.outerHTML).toBeUndefined();
+    }
+    expect(chatFontSizeForShortcut({ ...increase, target: container.lastElementChild }, 13)).toBe(14);
+  });
+
+  it("requires one primary modifier and allows Shift only for zooming in", () => {
+    expect(chatFontSizeForShortcut({ ...increase, metaKey: true }, 15)).toBeUndefined();
+    expect(chatFontSizeForShortcut({ ...increase, ctrlKey: false }, 15)).toBeUndefined();
+    for (const key of ["-", "0"]) {
+      expect(chatFontSizeForShortcut({ ...increase, key, shiftKey: true }, 15)).toBeUndefined();
+    }
+    for (const key of ["=", "+"]) {
+      expect(chatFontSizeForShortcut({ ...increase, key, shiftKey: true }, 15)).toBe(16);
+    }
+  });
 });
 
 describe("ChatPaneActions", () => {
@@ -247,6 +333,17 @@ describe("ChatPaneActions", () => {
     fireEvent.click(button("聊天设置"));
     expect(screen.getByText("11 px")).toBeTruthy();
     expect(width("全宽").getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("uses the shared hairline minus and cancels pending focus restoration on unmount", () => {
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame"] });
+    const { unmount } = render(<ChatPaneActions />);
+    fireEvent.click(button("聊天设置"));
+    expect.soft(item(/减小字体大小/).querySelector("svg")?.style.strokeWidth).toBe("1.35");
+    fireEvent.pointerDown(document.body);
+    expect(vi.getTimerCount()).toBe(1);
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("handles focused shortcuts, Escape and outside dismissal with focus return", () => {
