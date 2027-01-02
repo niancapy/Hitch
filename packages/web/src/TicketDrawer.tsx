@@ -169,7 +169,7 @@ export function TicketDrawer({ gateway, ticket, rooms, onClose }: Context & { ro
   async function write({ method, fields }: Mutation) {
     if (locked || client.state !== "connected" ||
       (held && method !== "ticket.cancel" && (method !== "ticket.hold_set" || roomHold))) return;
-    const intent = JSON.stringify([method, fields]);
+    const intent = JSON.stringify([method, fields, method === "ticket.review" && [reviewId, ticket.rework_count]]);
     // A push may have advanced the revision before a lost RPC receipt. Replay the original CAS.
     const attempt = unconfirmed.current?.intent === intent ? unconfirmed.current :
       { intent, expected_revision: ticket.revision, request_id: requestId() };

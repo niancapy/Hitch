@@ -5743,3 +5743,53 @@ it("Tickets never applies review findings to a different pending review after sy
   await click("打回返工");
   expect(screen.getByLabelText<HTMLTextAreaElement>("返工意见").value).toBe("");
 });
+
+it("Tickets keeps Room Worker decisions when a responding owner is missing from the cached host list", async () => {
+  const row = { ...ticket, host_node_id: "peer", group_id: "r", ticket_id: "check", linked_parent_thread_id: "t",
+    status: "in_progress", linked_run_id: "run", linked_orch_task_id: "worker" } as const;
+  await mountRooms({ ...ticketData(row), "group.goal_get": goal, "group.task_list": [checklist] });
+  await click("打开群聊 校对组");
+  await click("目标");
+  const item = screen.getByRole("article", { name: "发布校验" });
+  expect(item.textContent).toMatch(/产物 · bundle.*待审批/);
+  expect(within(item).getByRole<HTMLButtonElement>("button", { name: "更新任务" }).disabled).toBe(true);
+});
+
+it("Tickets keeps native Room rows if only the supplemental Worker query fails", async () => {
+  const row = { ...ticket, group_id: "r", linked_parent_thread_id: "t", status: "in_progress", linked_run_id: "run" } as const;
+  await mountRooms({ ...ticketData(row), "group.goal_get": goal,
+    "group.task_list": Object.assign(new Error("unavailable"), { code: 408 }) });
+  await click("打开群聊 校对组");
+  await click("目标");
+  expect(screen.getByRole("article", { name: "发布校验" }).textContent).toContain("先构建");
+  expect(screen.getByRole("status").textContent).toContain("Worker");
+});
+
+it("Tickets never removes an existing invalid command implicitly when saving unrelated edits", async () => {
+  const { calls } = await openTicket({ ...ticket, verify_commands: ["   ", ""] }, { "ticket.update": ticket });
+  await click("编辑工单");
+  typeIn("标题", "只改标题");
+  await click("保存修改");
+  expect(calls.find(c => c.method === "ticket.update")?.params).toEqual({ ...ticketBase, title: "只改标题" });
+});
+
+it("Tickets starts a separate request for identical findings in a new review round after a lost receipt", async () => {
+  const review = { review_id: "first", verdict: "pending", round: 1, reviewer_id: "local", reviewer_node_id: "local" };
+  const { calls, replies, push } = await openTicket(reviewTicket, { "ticket.get": { ...ticketDetail(reviewTicket), reviews: [review] },
+    "ticket.review": Object.assign(new Error("timeout"), { code: 408 }) });
+  async function reject() {
+    await click("打回返工");
+    typeIn("返工意见", "相同意见");
+    await click("确认打回");
+  }
+  await reject();
+  const snapshot = { ...reviewTicket, revision: 10, host_seq: 15, rework_count: 2 };
+  replies["ticket.get"] = { ...ticketDetail(snapshot), reviews: [{ ...review, review_id: "second", round: 2 }] };
+  await act(async () => push("event.ticket_updated", { ...snapshot, snapshot, event: {} }));
+  await click("刷新同步");
+  await click("返回");
+  await reject();
+  const reviews = calls.filter(c => c.method === "ticket.review").map(c => c.params as { request_id: string });
+  expect(reviews[1]).toMatchObject({ expected_revision: 10, findings_md: "相同意见", request_id: uuid });
+  expect(reviews[1]?.request_id).not.toBe(reviews[0]?.request_id);
+});

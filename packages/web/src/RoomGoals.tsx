@@ -39,15 +39,23 @@ export function RoomGoals({ gateway, room, onOpenTicket }: {
     if (board.status === "rejected" && !(rows?.length && [404, 408].includes(board.reason?.code))) throw board.reason;
     const goal = board.status === "fulfilled" ? board.value : undefined;
     // Only the compatibility projection includes pending Worker questions and live deliveries.
-    const linked = rows?.some(t => t.linked_run_id && gateway.ticketOnline(t.host_node_id));
-    const projection = !rows || (linked && goal) ? await client.groupTaskList({ group_id }) : [];
+    let projection: RoomGoalTask[] = [];
+    let workerError = "";
+    if (!rows || (goal && rows.some(t => t.linked_run_id))) {
+      try {
+        projection = await client.groupTaskList({ group_id });
+      } catch (cause) {
+        if (!rows) throw cause;
+        workerError = "未能核对 Worker 待审批与交付状态 · " + String(cause);
+      }
+    }
     const workers = new Map(projection.filter(t => t.linked_run_id && t.group_id === group_id).map(t => [t.task_id, t]));
     const tasks = rows ? rows.map(row => {
       const worker = workers.get(row.ticket_id);
       return asTask(row, group_id, worker?.linked_run_id === row.linked_run_id ? worker : undefined);
     }) : projection;
     if ((goal && goal.group_id !== group_id) || tasks.some(t => t.group_id !== group_id)) throw new Error("群目标或任务归属不匹配");
-    return { goal, tasks, tickets: new Map(rows?.map(t => [t.ticket_id, t])) };
+    return { goal, tasks, workerError, tickets: new Map(rows?.map(t => [t.ticket_id, t])) };
   }, revision);
   const { goal, tasks = [] } = data ?? {};
   const byId = new Map(tasks.map(t => [t.task_id, t]));
@@ -91,8 +99,9 @@ export function RoomGoals({ gateway, room, onOpenTicket }: {
 
   return <>
     {feedback(reset, stale)}
+    {data?.workerError && <div role="status">{data.workerError}<Button onClick={() => reload()}>刷新任务</Button></div>}
     {offline && <div className="row"><small>宿主离线 · 只读镜像</small>
-      <Button onClick={() => reload()}>刷新任务</Button></div>}
+      {!data?.workerError && <Button onClick={() => reload()}>刷新任务</Button>}</div>}
     {editing ? <form className="bot-form" onSubmit={e => { e.preventDefault(); saveTask(e.currentTarget); }}>
       <h3>{task ? "更新任务" : "新建任务"}</h3>
       <fieldset disabled={saving}>

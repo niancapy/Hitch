@@ -83,7 +83,9 @@ export function ticketFields(values: FormData, original?: TicketRecord) {
     description_md: unchanged(String(values.get("description")), original?.description_md),
     acceptance_md: unchanged(String(values.get("acceptance")), original?.acceptance_md),
     priority: values.get("priority") as TicketPriority,
-    verify_commands: original ? values.getAll("verify").map((v, i) => unchanged(String(v), original.verify_commands[i])).filter(v => v.trim())
+    verify_commands: original ? values.getAll("verify")
+      .map((v, i) => unchanged(String(v), original.verify_commands[i]))
+      .filter((v, i) => v === original.verify_commands[i] || v.trim())
       : String(values.get("verify")).split("\n").map(c => c.trim()).filter(Boolean),
     require_heterogeneous_review: values.has("heterogeneous"),
   };
