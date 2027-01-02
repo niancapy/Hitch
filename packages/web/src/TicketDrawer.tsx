@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { RoomRecord, RpcContract, RunArtifact, TicketEventRecord, TicketGetResult, TicketRecord } from "@hitch/protocol";
 import { Button, Input, ProposalCard, Sheet, Textarea } from "@hitch/ui-core";
 import type { Gateway } from "./Bots";
@@ -13,7 +13,7 @@ type Context = { ticket: TicketRecord; gateway: Gateway };
 type Write = Extract<RpcContract, { result: TicketRecord; params: { expected_revision: number } }>;
 type Mutation<T extends Write = Write> = T extends Write ?
   { method: T["method"]; fields: Omit<T["params"], "request_id" | keyof ReturnType<typeof ticketScope>> } : never;
-const forms = { 编辑工单: "保存修改", 评论: "发送评论", 标记阻塞: "确认阻塞", 打回返工: "确认打回", 转单: "确认转单", 提交验收: "确认提交" };
+const forms = { 编辑工单: "保存修改", 评论: "发送评论", 标记阻塞: "确认阻塞", 打回返工: "确认打回", 指派: "确认指派", 转单: "确认转单", 提交验收: "确认提交" };
 type Action = keyof typeof forms;
 
 function TicketTimeline({ ticket, gateway }: Context) {
@@ -44,9 +44,10 @@ function TicketTimeline({ ticket, gateway }: Context) {
   }
   useEffect(() => {
     if (ticketsReady) void load(0);
+    else setLoading(false);
     return () => { version.current++; };
   }, [client, ticket.revision, ticketSync, reconnectEpoch, ticketsReady]);
-  return <section aria-label="事件时间线" className="ticket-events">
+  return <section aria-label="事件时间线" className="ticket-events" aria-busy={loading}>
     <h3>事件时间线</h3>
     {events.map(e => {
       const payload = e.payload;
@@ -62,7 +63,7 @@ function TicketTimeline({ ticket, gateway }: Context) {
   </section>;
 }
 
-function TicketLinks({ ticket, gateway }: Context) {
+function TicketLinks({ ticket, gateway, onPendingChange }: Context & { onPendingChange: (pending: boolean) => void }) {
   const { linked_run_id, linked_parent_thread_id, latest_artifact_id, host_node_id, ticket_id } = ticket;
   const [view, setView] = useState<"WorkerRun" | "Delivery" | "Artifact">();
   const [artifact, setArtifact] = useState<RunArtifact>();
@@ -70,7 +71,7 @@ function TicketLinks({ ticket, gateway }: Context) {
   const { client, reconnectEpoch, nodes } = gateway;
   const online = gateway.ticketOnline(host_node_id);
   useEffect(() => {
-    if (view !== "Artifact" || !latest_artifact_id) return;
+    if (view !== "Artifact" || !latest_artifact_id || !online) return;
     let current = true;
     setError("");
     setArtifact(undefined);
@@ -83,7 +84,7 @@ function TicketLinks({ ticket, gateway }: Context) {
       setArtifact(match);
     }).catch(cause => { if (current) setError(String(cause)); });
     return () => { current = false; };
-  }, [client, reconnectEpoch, view, latest_artifact_id, ticket_id, host_node_id, linked_parent_thread_id]);
+  }, [client, reconnectEpoch, online, view, latest_artifact_id, ticket_id, host_node_id, linked_parent_thread_id]);
   const run = linked_run_id && linked_parent_thread_id;
   if (!linked_run_id && !latest_artifact_id) return null;
   return <section>
@@ -97,8 +98,10 @@ function TicketLinks({ ticket, gateway }: Context) {
     {linked_run_id && <small>{ticket.linked_orch_task_id} · {linked_run_id}</small>}
     {linked_run_id && linked_parent_thread_id && <SubtaskPanel key={linked_run_id}
       client={client} parentId={linked_parent_thread_id} host={host_node_id} remote={host_node_id !== gateway.local?.node_id}
+      onPendingChange={onPendingChange} onWriteError={message => gateway.setError("#" + ticket.display_seq + " 子任务审批 · " + message)}
       nodes={nodes} ready={online} epoch={reconnectEpoch} linked={{ run: linked_run_id, view }} />}
-    {view === "Artifact" && <p>{latest_artifact_id} · {error || (artifact && (artifact.file_name + " · " + artifact.byte_size + " B"))}</p>}
+    {view === "Artifact" && latest_artifact_id && <p>{latest_artifact_id} · {!online ? "宿主离线，暂时无法查看产物。" :
+      error || (artifact && (artifact.file_name + " · " + artifact.byte_size + " B"))}</p>}
   </section>;
 }
 
@@ -112,7 +115,8 @@ export function TicketDrawer({ gateway, ticket, rooms, onClose }: Context & { ro
   const [error, setError] = useState("");
   const [readError, setReadError] = useState("");
   const [conflict, setConflict] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const [pendingWrites, setPendingWrites] = useState(0);
+  const saving = pendingWrites > 0;
   const [loading, setLoading] = useState(true);
   const version = useRef(0);
   const online = gateway.ticketOnline(host_node_id);
@@ -123,12 +127,20 @@ export function TicketDrawer({ gateway, ticket, rooms, onClose }: Context & { ro
   const paused = budget?.paused;
   const held = paused || roomHold;
   const receipt = ticket.latest_verify_receipt;
-  const proposal = gateway.ticketProposals.find(p => p.kind === "decision_gate" && p.proposal_id === active_proposal_id);
+  const proposal = host_node_id === local?.node_id ?
+    gateway.ticketProposals.find(p => p.kind === "decision_gate" && p.proposal_id === active_proposal_id) : undefined;
+  const visibleProposal = useRef<string>(undefined);
+  useLayoutEffect(() => {
+    visibleProposal.current = proposal?.proposal_id;
+    return () => { visibleProposal.current = undefined; };
+  }, [proposal?.proposal_id]);
   const reviewId = detail?.reviews.find(r => r.verdict === "pending")?.review_id;
   const differentReview = draft?.action === "打回返工" &&
     (reviewId !== draft.reviewId || !inTicketInbox(ticket, local?.node_id) || status !== "in_review" ||
      ticket.rework_count !== draft.original.rework_count);
-  const stale = conflict || differentReview || (draft && draft.revision !== ticket.revision);
+  const canAssign = status === "blocked" && !ticket.claimed_by_id && block_kind !== "rework_exhausted" && !active_proposal_id;
+  const assignmentChanged = draft?.action === "指派" && !canAssign;
+  const stale = conflict || differentReview || assignmentChanged || (draft && draft.revision !== ticket.revision);
   const locked = !online || loading || saving || !!readError || !!stale;
   const ended = status === "done" || status === "cancelled";
   const executor = ticket.assignee_kind === "human" && ticket.assignee_id === local?.node_id && ticket.assignee_node_id === local.node_id;
@@ -163,8 +175,13 @@ export function TicketDrawer({ gateway, ticket, rooms, onClose }: Context & { ro
   }
   useEffect(() => {
     if (ticketsReady) void refresh();
+    else setLoading(false);
     return () => { version.current++; };
   }, [client, ticketsReady, ticketSync, ticket.revision, root?.revision, reconnectEpoch, online]);
+
+  function onPendingChange(pending: boolean) {
+    setPendingWrites(count => pending ? count + 1 : count - 1);
+  }
 
   async function write({ method, fields }: Mutation) {
     if (locked || client.state !== "connected" ||
@@ -173,7 +190,7 @@ export function TicketDrawer({ gateway, ticket, rooms, onClose }: Context & { ro
     // A push may have advanced the revision before a lost RPC receipt. Replay the original CAS.
     const attempt = unconfirmed.current?.intent === intent ? unconfirmed.current :
       { intent, expected_revision: ticket.revision, request_id: requestId() };
-    setSaving(true);
+    onPendingChange(true);
     setError("");
     try {
       await gateway.requireTicketHost(host_node_id);
@@ -191,7 +208,7 @@ export function TicketDrawer({ gateway, ticket, rooms, onClose }: Context & { ro
       }
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setSaving(false);
+      onPendingChange(false);
     }
   }
 
@@ -218,14 +235,16 @@ export function TicketDrawer({ gateway, ticket, rooms, onClose }: Context & { ro
         if (note) return write({ method: "ticket.review", fields: { verdict: "rejected", findings_md: note,
           p0_count: Number(data.get("p0")), p1_count: Number(data.get("p1")) } });
         break;
+      case "指派":
       case "转单":
       case "提交验收": {
         try {
           const target = readActor(data, gateway, room);
           if (!target) break;
-          return draft.action === "转单" ?
-            write({ method: "ticket.transfer", fields: { assignee_kind: target.kind, assignee_id: target.id, assignee_node_id: target.node } }) :
-            write({ method: "ticket.submit_review", fields: { reviewer_kind: target.kind, reviewer_id: target.id, reviewer_node_id: target.node } });
+          if (draft.action === "提交验收") return write({ method: "ticket.submit_review",
+            fields: { reviewer_kind: target.kind, reviewer_id: target.id, reviewer_node_id: target.node } });
+          return write({ method: draft.action === "指派" ? "ticket.assign" : "ticket.transfer",
+            fields: { assignee_kind: target.kind, assignee_id: target.id, assignee_node_id: target.node } });
         } catch (cause) { return setError(String(cause)); }
       }
     }
@@ -271,15 +290,28 @@ export function TicketDrawer({ gateway, ticket, rooms, onClose }: Context & { ro
         {detail?.reviews.map(r => <div key={r.review_id}>第 {r.round} 轮 · {r.verdict} · P0 {r.p0_count} / P1 {r.p1_count}
           {r.findings_md && <p>{r.findings_md}</p>}</div>)}
       </section>
-      {active_proposal_id && (proposal && host_node_id === local?.node_id ?
-        <ProposalCard key={proposal.proposal_id} item={proposal} busy={locked || held} onResolve={gateway.resolveProposal} /> :
+      {active_proposal_id && (proposal ?
+        <ProposalCard key={proposal.proposal_id} item={proposal} busy={locked || held} onResolve={async params => {
+          onPendingChange(true);
+          try {
+            await gateway.resolveProposal(params);
+          } catch (cause) {
+            if (visibleProposal.current !== params.proposal_id) {
+              gateway.setError("#" + ticket.display_seq + " 工单审批 · " + (cause instanceof Error ? cause.message : String(cause)));
+            }
+            throw cause;
+          } finally {
+            onPendingChange(false);
+          }
+        }} /> :
         <p>等待宿主审批 · {active_proposal_id}</p>)}
-      <TicketLinks gateway={gateway} ticket={ticket} />
+      <TicketLinks gateway={gateway} ticket={ticket} onPendingChange={onPendingChange} />
       {saving && <small role="status">等待宿主确认…</small>}
       {!online && ticketsReady && !error && !readError && !stale &&
         <Button disabled={loading} onClick={() => refresh(true)}>刷新同步</Button>}
       {(readError || error || stale) && <div role="alert" className="row flex-wrap">
-        {differentReview ? "验收轮次或验收人已变化。请保留需要的意见，返回后重新审阅。" :
+        {assignmentChanged ? "工单状态已变化，无法继续指派。请返回查看最新状态。" :
+          differentReview ? "验收轮次或验收人已变化。请保留需要的意见，返回后重新审阅。" :
           stale && (draft ? "版本冲突或宿主未放行，草稿已保留。请刷新后核对修改。" : "版本冲突或宿主未放行，请刷新后重试。")}
         {readError || error}
         <Button disabled={saving || loading || !ticketsReady} onClick={() => refresh(true)}>刷新同步</Button>
@@ -288,7 +320,7 @@ export function TicketDrawer({ gateway, ticket, rooms, onClose }: Context & { ro
         <h3>{draft.action}</h3>
         <fieldset disabled={saving || !online}>
           {draft.action === "编辑工单" ? <TicketFields ticket={draft.original} /> :
-            draft.action === "转单" || draft.action === "提交验收" ?
+            draft.action === "指派" || draft.action === "转单" || draft.action === "提交验收" ?
               <TicketActor gateway={gateway} room={room} reviewer={draft.action === "提交验收"} exclude={ticket.assignee_id} /> :
               <label>{draft.action === "评论" ? "评论内容" : draft.action === "标记阻塞" ? "阻塞原因" : "返工意见"}
                 <Textarea required name="note" rows={3} />
@@ -316,9 +348,10 @@ export function TicketDrawer({ gateway, ticket, rooms, onClose }: Context & { ro
             <Button className="primary" onClick={() => write({ method: "ticket.review", fields: { verdict: "approved" } })}>验收通过</Button>
             {begin("打回返工")}
           </>}
+          {canAssign && begin("指派")}
           {canWork && status !== "blocked" && begin("转单")}
           {!ended && status !== "in_review" && !active_proposal_id && begin("编辑工单")}
-          {canWork && !executor && <Button onClick={() => write({ method: "ticket.close", fields: {} })}>关闭工单</Button>}
+          {canWork && !executor && block_kind !== "deps" && <Button onClick={() => write({ method: "ticket.close", fields: {} })}>关闭工单</Button>}
           {!linked_run_id && (status === "done" || block_kind === "manual") &&
             <Button onClick={() => write({ method: "ticket.reopen", fields: {} })}>重开</Button>}
         </fieldset>

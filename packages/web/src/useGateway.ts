@@ -2313,7 +2313,10 @@ export function useGateway(
   }
 
   useEffect(() => {
-    if (!ticketsReady) return;
+    if (!ticketsReady) {
+      setLoadingTickets(false);
+      return;
+    }
     const version = ++ticketVersion.current;
     const overlay = new Map<string, TicketRecord>();
     ticketOverlay.current = overlay;

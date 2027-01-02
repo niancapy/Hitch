@@ -30,9 +30,10 @@ export function RoomGoals({ gateway, room, onOpenTicket }: {
   const [clearing, setClearing] = useState<number>();
   const [editing, setEditing] = useState<RoomGoalTask | "new">();
   const [limit, setLimit] = useState(30);
+  const [refreshing, setRefreshing] = useState(false);
   const roomTickets = gateway.tickets.filter(t => t.group_id === group_id);
   const revision = JSON.stringify([gateway.ticketSync, ...roomTickets.map(t => [t.ticket_id, t.revision])]);
-  const { data, disabled, saving, write, feedback, idFor, reload } = usePlanning(gateway, !room.deleted, room, async () => {
+  const { data, disabled, busy, saving, write, feedback, idFor, reload } = usePlanning(gateway, !room.deleted, room, async () => {
     const [board, page] = await Promise.allSettled([client.groupGoalGet({ group_id }), readTickets(client, { group_id })]);
     if (page.status === "rejected" && page.reason?.code !== -32601) throw page.reason;
     const rows = page.status === "fulfilled" ? page.value.rows : undefined;
@@ -64,9 +65,22 @@ export function RoomGoals({ gateway, room, onOpenTicket }: {
     || (task && task.revision !== byId.get(task.task_id)?.revision);
   const host = data?.tickets.values().next().value?.host_node_id ?? roomTickets[0]?.host_node_id;
   const offline = host !== undefined && (!goal || !gateway.ticketOnline(host));
-  const locked = disabled || !!stale || offline;
+  const locked = disabled || refreshing || !!stale || offline;
   const tasksLocked = locked || !!draft || clearing !== undefined;
   const reset = () => { setDraft(undefined); setClearing(undefined); setEditing(undefined); };
+
+  async function refreshRoom() {
+    if (busy || refreshing) return;
+    setRefreshing(true);
+    try {
+      if (host && host !== gateway.local?.node_id) await gateway.refreshHosts();
+      await reload();
+    } catch (cause) {
+      gateway.setError(String(cause));
+    } finally {
+      setRefreshing(false);
+    }
+  }
 
   function saveGoal() {
     if (!draft || locked) return;
@@ -99,9 +113,11 @@ export function RoomGoals({ gateway, room, onOpenTicket }: {
 
   return <>
     {feedback(reset, stale)}
-    {data?.workerError && <div role="status">{data.workerError}<Button onClick={() => reload()}>刷新任务</Button></div>}
-    {offline && <div className="row"><small>宿主离线 · 只读镜像</small>
-      {!data?.workerError && <Button onClick={() => reload()}>刷新任务</Button>}</div>}
+    {(data?.workerError || offline) && <div className="row">
+      {data?.workerError && <span role="status">{data.workerError}</span>}
+      {offline && <small>宿主离线 · 只读镜像</small>}
+      <Button disabled={busy || refreshing} onClick={refreshRoom}>刷新任务</Button>
+    </div>}
     {editing ? <form className="bot-form" onSubmit={e => { e.preventDefault(); saveTask(e.currentTarget); }}>
       <h3>{task ? "更新任务" : "新建任务"}</h3>
       <fieldset disabled={saving}>

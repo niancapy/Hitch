@@ -78,7 +78,8 @@ function Delivery({ value, device }: { value: WorkerDelivery; device: string }) 
   </div>;
 }
 
-export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epoch, onOpenDevice, onWaiting, linked }: {
+export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epoch, onOpenDevice, onWaiting,
+  onPendingChange, onWriteError, linked }: {
   client: HitchRpcClient;
   parentId: string;
   host: string;
@@ -88,6 +89,8 @@ export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epo
   epoch: number;
   onOpenDevice?: (id: string) => void;
   onWaiting?: (count: number) => void;
+  onPendingChange?: (pending: boolean) => void;
+  onWriteError?: (message: string) => void;
   linked?: { run: string; view?: "WorkerRun" | "Delivery" | "Artifact" };
 }) {
   const [snapshot, setSnapshot] = useState<OrchestratorSnapshot>();
@@ -172,6 +175,7 @@ export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epo
   async function submit(key: string, action: () => Promise<boolean>) {
     if (locked || pending.includes(key)) return false;
     const current = connection.current;
+    onPendingChange?.(true);
     setPending(keys => [...keys, key]);
     setFeedback(undefined);
     try {
@@ -179,8 +183,10 @@ export function SubtaskPanel({ client, parentId, host, remote, nodes, ready, epo
       return true;
     } catch (error) {
       if (current === connection.current) setFeedback({ message: failure(error), gate: gateKey });
+      else onWriteError?.(failure(error));
       return false;
     } finally {
+      onPendingChange?.(false);
       setPending(keys => keys.filter(item => item !== key));
       if (current === connection.current && client.state === "connected") void refresh();
     }
