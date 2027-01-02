@@ -1239,3 +1239,26 @@ it("sends owner inspector requests with local omissions and explicit remote targ
   for (const [i, { id }] of first.sent.entries()) first.receive({ id, result: results[i] });
   await expect(Promise.all(requests)).resolves.toEqual(results);
 });
+
+it("preserves ticket routing, CAS and the two ticket notifications", async () => {
+  const socket = new Socket();
+  const onTicketUpdated = vi.fn(), onTicketResync = vi.fn();
+  const client = new HitchRpcClient("ws://test/ws", { socketFactory: () => socket, onTicketUpdated, onTicketResync });
+  client.connect();
+  socket.onopen!();
+  const create = { request_id: "a", title: "Ship" };
+  const claim = { request_id: "b", ticket_id: "t", expected_revision: 2, host_node_id: "lab" };
+  const sync = { host_node_id: "lab", after_host_seq: 3, limit: 20 };
+  const pending = [client.ticketCreate(create), client.ticketClaim(claim), client.ticketSyncSince(sync)];
+  expect(socket.sent.map(({ method, params }) => [method, params])).toEqual([
+    ["ticket.create", create], ["ticket.claim", claim], ["ticket.sync_since", sync],
+  ]);
+  for (const { id } of socket.sent) socket.receive({ id, result: {} });
+  await Promise.all(pending);
+  const change = { host_node_id: "lab", ticket_id: "t", revision: 3, host_seq: 4 };
+  socket.receive({ method: "event.ticket_updated", params: change });
+  socket.receive({ method: "event.ticket_resync", params: {} });
+  expect(onTicketUpdated).toHaveBeenCalledWith(change);
+  expect(onTicketResync).toHaveBeenCalledOnce();
+  client.disconnect();
+});

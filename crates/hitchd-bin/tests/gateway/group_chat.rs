@@ -1087,7 +1087,7 @@ async fn rooms_v16_upgrade_keeps_history_and_cursor_on_reopen() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
             .unwrap(),
-        18
+        19
     );
     let row = db.query_row(
         "SELECT description,reply_mode,max_root_turns,paused,message_kind,seq,body_md,c.message_id
@@ -1653,6 +1653,15 @@ async fn p4_task_feedback_is_a_projection_not_a_second_dispatch() {
     let add = json!({"group_id":id,"title":"Review","linked_task_id":"t","linked_run_id":"r","expected_revision":0,"request_id":request()});
     let t = rpc(&mut ws, "group.task_add", add.clone()).await;
     assert_eq!(t["status"], "dispatched");
+    assert_eq!(
+        db.query_row(
+            "SELECT status FROM tickets WHERE ticket_id=? AND group_id=?",
+            rusqlite::params![t["task_id"].as_str(), id.as_str()],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "in_progress"
+    );
     assert_eq!(t["artifact_id"], "a");
     assert_eq!(t["gate_pending"], true);
     assert!(!t.to_string().contains("private text"));
@@ -1680,6 +1689,15 @@ async fn p4_task_feedback_is_a_projection_not_a_second_dispatch() {
         assert_eq!(page[0]["gate_pending"], false);
         assert!(!page.to_string().contains("private text"));
     }
+    assert_eq!(
+        db.query_row(
+            "SELECT count(DISTINCT host_seq) FROM ticket_events",
+            [],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        5
+    );
     assert_eq!(
         db.query_row("SELECT count(*) FROM orchestration_tasks", [], |r| r
             .get::<_, u32>(0))

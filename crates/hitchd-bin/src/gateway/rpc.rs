@@ -300,6 +300,24 @@ impl GatewayState {
         }
         let profiles = WorkerProfileRegistry::new(self.hub.storage.clone());
         match call {
+            RpcCall::TicketList(_)
+            | RpcCall::TicketGet(_)
+            | RpcCall::TicketEvents(_)
+            | RpcCall::TicketSyncSince(_)
+            | RpcCall::TicketCreate(_)
+            | RpcCall::TicketUpdate(_)
+            | RpcCall::TicketAssign(_)
+            | RpcCall::TicketClaim(_)
+            | RpcCall::TicketStart(_)
+            | RpcCall::TicketComment(_)
+            | RpcCall::TicketBlock(_)
+            | RpcCall::TicketSubmitReview(_)
+            | RpcCall::TicketReview(_)
+            | RpcCall::TicketTransfer(_)
+            | RpcCall::TicketClose(_)
+            | RpcCall::TicketReopen(_)
+            | RpcCall::TicketCancel(_)
+            | RpcCall::TicketHoldSet(_) => Err(error(-32601, "ticket RPC not implemented yet")),
             RpcCall::GroupCreate(_)
             | RpcCall::GroupGet(_)
             | RpcCall::GroupUpdate(_)

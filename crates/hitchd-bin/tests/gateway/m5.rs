@@ -3008,6 +3008,11 @@ async fn pty_remove_and_thread_delete_reject_valid_bot_dispatch() {
             json!({"name":"illegal","target_node_id":node}),
         ),
         rpc("bot.update", json!({"bot":"bot","name":"illegal"})),
+        rpc("ticket.list", json!({})),
+        rpc(
+            "ticket.create",
+            json!({"title":"blocked","request_id":"00000000-0000-4000-8000-000000000001"}),
+        ),
         rpc("group.goal_get", json!({"group_id":"g"})),
         rpc("group.task_list", json!({"group_id":"g"})),
         rpc("bot.routine_list", json!({"bot":"bot"})),

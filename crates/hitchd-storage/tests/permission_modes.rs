@@ -49,7 +49,7 @@ fn v12_preserves_threads_and_dependents_and_drops_board() -> hitchd_storage::Res
     let db = Connection::open(dir.path().join("state.sqlite"))?;
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
-        18
+        19
     );
     assert!(!db.table_exists(None, "board_comments")?);
     assert!(!db.table_exists(None, "board_issues")?);

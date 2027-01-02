@@ -37,7 +37,7 @@ fn migration_0005_upgrades_v4_idempotently_and_preserves_legacy_bots() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        18
+        19
     );
     let idx_count: i64 = db
         .query_row(
@@ -391,7 +391,7 @@ fn v8_to_v9_idempotent_upgrade_and_bot_device_bindings_crud() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        18
+        19
     );
     let (primary_project_id, bot_kind): (Option<String>, String) = db
         .query_row(
@@ -497,7 +497,7 @@ fn v15_bot_upgrade_preserves_legacy_and_enforces_active_host_handles() {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
                 .unwrap(),
-            18
+            19
         );
     }
     assert!(

@@ -121,16 +121,23 @@ fn upgrade_v2_preserves_costs_and_replays_migration_safely() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        18
+        19
     );
     db.execute_batch(include_str!("../migrations/0003_m4_orchestrator_arena.sql"))
         .unwrap();
     db.execute_batch(
         "DROP TRIGGER routine_start;
          DROP INDEX routine_terminal;
-         DROP TRIGGER room_task_feedback;
+         DROP TRIGGER ticket_orchestration_feedback;
+         DROP TRIGGER ticket_patch_ack;
+         DROP TABLE ticket_wakeups;
+         DROP TABLE ticket_sync_cursors;
+         DROP TABLE ticket_requests;
+         DROP TABLE ticket_root_budgets;
+         DROP TABLE ticket_reviews;
+         DROP TABLE ticket_events;
          DROP INDEX room_creator;
-         DROP TABLE room_goal_tasks;
+         DROP TABLE tickets;
          DROP TABLE room_goals;
          DROP TABLE bot_routine_runs;
          DROP TABLE bot_routines;
@@ -174,7 +181,7 @@ fn upgrade_v2_preserves_costs_and_replays_migration_safely() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        18
+        19
     );
 }
 

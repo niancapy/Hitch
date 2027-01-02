@@ -90,7 +90,20 @@ applies_to:
 
 ## 群目标与任务
 
-[迁移 0018](../../../crates/hitchd-storage/migrations/0018_goals_and_routines.sql) 随存储升级事务提交。群创建节点独占目标和任务。网关从群创建操作的 actor 定位宿主，找不到创建记录时拒绝写入。已认证的配对主人可以经 Mesh 操作，接收节点重新核对来源、群墓碑与归属，拒绝再次转发。目标、任务和例程均不进入 Bot 能力白名单。关闭 Bot 后 RPC 返回 `-32004`，历史保留。
+[迁移 0018](../../../crates/hitchd-storage/migrations/0018_goals_and_routines.sql) 随存储升级事务提交。群创建节点独占目标和群内任务。网关从群创建操作的 actor 定位宿主，找不到创建记录时拒绝写入。已认证的配对主人可以经 Mesh 操作，接收节点重新核对来源、群墓碑与归属，拒绝再次转发。目标、任务和例程均不进入 Bot 能力白名单。关闭 Bot 后群与例程 RPC 返回 `-32004`，历史保留。[原生工单内核](m4-orchestrator.md#工单内核阶段-1)独立可用。
+
+[迁移 0019](../../../crates/hitchd-storage/migrations/0019_tickets.sql) 在同一事务将 `room_goal_tasks` 吸收到 `tickets`，建立预算与创建事件后删除旧表。宿主按创建操作定位，缺少创建记录的历史行保留空宿主并禁止写入。白板仍使用 `room_goals`。`group.task_*` 沿用原请求回执和控制权检查，写操作调用工单内核，只读投影回旧格式。
+
+| 旧任务 | 工单 | 兼容投影 |
+| --- | --- | --- |
+| blocked | blocked(deps) | 非 failure 阻塞投影为 blocked |
+| ready | open | ready |
+| dispatched | in_progress | claimed、in_progress、in_review、rework 均投影为 dispatched |
+| succeeded | done | succeeded |
+| failed | blocked(failure) | failed |
+| cancelled | cancelled | cancelled |
+
+`ticket_orchestration_feedback` 跟随控制线程与编排任务的稳定绑定，`ticket_dep_unblock` 仅解除依赖阻塞。两者与事件序号同事务提交。关联时向线程空闲的 `issue_id` 写入工单 ID，沿用 Trace 反查。共享父线程保留第一次关联。补丁交付需核对原始元数据，保留工作树期间延后写入产物的 `issue_id`，确认清理后补写。
 
 - [目标](../../../crates/hitchd-bin/src/gateway/planning/goals.rs) 由 `group.goal_get/set/clear` 读写。初始版本为 0。清除保留空正文和递增版本。修改必须提交当前 `expected_revision`，冲突返回 409。用 `hitch room goal show Team` 读取，首次写入可用 `hitch group goal set Team --expected-revision 0 --file -`。
 - `group.task_list/add/assign/update/cancel` 按群隔离。新增按版本 0 创建，后续版本按任务独立递增。分配时验证活跃成员、Bot 和宿主。成员退出后仍可取消未派发任务。依赖只接受同群现有任务，拒绝重复和环。前置全部成功才解除阻塞。用 `hitch room task add Team --title Test --deps ID` 新建，更新时用 `--deps -` 清空依赖。
