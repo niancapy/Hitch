@@ -1,0 +1,123 @@
+.context-inspector {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  font-size: 13px;
+}
+
+.context-inspector-header,
+.context-inspector-back {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 6px;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.context-inspector-header {
+  height: 36px;
+  background: var(--bg-sidebar);
+}
+
+.context-inspector-header [role="tablist"] {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 2px;
+  height: 100%;
+  padding: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  border: 0;
+  background: inherit;
+}
+
+.context-inspector-header button,
+.context-inspector-back button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  height: 28px;
+  min-width: 28px;
+  padding-inline: 6px;
+  gap: 5px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  outline-offset: -2px;
+}
+
+.context-inspector-header button:hover,
+.context-inspector-back button:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.context-inspector-header [aria-selected="true"] {
+  max-width: 100%;
+  background: var(--bg-active);
+  color: var(--text-primary);
+  border-radius: var(--radius-md);
+}
+
+.context-inspector-badge {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.context-inspector-back {
+  height: 44px;
+}
+
+.context-inspector-back strong {
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.context-inspector > .context-inspector-content {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 12px;
+  outline-offset: -2px;
+}
+
+.inspector-group {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.context-inspector .inspector-group > h2 {
+  margin: 0 12px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.inspector-card {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.inspector-row, .inspector-danger-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 12px;
+  text-align: left;
+}
+
+.inspector-card > * + * { border-top: 1px solid var(--border-subtle); }
+.inspector-row > :last-child:nth-child(n+3) { margin-left: auto; }
+.inspector-danger-btn { color: var(--status-danger); }
+button.inspector-row:hover { background: var(--bg-hover); }
+.inspector-danger-btn:hover { text-decoration: underline; }

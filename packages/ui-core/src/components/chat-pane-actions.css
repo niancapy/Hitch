@@ -1,0 +1,47 @@
+.chat-pane-actions {
+  display: flex;
+  align-items: center;
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.chat-pane-actions > button {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  outline-offset: -2px;
+}
+
+.chat-pane-actions > button:hover:not(:disabled),
+.chat-pane-actions > button[aria-expanded="true"],
+.chat-pane-actions > button[aria-pressed="true"] {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+.chat-display-menu.hitch-context-menu {
+  box-shadow: none;
+}
+
+.chat-display-menu .hitch-context-menu-heading {
+  display: flex;
+  justify-content: space-between;
+  padding-block: 8px 4px;
+  font-size: 12px;
+}
+
+.chat-display-menu .hitch-context-menu-shortcut {
+  color: var(--text-secondary);
+}
+
+.chat-display-menu [role="menuitemradio"]::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  margin-inline: 3.5px;
+  border-radius: 50%;
+}
+
+.chat-display-menu [aria-checked="true"]::before { background: currentColor; }

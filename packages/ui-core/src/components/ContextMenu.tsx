@@ -33,6 +33,8 @@ export type ContextMenuItemEntry = {
   disabled?: boolean;
   danger?: boolean;
   checked?: boolean;
+  radioChecked?: boolean;
+  keepOpen?: boolean;
   onSelect?: () => void;
   submenu?: ContextMenuEntry[];
 };
@@ -40,7 +42,7 @@ export type ContextMenuItemEntry = {
 export type ContextMenuEntry =
   | ContextMenuItemEntry
   | { type: "separator"; id?: string }
-  | { type: "heading"; label: string }
+  | { type: "heading"; label: string; value?: string }
   | {
       type: "swatches";
       id: string;
@@ -193,7 +195,7 @@ function ContextSubmenu({ items, anchorRect, focusOnOpen, focusNonce, onCloseAll
       const entry = items[activeIndex];
       if (entry && entry.type === "item" && !entry.disabled && entry.onSelect) {
         entry.onSelect();
-        onCloseAll();
+        if (!entry.keepOpen) onCloseAll();
       }
     }
   }
@@ -223,7 +225,8 @@ function ContextSubmenu({ items, anchorRect, focusOnOpen, focusNonce, onCloseAll
           <button
             key={entry.id}
             type="button"
-            role="menuitem"
+            role={entry.radioChecked == null ? "menuitem" : "menuitemradio"}
+            aria-checked={entry.radioChecked}
             data-submenu-idx={idx}
             className={className}
             disabled={entry.disabled}
@@ -233,7 +236,7 @@ function ContextSubmenu({ items, anchorRect, focusOnOpen, focusNonce, onCloseAll
               e.stopPropagation();
               if (entry.disabled) return;
               entry.onSelect?.();
-              onCloseAll();
+              if (!entry.keepOpen) onCloseAll();
             }}
           >
             {entry.icon && <span className="hitch-context-menu-icon">{entry.icon}</span>}
@@ -248,6 +251,7 @@ function ContextSubmenu({ items, anchorRect, focusOnOpen, focusNonce, onCloseAll
 }
 
 export type ContextMenuProps = {
+  className?: string;
   open: boolean;
   x: number;
   y: number;
@@ -268,6 +272,7 @@ function resolveDefaultPortalContainer(): HTMLElement | null {
 }
 
 export function ContextMenu({
+  className,
   open,
   x,
   y,
@@ -429,7 +434,7 @@ export function ContextMenu({
         if (el) openSubmenuFor(activeIndex, el, true);
       } else {
         entry.onSelect?.();
-        onClose();
+        if (!entry.keepOpen) onClose();
       }
     }
   }
@@ -444,7 +449,7 @@ export function ContextMenu({
         aria-label={ariaLabel}
         aria-activedescendant={activeIndex >= 0 ? menuIdPrefix + activeIndex : undefined}
         tabIndex={-1}
-        className="hitch-context-menu" data-compact={compact}
+        className={className ? "hitch-context-menu " + className : "hitch-context-menu"} data-compact={compact}
         style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
         onKeyDown={handleMenuKeyDown}
         onContextMenu={e => e.preventDefault()}
@@ -454,7 +459,9 @@ export function ContextMenu({
             return <div key={entry.id ?? `sep-${idx}`} role="separator" className="hitch-context-menu-separator" />;
           }
           if (entry.type === "heading") {
-            return <div key={entry.label} className="hitch-context-menu-heading">{entry.label}</div>;
+            return <div key={entry.label} className="hitch-context-menu-heading">
+              {entry.label}{entry.value && <span className="tabular">{entry.value}</span>}
+            </div>;
           }
           if (entry.type === "swatches") {
             return (
@@ -504,7 +511,8 @@ export function ContextMenu({
             <button
               key={entry.id}
               type="button"
-              role="menuitem"
+              role={entry.radioChecked == null ? "menuitem" : "menuitemradio"}
+              aria-checked={entry.radioChecked}
               data-menu-idx={idx}
               id={menuIdPrefix + idx}
               title={entry.description}
@@ -531,7 +539,8 @@ export function ContextMenu({
                   return;
                 }
                 entry.onSelect?.();
-                onClose();
+                if (entry.keepOpen) menuRef.current?.focus({ preventScroll: true });
+                else onClose();
               }}
             >
               {entry.icon && <span className="hitch-context-menu-icon">{entry.icon}</span>}

@@ -350,3 +350,28 @@ it("keeps destructive session actions readable on both menus", async () => {
     expect(contrastRatio(tokens.get("--status-danger")!, tokens.get("--bg-popover")!)).toBeGreaterThanOrEqual(4.5);
   }
 });
+
+it("bounds workbench lists independently and keeps inspector and chat controls flat and readable", async () => {
+  const { fs, path, repoRoot, stylesSource, lightTokens, darkTokens } = await loadStylesContext();
+  const css = (name: string) => stripComments(fs.readFileSync(
+    path.join(repoRoot, "packages/ui-core/src/components", name + ".css"), "utf8",
+  ));
+  for (const name of ["context-inspector", "chat-pane-actions"]) {
+    expect(stylesSource).toContain(`@import "./components/${name}.css"`);
+    expect(css(name)).not.toMatch(/box-shadow\s*:(?!\s*none;)/);
+  }
+  for (const block of [
+    extractBlock(css("orca-sidebar"), ".orca-section-scroll"),
+    extractBlock(css("context-inspector"), ".context-inspector > .context-inspector-content"),
+  ]) {
+    expect(block).toContain("flex: 1;");
+    expect(block).toContain("min-height: 0;");
+    expect(block).toContain("overflow: auto;");
+  }
+  expect(extractBlock(css("context-inspector"), ".context-inspector-header")).toContain("height: 36px;");
+  for (const theme of [lightTokens, darkTokens]) {
+    for (const fg of ["--text-primary", "--text-secondary"]) {
+      expect(contrastRatio(theme.get(fg)!, theme.get("--bg-active")!)).toBeGreaterThanOrEqual(4.5);
+    }
+  }
+});

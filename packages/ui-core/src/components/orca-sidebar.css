@@ -95,7 +95,63 @@ button.orca-search-clear {
 
 .orca-sidebar-top .btn { width: 32px; padding: 0; }
 
-/* Scrollable tree */
+.orca-sections, .orca-section {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.orca-section[data-collapsed="true"] {
+  flex: none;
+}
+
+.orca-section + .orca-section {
+  margin-top: auto;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.orca-section[data-collapsed="false"]:has(+ .orca-section[data-collapsed="false"]) {
+  flex: 0 1 auto;
+  max-height: 65%;
+}
+
+.orca-section > .orca-section-bar {
+  flex: none;
+  height: 36px;
+  gap: 8px;
+  color: var(--text-secondary);
+}
+
+.orca-section > .orca-section-bar > button:first-child {
+  flex: none;
+  max-width: 65%;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.orca-section-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.orca-section-actions > * { flex: none; }
+.orca-section-actions img { width: 20px; height: 20px; border-radius: 50%; }
+
+/* The legacy Bots slot still includes its own heading and actions. */
+.orca-section-scroll > .bot-list:first-child > .orca-section-bar > strong { display: none; }
+
+.orca-section-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
 .orca-projects-scroll {
   flex: 1;
   min-height: 0;
@@ -337,6 +393,7 @@ button.orca-search-clear {
 }
 .orca-session[data-exited="true"] .orca-reveal:hover { color: var(--status-danger); }
 .orca-side-foot {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
