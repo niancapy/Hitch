@@ -1307,7 +1307,7 @@ impl GatewayState {
     }
 
     pub(super) async fn steer(self: &Arc<Self>, params: ThreadMessageParams) -> RpcResult<()> {
-        let thread = self.thread(&params.thread_id)?;
+        let thread = self.writable_thread(&params.thread_id)?;
         self.local(&thread.origin_node_id)?;
         let session = self.session(&thread);
         let _admission = session.admit()?;
@@ -1341,7 +1341,7 @@ impl GatewayState {
             .ensure_enabled(&params.adapter)
             .map_err(disabled)?
             .config;
-        let session = self.session(&self.thread(&params.thread_id)?);
+        let session = self.session(&self.writable_thread(&params.thread_id)?);
         let _admission = session.admit()?;
         let mut endpoint = session.try_lock()?;
         if session.active.lock().unwrap().is_some() {
@@ -1479,8 +1479,16 @@ impl GatewayState {
         self.thread(&thread.thread_id)
     }
 
+    fn writable_thread(&self, id: &ThreadId) -> RpcResult<ThreadSummary> {
+        let thread = self.thread(id)?;
+        if thread.thread_kind == ThreadKind::WorkerRun {
+            return Err(error(403, "Worker threads are read-only"));
+        }
+        Ok(thread)
+    }
+
     pub(super) fn admit_thread(&self, id: &ThreadId) -> RpcResult<OwnedRwLockReadGuard<()>> {
-        self.session(&self.thread(id)?).admit()
+        self.session(&self.writable_thread(id)?).admit()
     }
 
     pub(super) async fn stop_bot_home(
@@ -1507,7 +1515,7 @@ impl GatewayState {
     ) -> RpcResult<ThreadDeleteResult> {
         let id = params.thread_id;
         let force = params.force.unwrap_or(false);
-        let thread = self.thread(&id)?;
+        let thread = self.writable_thread(&id)?;
         // A handoff or quota fallback can change the executor without moving the local history.
         if controller.is_some() {
             self.local(&thread.origin_node_id)?;

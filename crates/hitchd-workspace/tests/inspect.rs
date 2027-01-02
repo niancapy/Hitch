@@ -385,3 +385,99 @@ fn inspect_candidate_rejects_missing_or_non_directory_paths() {
     assert!(inspect_candidate(&node_id, &dir.path().join("does-not-exist"), &redactor).is_err());
     assert!(inspect_candidate(&node_id, &file, &redactor).is_err());
 }
+
+#[test]
+fn workspace_preview_bounds_directory_pages_and_file_prefixes() {
+    use hitchd_protocol::{MountId, WorkspaceListDirParams, WorkspaceReadFileParams};
+    use hitchd_workspace::preview::{list_dir, read_file};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for i in (0..1001).rev() {
+        fs::write(root.join(format!("{i:04}")), []).unwrap();
+    }
+    let mount = MountId("m".into());
+    for (limit, expected) in [(None, 500), (Some(5000), 1000)] {
+        let page = list_dir(
+            &root,
+            WorkspaceListDirParams {
+                mount_id: mount.clone(),
+                target_node_id: None,
+                relative_path: None,
+                include_ignored: None,
+                limit,
+            },
+        )
+        .unwrap();
+        assert_eq!(page.entries.len(), expected);
+        assert_eq!(page.entries[0].name, "0000");
+        assert_eq!(
+            page.entries[expected - 1].name,
+            format!("{:04}", expected - 1)
+        );
+        assert!(page.truncated);
+    }
+    fs::write(root.join("large"), "界".repeat(100000)).unwrap();
+    for (max_bytes, expected) in [(None, 65535), (Some(u32::MAX), 262143)] {
+        let result = read_file(
+            &root,
+            WorkspaceReadFileParams {
+                mount_id: mount.clone(),
+                target_node_id: None,
+                relative_path: "large".into(),
+                max_bytes,
+            },
+            &SecretRedactor::default(),
+        )
+        .unwrap();
+        assert_eq!(result.content.len(), expected);
+        assert_eq!(result.size_bytes, 300000);
+        assert!(result.truncated && !result.is_binary);
+    }
+}
+
+#[test]
+fn preview_hides_url_userinfo_at_every_byte_boundary() {
+    assert_safe_prefixes("https://!!!:!!!@example.org/path");
+    assert_safe_prefixes("https://!!'!:!!)!!@example.org/path");
+}
+
+#[test]
+fn preview_hides_quoted_credentials_at_every_byte_boundary() {
+    assert_safe_prefixes("password = \"!!! !!!\"");
+    assert_safe_prefixes("'access_token': '!!! 界!!!'");
+    assert_safe_prefixes(r#"password = "!!! \"!!!\" !!!""#);
+}
+
+#[test]
+fn preview_preserves_non_secret_escapes_and_complete_hosts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let plain = r#"print(\"ok\", \'ok\', \\) https://example.org/path"#;
+    fs::write(root.join("test"), format!("{plain} more")).unwrap();
+    let (content, _, truncated) = hitchd_workspace::preview::read_text_prefix(
+        &root,
+        "test",
+        plain.len() as u32,
+        &SecretRedactor::default(),
+    )
+    .unwrap();
+    assert!(truncated);
+    assert_eq!(content.as_deref(), Some(plain));
+}
+
+fn assert_safe_prefixes(value: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let input = format!("keep {value} end");
+    fs::write(root.join("test"), &input).unwrap();
+    let redactor = SecretRedactor::default();
+    for limit in 5..input.len() {
+        let (content, _, truncated) =
+            hitchd_workspace::preview::read_text_prefix(&root, "test", limit as u32, &redactor)
+                .unwrap();
+        let content = content.unwrap();
+        assert!(truncated && content.len() <= limit);
+        assert!(content.starts_with("keep "));
+        assert!(!content.contains('!'), "credential leaked at byte {limit}");
+    }
+}

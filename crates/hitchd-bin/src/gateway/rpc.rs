@@ -34,6 +34,8 @@ pub(super) fn target(call: &RpcCall) -> RpcResult<Option<&NodeId>> {
         RpcCall::NodeSelfUpgrade(p) => p.target_node_id.as_ref(),
         RpcCall::ObservabilityTraceWaterfall(_) => None,
         RpcCall::ObservabilityMeshDashboard(_) => None,
+        RpcCall::WorkspaceListDir(p) => p.target_node_id.as_ref(),
+        RpcCall::WorkspaceReadFile(p) => p.target_node_id.as_ref(),
         RpcCall::WorkspaceDiff(p) => p.target_node_id.as_ref(),
         RpcCall::QuotaStatusGet(p) => p.target_node_id.as_ref(),
         RpcCall::QuotaCooldownClear(p) => p.target_node_id.as_ref(),
@@ -161,6 +163,26 @@ pub(super) fn parse(mut value: Value, state: &GatewayState) -> RpcResult<Call> {
         return Ok(Call::Remote(target, call));
     }
     match &call {
+        RpcCall::WorkspaceListDir(WorkspaceListDirParams {
+            mount_id,
+            target_node_id,
+            ..
+        })
+        | RpcCall::WorkspaceReadFile(WorkspaceReadFileParams {
+            mount_id,
+            target_node_id,
+            ..
+        }) => {
+            if let Some(owner) =
+                state.resolve_remote_mount_owner(mount_id, target_node_id.as_ref())?
+            {
+                state.require_bot_peer(&owner)?;
+                return Ok(Call::Remote(owner, call));
+            }
+            if let Some(target) = target_node_id {
+                state.local(target)?;
+            }
+        }
         RpcCall::ThreadCancel(p) | RpcCall::ThreadRollback(p) => {
             if let Some(id) = &p.target_node_id {
                 state.local(id)?;
@@ -448,6 +470,9 @@ impl GatewayState {
             RpcCall::WorkspaceInspectCandidate(p) => encode(
                 self.inspect_candidate_on_node(p.target_node_id.as_ref(), &p.path).await?,
             ),
+            RpcCall::WorkspaceListDir(_) | RpcCall::WorkspaceReadFile(_) => {
+                self.preview_workspace(call).await
+            }
             RpcCall::WorkspaceDiff(p) => encode(self.workspace()?.diff(p).await?),
             RpcCall::WorkspaceSubmitReviewBatch(p) => {
                 let _admission = self.admit_thread(&p.thread_id)?;

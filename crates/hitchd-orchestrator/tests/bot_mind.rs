@@ -1102,3 +1102,33 @@ fn symlink_or_junction_dot_git_directory_is_rejected() {
         Err(BotMindError::Invalid(_))
     ));
 }
+
+#[test]
+fn mind_topic_hides_truncated_url_authority() {
+    assert_safe_topic(&format!("https://user:{}@example.org", "!".repeat(150_000)));
+}
+
+#[test]
+fn mind_topic_hides_truncated_quoted_password() {
+    assert_safe_topic(&format!("password = \"first {}\"", "!".repeat(150_000)));
+}
+
+fn assert_safe_topic(value: &str) {
+    let dir = TempDir::new().unwrap();
+    let store = BotMindStore::new(dir.path().join("mind"), SecretRedactor::default());
+    let bot_id = BotId("reader".into());
+    let root = store.ensure_bot_dir(&bot_id).unwrap();
+    let path = "memory/check.md";
+    fs::write(root.join(path), format!("keep {value}")).unwrap();
+    let topic = store
+        .get_mind_file(
+            hitchd_protocol::BotMindTopicGetParams {
+                bot_id,
+                path: path.into(),
+            },
+            NodeId("host".into()),
+        )
+        .unwrap();
+    assert!(topic.truncated && topic.content.starts_with("keep "));
+    assert!(!topic.content.contains('!'));
+}

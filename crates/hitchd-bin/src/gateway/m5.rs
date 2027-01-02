@@ -1091,7 +1091,7 @@ impl GatewayState {
         }
     }
 
-    fn resolve_remote_mount_owner(
+    pub(super) fn resolve_remote_mount_owner(
         &self,
         mount_id: &MountId,
         explicit_target: Option<&NodeId>,

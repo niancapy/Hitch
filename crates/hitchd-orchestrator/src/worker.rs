@@ -438,6 +438,35 @@ impl WorkerOrchestrator {
             created_at_ms: now_ms(),
             updated_at_ms: 0,
         };
+        // The bot host owns replay even when the executor lives on another node.
+        if let (Some(bot), Some(parent)) = (&scope.bot_id, &scope.parent_thread_id)
+            && let Some(home) = self.storage.get_thread(parent)?
+            && home.thread_kind == ThreadKind::BotHome
+            && home.bot_id.as_ref() == Some(bot)
+            && let Some(record) = self.storage.get_bot(bot)?
+            && record.home_thread_id.as_ref() == Some(parent)
+            && record.host_node_id == home.origin_node_id
+        {
+            let child = ThreadSummary {
+                thread_id: run.thread_id.clone(),
+                thread_kind: ThreadKind::WorkerRun,
+                bot_id: None,
+                adapter: run.adapter.clone(),
+                workspace_path: run.workspace_path.clone(),
+                mount_id: plan.request.target_mount_id.clone(),
+                permission_mode: PermissionMode::Ask,
+                status: ThreadStatus::Running,
+                last_seq: 0,
+                created_at_ms: run.created_at_ms,
+                updated_at_ms: run.created_at_ms,
+                ..home
+            };
+            self.storage.create_thread_with_message(
+                &child,
+                &TurnId(run.run_id.0.clone()),
+                &serde_json::json!({"text":self.redactor.redact_credentials(&plan.request.prompt)}),
+            )?;
+        }
         self.save(&mut run)?;
         let service = self.clone();
         let scope = scope.clone();
@@ -639,7 +668,7 @@ impl WorkerOrchestrator {
                 diff_stats,
                 ..
             } => {
-                report.summary = summary;
+                report.summary = self.redactor.redact_credentials(&summary);
                 report.changed_files = changed_files;
                 report.diff_stats = diff_stats;
                 WorkerRunStatus::Completed
@@ -647,7 +676,7 @@ impl WorkerOrchestrator {
             WorkerRawOutcome::Cancelled => WorkerRunStatus::Cancelled,
             WorkerRawOutcome::Failed { error }
             | WorkerRawOutcome::QuotaExhausted { reason: error, .. } => {
-                report.error_summary = Some(error);
+                report.error_summary = Some(self.redactor.redact_credentials(&error));
                 WorkerRunStatus::Failed
             }
         };
@@ -658,7 +687,33 @@ impl WorkerOrchestrator {
         report.finished_at_ms = Some(now_ms());
         run.pending_question = None;
         run.status = report.status;
-        run.report = Some(sanitize_task_report(report, &self.redactor));
+        let report = sanitize_task_report(report, &self.redactor);
+        if run.parent_thread_id.is_some()
+            && let Some(child) = self.storage.get_thread(&run.thread_id)?
+            && child.thread_kind == ThreadKind::WorkerRun
+        {
+            let (kind, status) = match run.status {
+                WorkerRunStatus::Completed => {
+                    (ThreadEventKind::TurnCompleted, ThreadStatus::Completed)
+                }
+                WorkerRunStatus::Cancelled => {
+                    (ThreadEventKind::TurnCancelled, ThreadStatus::Cancelled)
+                }
+                _ => (ThreadEventKind::TurnFailed, ThreadStatus::Failed),
+            };
+            let now = now_ms();
+            self.storage
+                .update_thread_status(&run.thread_id, status, now)?;
+            self.storage.append_thread_event(
+                &run.thread_id,
+                &TurnId(run.run_id.0.clone()),
+                None,
+                kind,
+                &serde_json::json!({"final_text":report.summary,"error":report.error_summary}),
+                now,
+            )?;
+        }
+        run.report = Some(report);
         self.save(run)
     }
 

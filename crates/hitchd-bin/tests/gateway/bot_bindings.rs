@@ -503,6 +503,22 @@ async fn bot_tools_bind_cold_start_mind_and_signed_worker_to_home_scope() {
     .await
     .unwrap();
     assert_eq!(finished["status"], "completed", "{finished}");
+    let page = call(&mut peer, "bot.worker_runs_list", json!({"bot_id":"lead"})).await;
+    let item = &page["result"]["runs"][0];
+    assert_eq!(item["run_id"], run["run_id"], "{page}");
+    assert_eq!(item["title"], "read only audit");
+    assert_eq!(item["finished_at_ms"], finished["report"]["finished_at_ms"]);
+    let replay = subscribe(
+        &mut peer,
+        &serde_json::from_value(item["thread_id"].clone()).unwrap(),
+        0,
+    )
+    .await;
+    assert_eq!(replay[0].event_kind, ThreadEventKind::UserMessage);
+    assert_eq!(
+        replay.last().unwrap().event_kind,
+        ThreadEventKind::TurnCompleted
+    );
     assert_eq!(finished["report"]["executed_node_id"], b.node);
     assert_eq!(
         worker.spawns.lock().unwrap()[0]

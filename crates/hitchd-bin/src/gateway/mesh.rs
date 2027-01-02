@@ -361,12 +361,14 @@ impl GatewayState {
         }
         if matches!(
             call,
-            RpcCall::NodeSkillsStatus(_)
+            RpcCall::WorkspaceListDir(_)
+                | RpcCall::WorkspaceReadFile(_)
+                | RpcCall::NodeSkillsStatus(_)
                 | RpcCall::NodeSkillsInstall(_)
                 | RpcCall::NodeSkillsUninstall(_)
         ) {
             if !(route.is_direct() || route.is_origin_verified()) {
-                return Err(error(403, "Unverified skill controller"));
+                return Err(error(403, "Unverified node controller"));
             }
             self.require_bot_peer(&route.origin_node_id)?;
         }

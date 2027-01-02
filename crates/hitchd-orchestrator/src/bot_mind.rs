@@ -13,7 +13,8 @@ use crate::context_firewall::bounded;
 use crate::{OrchestratorError, Result};
 use git2::{ConfigLevel, Index, IndexEntry, IndexTime, Oid, Repository, Signature, Sort};
 use hitchd_protocol::{
-    BotId, BotMemoryHit, BotMindAccessMode, BotMindCommitSummary, MountId, MountRole, NodeId,
+    BotId, BotMemoryHit, BotMindAccessMode, BotMindCommitSummary, BotMindFileEntry,
+    BotMindFileKind, BotMindTopicGetParams, BotMindTopicGetResult, MountId, MountRole, NodeId,
     ProjectId, ProjectMount, WorkspaceStrategyKind,
 };
 use hitchd_storage::SecretRedactor;
@@ -558,6 +559,80 @@ impl BotMindStore {
             return Err(BotMindError::SecretDetected);
         }
         Ok(())
+    }
+
+    pub fn list_mind_files(&self, bot: &BotId) -> Result<Vec<BotMindFileEntry>> {
+        validate_safe_segment(&bot.0, "invalid bot_id")?;
+        let lock = self.lock_for_bot(bot)?;
+        let _guard = lock
+            .lock()
+            .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
+        let root = self.checked_path(&[BOTS_DIR, &bot.0])?;
+        let topics = list_topic_files(&root.join(TOPICS_DIR))?;
+        let paths = [SOUL_FILE, MEMORY_FILE, MISTAKES_FILE]
+            .map(str::to_owned)
+            .into_iter()
+            .chain(topics.into_iter().map(|name| format!("memory/{name}.md")));
+        let mut files = Vec::new();
+        for path in paths {
+            let file = root.join(&path);
+            let meta = match file.symlink_metadata() {
+                Ok(meta) if meta.is_file() => meta,
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            ensure_no_symlink_or_reparse(&file)?;
+            let (kind, editable) = public_document(&path)?;
+            files.push(BotMindFileEntry {
+                path,
+                kind,
+                editable,
+                size_bytes: meta.len(),
+            });
+        }
+        Ok(files)
+    }
+
+    pub fn get_mind_file(
+        &self,
+        p: BotMindTopicGetParams,
+        host_node_id: NodeId,
+    ) -> Result<BotMindTopicGetResult> {
+        validate_safe_segment(&p.bot_id.0, "invalid bot_id")?;
+        let (_, editable) = public_document(&p.path)?;
+        let lock = self.lock_for_bot(&p.bot_id)?;
+        let _guard = lock
+            .lock()
+            .map_err(|_| BotMindError::Backend("bot mind lock poisoned".into()))?;
+        let root = self.checked_path(&[BOTS_DIR, &p.bot_id.0])?;
+        if !root.try_exists()? {
+            return Err(OrchestratorError::Invalid("mind file not found"));
+        }
+        let (text, _, truncated) = hitchd_workspace::preview::read_text_prefix(
+            &root.canonicalize()?,
+            &p.path,
+            128 * 1024,
+            &self.redactor,
+        )
+        .map_err(|err| match err {
+            hitchd_workspace::WorkspaceError::UnsafePath => {
+                OrchestratorError::Invalid("unsafe mind path")
+            }
+            hitchd_workspace::WorkspaceError::Io(e) if e.kind() == io::ErrorKind::NotFound => {
+                OrchestratorError::Invalid("mind file not found")
+            }
+            other => other.into(),
+        })?;
+        let content = text.ok_or(OrchestratorError::Invalid("invalid Markdown encoding"))?;
+        Ok(BotMindTopicGetResult {
+            bot_id: p.bot_id,
+            host_node_id,
+            path: p.path,
+            content,
+            truncated,
+            editable,
+        })
     }
 
     fn read_document(&self, bot_id: &BotId, relative: &str) -> MindResult<String> {
@@ -2124,6 +2199,22 @@ fn read_optional_file(path: &Path) -> Result<Option<String>> {
     let mut content = String::new();
     file.read_to_string(&mut content)?;
     Ok(Some(content))
+}
+
+fn public_document(path: &str) -> Result<(BotMindFileKind, bool)> {
+    Ok(match path {
+        SOUL_FILE => (BotMindFileKind::Soul, true),
+        MEMORY_FILE => (BotMindFileKind::Memory, true),
+        MISTAKES_FILE => (BotMindFileKind::Mistakes, false),
+        other => {
+            let topic = other
+                .strip_prefix("memory/")
+                .and_then(|file| file.strip_suffix(".md"))
+                .ok_or(OrchestratorError::Invalid("invalid mind path"))?;
+            validate_safe_segment(topic, "invalid topic name")?;
+            (BotMindFileKind::Topic, false)
+        }
+    })
 }
 
 fn list_topic_files(topics_dir: &Path) -> Result<Vec<String>> {

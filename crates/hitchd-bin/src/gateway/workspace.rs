@@ -211,3 +211,52 @@ impl WorkspaceService for GitWorkspace {
             .await
     }
 }
+
+impl GatewayState {
+    pub(super) async fn preview_workspace(&self, call: RpcCall) -> RpcResult<serde_json::Value> {
+        use hitchd_workspace::{WorkspaceError, preview};
+        let storage = self.hub.storage.clone();
+        let node = self.mesh.identity.node_id().clone();
+        let redactor = self.redactor.clone();
+        tokio::task::spawn_blocking(move || {
+            let id = match &call {
+                RpcCall::WorkspaceListDir(p) => &p.mount_id,
+                RpcCall::WorkspaceReadFile(p) => &p.mount_id,
+                _ => return Err(super::rpc::invalid()),
+            };
+            let mount = storage
+                .get_mount(id)
+                .map_err(internal)?
+                .ok_or_else(|| error(404, "Unknown mount"))?;
+            let root = Path::new(&mount.local_path);
+            if mount.node_id != node
+                || !root.is_absolute()
+                || !root.symlink_metadata().is_ok_and(|m| m.is_dir())
+            {
+                return Err(error(403, "Mount unavailable on this node"));
+            }
+            let root = root
+                .canonicalize()
+                .map_err(|_| error(403, "Mount unavailable"))?;
+            let denied = |err| match err {
+                WorkspaceError::UnsafePath => error(403, "Protected workspace path"),
+                WorkspaceError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    error(404, "Workspace path not found")
+                }
+                WorkspaceError::Io(_) => error(403, "Cannot read workspace path"),
+                other => internal(other),
+            };
+            match call {
+                RpcCall::WorkspaceListDir(p) => {
+                    super::rpc::encode(preview::list_dir(&root, p).map_err(denied)?)
+                }
+                RpcCall::WorkspaceReadFile(p) => {
+                    super::rpc::encode(preview::read_file(&root, p, &redactor).map_err(denied)?)
+                }
+                _ => unreachable!(),
+            }
+        })
+        .await
+        .map_err(internal)?
+    }
+}

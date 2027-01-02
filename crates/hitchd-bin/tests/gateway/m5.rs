@@ -3020,6 +3020,17 @@ async fn pty_remove_and_thread_delete_reject_valid_bot_dispatch() {
             "bot.send",
             json!({"bot":"bot","mode":"ask","text":"illegal"}),
         ),
+        rpc("bot.worker_runs_list", json!({"bot_id":"bot"})),
+        rpc("bot.mind_list_files", json!({"bot_id":"bot"})),
+        rpc(
+            "bot.mind_topic_get",
+            json!({"bot_id":"bot","path":"SOUL.md"}),
+        ),
+        rpc("workspace.list_dir", json!({"mount_id":"m"})),
+        rpc(
+            "workspace.read_file",
+            json!({"mount_id":"m","relative_path":"README.md"}),
+        ),
         rpc("bot.memory_search", json!({"bot":"bot","query":"illegal"})),
         rpc(
             "bot.memory_forget",

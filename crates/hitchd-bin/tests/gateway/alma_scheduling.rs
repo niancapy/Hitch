@@ -884,7 +884,25 @@ async fn worker_tool_revokes_reply_grace_and_blocks_rearming_until_done() {
     params["thread_kind"] = json!("worker_run");
     let response = call(&mut ws, "thread.create", params).await;
     let id = serde_json::from_value(response["result"]["thread_id"].clone()).unwrap();
-    let turn = start(&mut ws, &id, "slow tool").await;
+    // Only the internal scheduler may start a WorkerRun turn.
+    server
+        .hub
+        .storage
+        .enqueue_thread_message(
+            &QueuedMessageId::new("slow").unwrap(),
+            &id,
+            "slow tool",
+            &QueuedMessageConfig::default(),
+            &[],
+            1,
+        )
+        .unwrap();
+    let turn = server
+        .state
+        .dispatch_next_queued_message(&id)
+        .await
+        .unwrap()
+        .unwrap();
     let events = wait_for(&server, &id, &turn, ThreadEventKind::TurnCompleted).await;
     let results: Vec<_> = events
         .iter()
